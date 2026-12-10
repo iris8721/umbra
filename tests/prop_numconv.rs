@@ -207,7 +207,6 @@ proptest! {
 
     #[test]
     fn tonumber_matches_lua_stringtonumber(s in numeral()) {
-        if s.chars().any(|c| c.is_whitespace() && !c.is_ascii()) { return Ok(()); }
         let want = lua_tonumber(&s);
         let got = tonumber(&s);
         prop_assert!(same(got, want), "tonumber({:?}): got {:?}, Lua gives {:?}", s, got, want);
@@ -258,8 +257,6 @@ proptest! {
         "0[xX][0-9a-fA-F]{1,20}",
         "0[xX][0-9a-fA-F]{1,4}\\.[0-9a-fA-F]{0,3}[pP][+-]?[0-9]{1,2}",
     ]) {
-        if (s.starts_with("0x") || s.starts_with("0X"))
-            && s[2..].chars().take_while(char::is_ascii_hexdigit).count() > 16 && !s.contains(['.', 'p', 'P']) { return Ok(()); }
         let src = format!("return {s}");
         let lit = num_of(Umbra::new().eval(&src));
         let want = lua_tonumber(&s);

@@ -136,7 +136,6 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     for (step, op) in ops.iter().enumerate() {
         match op {
             Op::Set(k, v) => {
-                if *k == K::Nil { continue; }
                 let r = h.call(SET, std::slice::from_ref(k), *v);
                 match norm(k) {
                     None => prop_assert!(r.is_err(), "step {step}: storing key {:?} must fail", k),
