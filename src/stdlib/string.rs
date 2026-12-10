@@ -27,12 +27,16 @@ pub(crate) fn open(vm: &mut Vm) {
             Some(&v) if v.is_number() => coerce_to_concat_str(v),
             Some(_) => return Err(VmError::RuntimeError("string.rep: string expected".into())),
         };
-        if n <= 0 { return Ok(vec![alloc_string_val("")]); }
-        let n = n as usize;
-        let total = n.saturating_mul(s.len() + sep.len());
-        if total > MAX_ALLOC_LEN {
+        if n <= 0 || (s.is_empty() && sep.is_empty()) { return Ok(vec![alloc_string_val("")]); }
+        // The size is checked before any work, so the loop below is bounded
+        // by MAX_ALLOC_LEN bytes of output (each iteration writes >= 1 byte).
+        let total = usize::try_from(n).ok()
+            .and_then(|n| n.checked_mul(s.len() + sep.len()))
+            .filter(|&t| t - sep.len() <= MAX_ALLOC_LEN);
+        let Some(total) = total else {
             return Err(VmError::RuntimeError("string.rep: result too large".into()));
-        }
+        };
+        let n = n as usize;
         // Write the result in place: a Vec of n &str parts would cost
         // 16 bytes per repeat on top of the join's own buffer.
         let mut buf = Vec::with_capacity(total + 1);
@@ -272,6 +276,14 @@ pub(crate) fn open(vm: &mut Vm) {
     }
     let str_table_val = Value::table(str_table_ptr);
     vm.string_lib = str_table_val;
+    let meta_ptr = alloc_table_raw();
+    vm.gc.register(meta_ptr);
+    let k_index = vm.intern("__index");
+    unsafe { &mut *(meta_ptr as *mut Table) }.raw_set(k_index, str_table_val);
+    let string_meta = Value::table(meta_ptr);
+    // Immortal, like the interned constant strings it sits with.
+    vm.const_strings.push(string_meta);
+    super::base::register_getmetatable(vm, string_meta);
     let k_string = vm.intern("string");
     vm.globals.raw_set(k_string, str_table_val);
 }

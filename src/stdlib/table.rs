@@ -76,36 +76,18 @@ pub(crate) fn open(vm: &mut Vm) {
         }
         Ok(vec![alloc_string_val(&parts.join(&sep))])
     });
-    // Sorts a copy: the comparator can error or trigger a collection, and
-    // the table must keep both its contents and its roots either way.
+    // Sorts a working copy of the array part. The copy is mirrored onto the
+    // VM's host stack so every element stays rooted while the comparator runs
+    // (it may clear the table and trigger collections), and the write-back
+    // goes through the GC barrier. A comparator that breaks the ordering
+    // contract makes the std sort panic; that is caught and reported as a
+    // script error.
     let v_tbl_sort = vm.make_cfn_val(|args| {
         let t = args.first().copied().unwrap_or(Value::nil());
         if !t.is_table() { return Err(VmError::RuntimeError("table.sort: table expected".into())); }
         let comp_val: Option<Value> = args.get(1).copied().filter(|v| !v.is_nil());
-        let mut arr = unsafe { table_ref(t) }.array.clone();
-        let mut sort_err: Option<VmError> = None;
-        arr.sort_by(|a, b| {
-            if sort_err.is_some() { return std::cmp::Ordering::Equal; }
-            let lt = match comp_val {
-                Some(cf) => CURRENT_VM.with(|c| {
-                    let vm_ptr = c.get();
-                    if vm_ptr.is_null() { return Ok(false); }
-                    let vm = unsafe { &mut *vm_ptr };
-                    match vm.call_value_isolated(cf, &[*a, *b]) {
-                        Ok(res) => Ok(res.into_iter().next().unwrap_or(Value::nil()).is_truthy()),
-                        Err(e)  => Err(e),
-                    }
-                }),
-                None => value_lt(*a, *b),
-            };
-            match lt {
-                Ok(true)  => std::cmp::Ordering::Less,
-                Ok(false) => std::cmp::Ordering::Greater,
-                Err(e)    => { sort_err = Some(e); std::cmp::Ordering::Equal }
-            }
-        });
-        if let Some(e) = sort_err { return Err(e); }
-        unsafe { table_ref(t) }.array = arr;
+        with_current_vm(|vm| sort_table(vm, t, comp_val))
+            .unwrap_or_else(|| Err(VmError::RuntimeError("table.sort: no active VM".into())))?;
         Ok(vec![])
     });
     let v_tbl_pack = vm.make_cfn_val(|args| {
@@ -174,4 +156,76 @@ pub(crate) fn open(vm: &mut Vm) {
     }
     let k_table = vm.intern("table");
     vm.globals.raw_set(k_table, Value::table(tbl_table_ptr));
+}
+
+fn invalid_order() -> VmError {
+    VmError::RuntimeError("table.sort: invalid order function for sorting".into())
+}
+
+fn sort_table(vm: &mut Vm, t: Value, comp: Option<Value>) -> VmResult<()> {
+    let mut arr = unsafe { table_ref(t) }.array.clone();
+    let n = arr.len();
+    if n < 2 { return Ok(()); }
+    if comp.is_none() && native_sort(&mut arr) {
+        // Same elements, only reordered: nothing to root or barrier.
+        unsafe { table_ref(t) }.array = arr;
+        return Ok(());
+    }
+    let root_base = vm.host_stack.len();
+    vm.host_stack.extend_from_slice(&arr);
+    let mut sort_err: Option<VmError> = None;
+    let vm_ptr: *mut Vm = vm;
+    let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        arr.sort_by(|a, b| {
+            if sort_err.is_some() { return std::cmp::Ordering::Equal; }
+            let vm = unsafe { &mut *vm_ptr };
+            let lt = match comp {
+                Some(cf) => vm.call_value_isolated(cf, &[*a, *b])
+                    .map(|res| res.first().is_some_and(|v| v.is_truthy())),
+                None => vm.value_lt_mm(*a, *b),
+            };
+            match lt {
+                Ok(true)  => std::cmp::Ordering::Less,
+                Ok(false) => std::cmp::Ordering::Greater,
+                Err(e)    => { sort_err = Some(e); std::cmp::Ordering::Equal }
+            }
+        });
+    }));
+    let vm = unsafe { &mut *vm_ptr };
+    let result = match (sorted, sort_err) {
+        (_, Some(e)) => Err(e),
+        (Err(_), None) => Err(invalid_order()),
+        (Ok(()), None) => {
+            let tbl = unsafe { table_ref(t) };
+            if tbl.array.len() != n {
+                Err(VmError::RuntimeError("table.sort: array modified during sort".into()))
+            } else {
+                if vm.gc.phase() != crate::gc::GcPhase::Pause {
+                    for &v in &arr { vm.gc.barrier_val(v); }
+                }
+                tbl.array = arr;
+                Ok(())
+            }
+        }
+    };
+    vm.host_stack.truncate(root_base);
+    result
+}
+
+// Comparator-free sort for homogeneous arrays (all ints, all non-NaN
+// numbers, or all strings), using the native order directly. Returns false
+// when the array needs the general (possibly metamethod) path.
+fn native_sort(arr: &mut [Value]) -> bool {
+    if arr.iter().all(|v| v.is_int()) {
+        arr.sort_unstable_by_key(|v| v.as_int().unwrap());
+    } else if arr.iter().all(|v| v.is_float() && !v.as_float().unwrap().is_nan()) {
+        arr.sort_unstable_by(|a, b| a.as_float().unwrap().total_cmp(&b.as_float().unwrap()));
+    } else if arr.iter().all(|v| v.is_number() && !v.as_float().is_some_and(f64::is_nan)) {
+        arr.sort_unstable_by(|a, b| num_cmp(*a, *b).unwrap());
+    } else if arr.iter().all(|v| v.is_string()) {
+        arr.sort_unstable_by(|a, b| unsafe { string_ref(*a).cmp(string_ref(*b)) });
+    } else {
+        return false;
+    }
+    true
 }

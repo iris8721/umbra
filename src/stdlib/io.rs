@@ -283,10 +283,8 @@ fn read_file_format(file: &mut std::fs::File, fv: &Value, binary: bool) -> VmRes
                 Err(e) => Err(VmError::RuntimeError(format!("file:read: {e}"))),
             };
         }
-        let mut buf = vec![0u8; n as usize];
-        let got = file.read(&mut buf).map_err(|e| VmError::RuntimeError(format!("file:read: {e}")))?;
-        if got == 0 { return Ok(Value::nil()); }
-        buf.truncate(got);
+        let buf = read_up_to(file, n, "file:read")?;
+        if buf.is_empty() { return Ok(Value::nil()); }
         return Ok(if binary { alloc_bytes_val(&buf) } else { alloc_string_val(&String::from_utf8_lossy(&buf)) });
     }
     let fmt = if fv.is_string() {
@@ -325,11 +323,8 @@ fn read_stdin_format(fv: &Value) -> VmResult<Value> {
     if fv.is_number() {
         let n = int_arg(*fv, "io.read")?;
         if n < 0 { return Err(VmError::RuntimeError("io.read: invalid length".into())); }
-        let mut buf = vec![0u8; n as usize];
-        let got = std::io::stdin().read(&mut buf)
-            .map_err(|e| VmError::RuntimeError(format!("io.read: {e}")))?;
-        if got == 0 && n > 0 { return Ok(Value::nil()); }
-        buf.truncate(got);
+        let buf = read_up_to(std::io::stdin().lock(), n, "io.read")?;
+        if buf.is_empty() && n > 0 { return Ok(Value::nil()); }
         return Ok(alloc_string_val(&String::from_utf8_lossy(&buf)));
     }
     let fmt = if fv.is_string() {
@@ -367,4 +362,19 @@ fn read_stdin_format(fv: &Value) -> VmResult<Value> {
         }
         _ => Err(VmError::RuntimeError(format!("io.read: invalid format '{fmt}'"))),
     }
+}
+
+// Reads up to n bytes (fewer only at EOF), growing the buffer as data
+// arrives instead of allocating n up front; results past MAX_ALLOC_LEN are
+// an error rather than an allocation abort.
+fn read_up_to(r: impl std::io::Read, n: i64, who: &str) -> VmResult<Vec<u8>> {
+    use std::io::Read;
+    let limit = (n as u64).min(MAX_ALLOC_LEN as u64 + 1);
+    let mut buf = Vec::new();
+    r.take(limit).read_to_end(&mut buf)
+        .map_err(|e| VmError::RuntimeError(format!("{who}: {e}")))?;
+    if buf.len() > MAX_ALLOC_LEN {
+        return Err(VmError::RuntimeError(format!("{who}: result too large")));
+    }
+    Ok(buf)
 }

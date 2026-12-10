@@ -181,6 +181,11 @@ pub fn pack(fmt: &str, args: &[PackValue]) -> Result<Vec<u8>, String> {
 
     while i < f.len() {
         let (opt, size, ntoalign) = getdetails(&mut h, f, &mut i, out.len(), WHO)?;
+        if ntoalign.checked_add(size).and_then(|n| n.checked_add(out.len()))
+            .is_none_or(|total| total > crate::vm::MAX_ALLOC_LEN)
+        {
+            return Err(format!("{WHO}: result too large"));
+        }
         out.resize(out.len() + ntoalign, 0);
         match opt {
             Opt::Int => {
@@ -271,7 +276,7 @@ fn read_int(data: &[u8], pos: usize, size: usize, signed: bool, little: bool) ->
 // posrelatI: 1-based position; 0 and positions before the start clip to 1.
 fn pos_relat(init: i64, len: usize) -> i64 {
     if init > 0 { init }
-    else if init == 0 || -init > len as i64 { 1 }
+    else if init == 0 || init.unsigned_abs() > len as u64 { 1 }
     else { len as i64 + init + 1 }
 }
 
@@ -291,7 +296,7 @@ pub fn unpack(fmt: &str, data: &[u8], start: i64) -> Result<(Vec<PackValue>, usi
 
     while i < f.len() {
         let (opt, size, ntoalign) = getdetails(&mut h, f, &mut i, pos, WHO)?;
-        if ntoalign + size > data.len() - pos {
+        if ntoalign.checked_add(size).is_none_or(|n| n > data.len() - pos) {
             return Err(format!("{WHO}: data string too short"));
         }
         pos += ntoalign;
@@ -344,7 +349,8 @@ pub fn packsize(fmt: &str) -> Result<usize, String> {
         if opt == Opt::LenStr || opt == Opt::ZStr {
             return Err(format!("{WHO}: variable-length format"));
         }
-        total = total.checked_add(ntoalign + size)
+        total = ntoalign.checked_add(size).and_then(|n| total.checked_add(n))
+            .filter(|&t| t <= i64::MAX as usize)
             .ok_or_else(|| format!("{WHO}: format result too large"))?;
     }
     Ok(total)

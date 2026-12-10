@@ -1,4 +1,11 @@
 use super::*;
+use std::cell::RefCell;
+
+thread_local! {
+    // Modules whose chunk is currently running, keyed by VM: a require that
+    // finds its own name here is a cycle.
+    static REQUIRE_LOADING: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+}
 
 pub(crate) fn open(vm: &mut Vm) {
     vm.set_global_cfn("print", |args| {
@@ -173,10 +180,14 @@ pub(crate) fn open(vm: &mut Vm) {
                         VmError::Thrown(v) => v,
                         other => vm.intern_pub(&other.to_string()),
                     };
-                    // The handler runs even if it panics/errors itself: its own
-                    // failure shouldn't be worse than the error it's handling.
-                    let handled = vm.call_value_isolated(handler, &[msg])
-                        .unwrap_or_else(|_| vec![msg]);
+                    // A failing handler is reported as such (its own error
+                    // object, or a message naming the handler failure), never
+                    // passed off as the original error.
+                    let handled = match vm.call_value_isolated(handler, &[msg]) {
+                        Ok(h) => h,
+                        Err(VmError::Thrown(v)) => vec![v],
+                        Err(e) => vec![vm.intern_pub(&format!("error in error handling: {e}"))],
+                    };
                     let mut ret = vec![Value::bool(false)];
                     ret.extend(handled);
                     Ok(ret)
@@ -207,8 +218,19 @@ pub(crate) fn open(vm: &mut Vm) {
             }
             let proto = crate::compile(block, Some(path.clone()))
                 .map_err(|e| VmError::RuntimeError(format!("require: {path}: {e}")))?;
-            let results = vm.exec_owned(proto)?;
-            let result = results.first().copied().unwrap_or(Value::bool(true));
+            // Marked while its chunk runs, so a cyclic require fails
+            // instead of recursing until the stack gives out.
+            let mark = (vm_ptr as usize, name.clone());
+            let cyclic = REQUIRE_LOADING.with(|l| {
+                let mut l = l.borrow_mut();
+                if l.contains(&mark) { true } else { l.push(mark.clone()); false }
+            });
+            if cyclic {
+                return Err(VmError::RuntimeError(format!("require: loop or previous error loading module '{name}'")));
+            }
+            let results = vm.exec_owned(proto);
+            REQUIRE_LOADING.with(|l| l.borrow_mut().retain(|m| *m != mark));
+            let result = results?.first().copied().unwrap_or(Value::bool(true));
             vm.loaded_modules.insert(name, result);
             Ok(vec![result])
         })
@@ -251,10 +273,19 @@ pub(crate) fn open(vm: &mut Vm) {
             let i = idx.as_int()
                 .or_else(|| idx.as_float().map(|f| f as i64))
                 .unwrap_or(0);
-            let next_i = i + 1;
-            let v = unsafe { (*(tbl.as_table().unwrap() as *const Table)).raw_get(Value::int(next_i)) };
+            // Stops at maxinteger instead of wrapping around to mininteger.
+            let Some(next_i) = i.checked_add(1) else { return Ok(vec![Value::nil()]) };
+            let key = make_int_via_current_vm(next_i);
+            let t = unsafe { &*(tbl.as_table().unwrap() as *const Table) };
+            let mut v = t.raw_get(key);
+            // Like Lua 5.4's lua_geti: a missing element goes through __index.
+            // Plain tables never leave the raw path.
+            if v.is_nil() && t.metatable.is_some() {
+                v = with_current_vm(|vm| vm.table_index_chain(tbl, key))
+                    .unwrap_or(Ok(Value::nil()))?;
+            }
             if v.is_nil() { Ok(vec![Value::nil()]) }
-            else { Ok(vec![Value::int(next_i), v]) }
+            else { Ok(vec![key, v]) }
         });
         vm.set_global_cfn("ipairs", move |args| {
             let t = args.first().copied().unwrap_or(Value::nil());
@@ -317,6 +348,16 @@ pub(crate) fn open(vm: &mut Vm) {
             let t = args.first().copied().unwrap_or(Value::nil());
             if !t.is_table() {
                 return Err(VmError::RuntimeError("pairs: expected table".into()));
+            }
+            if unsafe { table_ref(t) }.metatable.is_some() {
+                let custom = with_current_vm(|vm| {
+                    let mm = vm.get_mm(t, "__pairs");
+                    if mm.is_nil() { return Ok(None); }
+                    let mut res = vm.call_value_isolated(mm, &[t])?;
+                    res.resize(3, Value::nil());
+                    Ok(Some(res))
+                }).unwrap_or(Ok(None))?;
+                if let Some(res) = custom { return Ok(res); }
             }
             Ok(vec![next_val, t, Value::nil()])
         });
@@ -382,18 +423,6 @@ pub(crate) fn open(vm: &mut Vm) {
         Ok(vec![tbl])
     });
 
-    vm.set_global_cfn("getmetatable", |args| {
-        let v = args.first().copied().unwrap_or(Value::nil());
-        if !v.is_table() { return Ok(vec![Value::nil()]); }
-        let t = unsafe { table_ref(v) };
-        let mt_ptr = match t.metatable { None => return Ok(vec![Value::nil()]), Some(p) => p };
-        let mt = unsafe { &*mt_ptr };
-        if let Some(guard) = mt.get_str("__metatable") {
-            return Ok(vec![guard]);
-        }
-        Ok(vec![Value::table(mt_ptr as *mut u8)])
-    });
-
     vm.set_global_cfn("rawget", |args| {
         let tbl = args.first().copied().unwrap_or(Value::nil());
         let key = args.get(1).copied().unwrap_or(Value::nil());
@@ -423,4 +452,26 @@ pub(crate) fn open(vm: &mut Vm) {
     vm.set_global_cfn("yield", |args| {
         Err(VmError::Yield(args.to_vec()))
     });
+}
+
+// Registered by string::open once the string library exists: strings index
+// the library directly (the VM special-cases their method lookup), and
+// getmetatable reports that as the equivalent `{ __index = string }`.
+// `string_meta` must be permanently rooted by the caller.
+pub(crate) fn register_getmetatable(vm: &mut Vm, string_meta: Value) {
+    vm.set_global_cfn("getmetatable", move |args| {
+        let v = args.first().copied().unwrap_or(Value::nil());
+        if v.is_string() {
+            return Ok(vec![string_meta]);
+        }
+        if !v.is_table() { return Ok(vec![Value::nil()]); }
+        let t = unsafe { table_ref(v) };
+        let mt_ptr = match t.metatable { None => return Ok(vec![Value::nil()]), Some(p) => p };
+        let mt = unsafe { &*mt_ptr };
+        if let Some(guard) = mt.get_str("__metatable") {
+            return Ok(vec![guard]);
+        }
+        Ok(vec![Value::table(mt_ptr as *mut u8)])
+    });
+
 }

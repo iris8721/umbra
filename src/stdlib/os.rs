@@ -12,19 +12,26 @@ pub(crate) fn open(vm: &mut Vm) {
             }
             let tbl = unsafe { table_ref(t) };
             let get = |name: &str| tbl.raw_get(alloc_string_val(name));
-            let field = |name: &str, who: &str| -> VmResult<i64> {
+            // Like Lua's getfield, each field must fit a C int (with headroom
+            // for normalization), which also keeps the date arithmetic below
+            // far from i64 overflow.
+            let field = |name: &str, default: Option<i64>| -> VmResult<i64> {
                 let v = get(name);
-                if v.is_nil() {
-                    return Err(VmError::RuntimeError(format!("{who}: field '{name}' missing in date table")));
+                let n = if v.is_nil() {
+                    default.ok_or_else(|| VmError::RuntimeError(
+                        format!("os.time: field '{name}' missing in date table")))?
+                } else { int_arg(v, "os.time")? };
+                if n.unsigned_abs() > (i32::MAX / 2) as u64 {
+                    return Err(VmError::RuntimeError(format!("os.time: field '{name}' is out-of-bound")));
                 }
-                int_arg(v, who)
+                Ok(n)
             };
-            let year  = field("year", "os.time")?;
-            let month = field("month", "os.time")?;
-            let day   = field("day", "os.time")?;
-            let hour   = if get("hour").is_nil() { 12 } else { int_arg(get("hour"), "os.time")? };
-            let min    = if get("min").is_nil() { 0 } else { int_arg(get("min"), "os.time")? };
-            let sec    = if get("sec").is_nil() { 0 } else { int_arg(get("sec"), "os.time")? };
+            let year  = field("year", None)?;
+            let month = field("month", None)?;
+            let day   = field("day", None)?;
+            let hour  = field("hour", Some(12))?;
+            let min   = field("min", Some(0))?;
+            let sec   = field("sec", Some(0))?;
             // isdst is read but ignored: Umbra's clock is UTC, which has
             // no DST, so mktime would not shift the result either.
             let _isdst = get("isdst").is_truthy();
