@@ -1,0 +1,21 @@
+@ An integer start with a float step (or limit/start float) makes a float loop.
+for i = 1, 2, 0.5 { print(i, math.type(i)) }
+for i = 3, 1, -1.0 { print(i) }
+for i = 1.0, 3 { print(i) }
+for i = 0.1, 0.35, 0.1 { print(i) }
+@ A NaN limit: integer loops skip, float loops run once (`not (limit < init)`).
+for i = 1, 0/0 { print("int nan") }
+for i = 1.0, 0/0 { print("float nan") }
+@ Integer loops clip a float limit to the integer range and never overflow.
+var n = 0
+for i = math.maxinteger - 1, math.huge { n = n + 1 if n > 5 { break } }
+print(n)
+n = 0
+for i = math.mininteger, -math.huge, math.mininteger { n = n + 1 if n > 5 { break } }
+print(n)
+n = 0
+for i = math.mininteger, math.huge, math.maxinteger { n = n + 1 print(i) if n > 5 { break } }
+print(n)
+for i = math.maxinteger - 2, math.maxinteger { print(i) }
+for i = math.mininteger + 2, math.mininteger, -1 { print(i) }
+for i = math.maxinteger, math.maxinteger - 1 { print("never") }

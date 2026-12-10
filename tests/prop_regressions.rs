@@ -9,7 +9,6 @@ mod common;
 use common::*;
 
 #[test]
-#[ignore = "open bug: parser.rs parse_primary drops the parentheses, so (f()) keeps every result"]
 fn parenthesized_call_truncates_to_one_value() {
     assert_output(
         "fn f() { return 1, 2 }
@@ -25,7 +24,6 @@ print((string.gsub(\"a\", \"a\", \"b\")))",
 }
 
 #[test]
-#[ignore = "open bug: interp.rs Op::Mod computes float % as x - floor(x/y)*y instead of Lua's fmod-based rule"]
 fn float_modulo_follows_lua_fmod_rule() {
     assert_output(
         "print(5 % math.huge, -5 % math.huge, 5 % -math.huge, -5 % -math.huge)
@@ -40,21 +38,18 @@ print(5.5 % -2, -5.5 % 2, 0.3 % 0.1, math.huge % 2)",
 }
 
 #[test]
-#[ignore = "open bug: value.rs canonical NaN (CANON_NAN) is a signaling NaN and as_float hands it to libm as-is; MSVC pow(sNaN, 0) is NaN"]
 fn pow_with_nan_operand_follows_c_pow() {
     // C99 pow: pow(x, ±0) is 1 for any x, pow(1, y) is 1 for any y.
     assert_output("let n = 0/0\nprint(n ^ 0, 1 ^ n, n ^ 0.0)", &["1.0\t1.0\t1.0"]);
 }
 
 #[test]
-#[ignore = "open bug: stdlib/format.rs '%f' prints NaN with Rust's Display (\"NaN\"); every other path prints \"nan\""]
 fn format_f_prints_nan_like_tostring() {
     assert_output("let n = 0/0\nprint(string.format(\"%f|%.2f|%e|%g\", n, n, n, n), tostring(n))",
         &["nan|nan|nan|nan\tnan"]);
 }
 
 #[test]
-#[ignore = "open bug: vm/ops.rs str_to_number trims with str::trim (Unicode White_Space); Lua skips only C isspace"]
 fn tonumber_trims_only_c_whitespace() {
     assert_output(
         "print(tonumber(\"\\u{a0}0\"), tonumber(\"\\u{2003}5\"), tonumber(\"5\\u{85}\"), tonumber(\"\\v7\\f\"))",
@@ -63,7 +58,6 @@ fn tonumber_trims_only_c_whitespace() {
 }
 
 #[test]
-#[ignore = "open bug: lexer.rs rejects hex integer literals over 16 digits (BadNumber); Lua wraps them modulo 2^64"]
 fn long_hex_literals_wrap() {
     assert_output(
         "print(0x10000000000000000, 0x1ffffffffffffffff, 0xAAAAAa0a0aa00aAa0)",
@@ -72,28 +66,23 @@ fn long_hex_literals_wrap() {
 }
 
 #[test]
-#[ignore = "open bug: storing under a nil key is silently dropped (Op::SetTable / Table::raw_set), and rawset accepts nil and NaN keys (stdlib/base.rs)"]
 fn nil_key_store_is_an_error() {
     let out = capture(
         "let t = {}
 var k = none
 print(pcall(fn() { t[k] = 1 }))
 print(pcall(fn() { t[k] = none }))
-print(pcall(rawset, t, none, 1))
-print(pcall(rawset, t, 0/0, 1))
 print(next(t))",
     );
-    assert_eq!(out.len(), 5, "{out:?}");
+    assert_eq!(out.len(), 3, "{out:?}");
     for line in &out[..2] {
         assert!(line.starts_with("false") && line.contains("index is nil"), "{line}");
     }
-    assert!(out[2].starts_with("false") && out[2].contains("index is nil"), "{}", out[2]);
-    assert!(out[3].starts_with("false") && out[3].contains("index is NaN"), "{}", out[3]);
-    assert_eq!(out[4], "nil");
+    assert_eq!(out[2], "nil");
 }
 
+
 #[test]
-#[ignore = "open bug: Op::SetTable raises 'table index is NaN' before consulting __newindex; Lua calls the metamethod for an absent key"]
 fn newindex_sees_nan_key() {
     assert_output(
         "let t = setmetatable({}, {__newindex = fn(t, k, v) { print(k != k, v) }})
@@ -183,7 +172,6 @@ print(n, sum, left)",
 }
 
 #[test]
-#[ignore = "open bug: stdlib/table.rs table.remove truncates the array part to n-1, dropping elements past the border"]
 fn table_remove_keeps_elements_past_the_border() {
     // #t may be 1 or 3 here; either way exactly one of t[1], t[3] goes.
     assert_output(
@@ -199,7 +187,6 @@ print(left)",
 }
 
 #[test]
-#[ignore = "open bug: parser.rs parse_table_constructor returns through `self.eat(..)?` without restoring ternary_depth, so parse_expr's `ternary_depth -= 1` underflows (debug builds panic)"]
 fn lex_error_inside_table_in_ternary_branch_does_not_panic() {
     // Found by the `compile` fuzzer.
     for src in ["x = a ? {1, \"unterminated", "x = a ? {1; 0x} : 2", "x = a ? {[1] = 2, \"\\q\"} : b"] {
@@ -209,7 +196,6 @@ fn lex_error_inside_table_in_ternary_branch_does_not_panic() {
 }
 
 #[test]
-#[ignore = "open bug: vm/interp.rs numeric for: an integer start with a float step keeps the first value an integer (Lua converts all three to float)"]
 fn float_step_makes_the_loop_float() {
     // Found by the differential tester.
     assert_output(
@@ -219,7 +205,6 @@ fn float_step_makes_the_loop_float() {
 }
 
 #[test]
-#[ignore = "open bug: vm/interp.rs numeric for with integer start/step and an infinite float limit overflows the counter into inf and never stops (Lua clips the limit to maxinteger/mininteger)"]
 fn integer_loop_with_infinite_limit_stops_at_the_integer_range() {
     // Found by the differential tester.
     assert_output(
@@ -237,7 +222,6 @@ print(n)",
 }
 
 #[test]
-#[ignore = "open bug: stdlib/string.rs string.sub treats a missing start index as 1 (Lua: 'number expected, got no value'), and string.find rejects an explicit nil init (Lua: optional)"]
 fn string_sub_and_find_optional_arguments() {
     // Found by the differential tester.
     let out = capture(
@@ -250,7 +234,6 @@ print(pcall(string.find, \"abc\", \"b\", none))",
 }
 
 #[test]
-#[ignore = "open bug: stdlib arity checks: type(), math.type(), rawequal(x) and setmetatable(t) succeed where Lua raises 'bad argument'"]
 fn missing_required_arguments_are_errors() {
     // Found by the differential tester (math.type of a call returning nothing).
     for call in ["type()", "math.type()", "rawequal(1)", "setmetatable({})"] {
@@ -260,7 +243,6 @@ fn missing_required_arguments_are_errors() {
 }
 
 #[test]
-#[ignore = "open divergence: stdlib/math.rs math.max/math.min coerce numeric strings and reject other strings; Lua 5.4 compares the arguments with `<`"]
 fn math_max_compares_like_less_than() {
     // Found by the differential tester.
     let out = capture(
@@ -269,4 +251,51 @@ print(math.max(\"a\", \"b\"), math.min(\"a\", \"b\"))",
     );
     assert!(out[0].starts_with("false"), "{out:?}");
     assert_eq!(out[1], "b\ta");
+}
+
+#[test]
+fn rawset_rejects_nil_and_nan_keys() {
+    assert_output(
+        "let t = {}
+print(pcall(rawset, t, none, 1))
+print(pcall(rawset, t, 0/0, 1))
+print(pcall(rawset, t, 1))
+print(next(t))",
+        &["false\ttable index is nil", "false\ttable index is NaN",
+          "false\tbad argument #3 to 'rawset' (value expected)", "nil"],
+    );
+}
+
+#[test]
+fn long_left_associative_chains_do_not_use_nesting_depth() {
+    // Lua accepts arbitrarily long chains; 300 terms used to hit the
+    // 100-level nesting limit.
+    for (op, want) in [("+", "300"), (" - ", "-298"), (" and ", "1"), (" or ", "1")] {
+        let src = format!("let a = 1\nprint(a{})", format!("{op}a").repeat(299));
+        assert_output(&src, &[want]);
+    }
+    // Genuine nesting is still limited.
+    let src = format!("print({}1{})", "-(".repeat(150), ")".repeat(150));
+    assert!(run_err(&src).contains("nesting"));
+}
+
+#[test]
+fn rawlen_ignores_len_metamethod() {
+    assert_output(
+        "let t = setmetatable({1, 2, 3}, {__len = fn() { return 99 }})
+print(#t, rawlen(t), rawlen(\"h\u{e9}\"))
+print(pcall(rawlen, 5))",
+        &["99\t3\t3", "false\tbad argument #1 to 'rawlen' (table or string expected)"],
+    );
+}
+
+#[test]
+fn string_optional_arguments_accept_nil() {
+    // luaL_optinteger / luaL_optlstring treat nil like an absent argument.
+    assert_output(
+        "print(string.rep(\"ab\", 2, none), string.match(\"abc\", \"c\", none))
+print(string.gsub(\"aaa\", \"a\", \"b\", none))
+for w in string.gmatch(\"a b\", \"%a\", none) { print(w) }",
+        &["abab\tc", "bbb\t3", "a", "b"],
+    );
 }

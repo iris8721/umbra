@@ -31,6 +31,7 @@ impl Vm {
     // __index resolution for a table whose own raw lookup of `key` already
     // missed (the dispatch loop has done that probe; repeating it here was a
     // measurable share of method-call cost).
+    #[cold]
     #[inline(never)]
     pub(crate) fn index_miss(&mut self, tbl: Value, key: Value) -> VmResult<Value> {
         let mut current = tbl;
@@ -50,6 +51,7 @@ impl Vm {
         Err(VmError::RuntimeError("'__index' chain too long; possible loop".into()))
     }
 
+    #[cold]
     #[inline(never)]
     pub(crate) fn table_newindex_chain(&mut self, tbl: Value, key: Value, val: Value) -> VmResult<()> {
         let mut current = tbl;
@@ -64,12 +66,15 @@ impl Vm {
                 return Ok(());
             }
             let mt_ptr = match mt_ptr {
-                None => { unsafe { table_ref(current) }.raw_set(key, val); return Ok(()); }
+                None => {
+                    if !unsafe { table_ref(current) }.try_set(key, val) { return Err(bad_key_err(key)); }
+                    return Ok(());
+                }
                 Some(p) => p,
             };
             let mm = unsafe { (*mt_ptr).raw_get(self.k_newindex) };
             if mm.is_nil() {
-                unsafe { table_ref(current) }.raw_set(key, val);
+                if !unsafe { table_ref(current) }.try_set(key, val) { return Err(bad_key_err(key)); }
                 return Ok(());
             }
             if mm.is_table() {
@@ -108,6 +113,7 @@ impl Vm {
         Ok(res.into_iter().next().unwrap_or(Value::nil()))
     }
 
+    #[cold]
     #[inline(never)]
     pub(crate) fn values_eq_mm(&mut self, a: Value, b: Value) -> VmResult<bool> {
         if a.raw_bits() == b.raw_bits() { return Ok(!a.is_nan()); }
@@ -121,6 +127,7 @@ impl Vm {
         Ok(values_equal(a, b))
     }
 
+    #[cold]
     #[inline(never)]
     pub(crate) fn value_lt_mm(&mut self, a: Value, b: Value) -> VmResult<bool> {
         if (a.is_number() && b.is_number()) || (a.is_string() && b.is_string()) {
@@ -135,6 +142,7 @@ impl Vm {
         Ok(res.into_iter().next().unwrap_or(Value::nil()).is_truthy())
     }
 
+    #[cold]
     #[inline(never)]
     pub(crate) fn value_le_mm(&mut self, a: Value, b: Value) -> VmResult<bool> {
         if (a.is_number() && b.is_number()) || (a.is_string() && b.is_string()) {

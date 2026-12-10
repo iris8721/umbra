@@ -1,0 +1,4 @@
+@ C99 pow: pow(x, +-0) is 1 for any x (NaN too), pow(1, y) is 1 for any y.
+let n = 0/0
+print(n ^ 0, 1 ^ n, n ^ 0.0, n ^ -0.0, 1.0 ^ n)
+print((0/0) ^ 0, 1 ^ (0/0))

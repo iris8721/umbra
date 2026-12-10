@@ -38,6 +38,10 @@ pub struct GcHeader {
     pub color: GcColor,
     pub kind: GcKind,
     pub finalized: bool,
+    // Per-kind spare byte (it sits in what would be padding). Tables: the
+    // number of inline hash slots allocated after the struct in the same
+    // pool block (0 = none), which the sweep needs to free the block.
+    pub extra: u8,
     // Index into Gc::fin_cands for tables that had a __gc metatable attached
     // (u32::MAX = not a candidate). Lets the sweep unlink a freed candidate
     // in O(1) instead of leaving a stale pointer for the next atomic.
@@ -51,7 +55,7 @@ impl GcHeader {
     // treating it as live — the same "not tracked, not collectable" the old
     // map gave.
     pub fn new(kind: GcKind) -> Self {
-        GcHeader { color: GcColor::Black, kind, finalized: false, fin_idx: u32::MAX, next: std::ptr::null_mut() }
+        GcHeader { color: GcColor::Black, kind, finalized: false, extra: 0, fin_idx: u32::MAX, next: std::ptr::null_mut() }
     }
 }
 
@@ -59,6 +63,11 @@ impl GcHeader {
 // keeps steps small enough that the longest pause is a small fraction of a
 // full cycle while amortizing the checkpoint round-trip.
 const STEP_GRANULE: usize = 4096;
+
+// Largest hash part (in slots, a power of two) a presized table keeps
+// inline: 8 slots hold up to 5 keys, covering typical record/object
+// constructors.
+const INLINE_SLOTS: usize = 8;
 
 pub struct Gc {
     head:        *mut GcHeader,
@@ -195,13 +204,31 @@ impl Gc {
     }
 
     // A table presized for `narr` array items and `nhash` keys (the
-    // constructor's field counts), so filling it never regrows.
+    // constructor's field counts), so filling it never regrows. A small
+    // hash part (up to INLINE_SLOTS slots) lives inline after the Table in
+    // the same pool block: one allocation, one free, one cache region.
     #[inline(always)]
     pub(crate) fn new_table_sized(&mut self, narr: usize, nhash: usize) -> *mut u8 {
-        let mut t = crate::vm::Table::new_in(self.pool);
-        if narr > 0 { t.array.reserve_exact(narr); }
-        if nhash > 0 { t.hash = crate::vm::KeyMap::with_keys_in(self.pool, nhash); }
-        self.new_obj(t)
+        use crate::vm::{KeyMap, Slot, Table};
+        let cap = if nhash > 0 { KeyMap::cap_for_keys(nhash) } else { 0 };
+        if cap == 0 || cap > INLINE_SLOTS {
+            let mut t = Table::new_in(self.pool);
+            if narr > 0 { t.array.reserve_exact(narr); }
+            if nhash > 0 { t.hash = KeyMap::with_keys_in(self.pool, nhash); }
+            return self.new_obj(t);
+        }
+        let size = std::mem::size_of::<Table>() + cap * std::mem::size_of::<Slot>();
+        unsafe {
+            let p = (*self.pool).alloc(size) as *mut Table;
+            let slots = (p as *mut u8).add(std::mem::size_of::<Table>()) as *mut Slot;
+            let mut t = Table::new_in(self.pool);
+            t.hash = KeyMap::inline_at(self.pool, slots, cap);
+            if narr > 0 { t.array.reserve_exact(narr); }
+            t.gc.extra = cap as u8;
+            p.write(t);
+            self.register(p as *mut u8);
+            p as *mut u8
+        }
     }
 
     // A registered closure for `proto` with `n` nil upvalue slots inline;
@@ -761,7 +788,11 @@ fn free_object(pool: *mut crate::pool::Pool, ptr: usize, kind: GcKind) {
                 (*pool).free(ptr as *mut u8, size);
             }
             GcKind::Bytes   => release::<RtBytes>(pool, ptr),
-            GcKind::Table   => release::<Table>(pool, ptr),
+            GcKind::Table   => {
+                let size = table_block_size((*(ptr as *const Table)).gc.extra);
+                std::ptr::drop_in_place(ptr as *mut Table);
+                (*pool).free(ptr as *mut u8, size);
+            }
             GcKind::Closure => (*pool).free(ptr as *mut u8, crate::vm::closure_alloc_size((*(ptr as *const LuaClosure)).nupvals)),
             GcKind::BigInt  => release::<GcBigInt>(pool, ptr),
             GcKind::Native  => release::<NativeFn>(pool, ptr),
@@ -769,6 +800,12 @@ fn free_object(pool: *mut crate::pool::Pool, ptr: usize, kind: GcKind) {
             GcKind::Cell    => release::<UpCell>(pool, ptr),
         }
     }
+}
+
+// Pool bytes of a Table's own block: the struct plus `inline` inline slots.
+#[inline(always)]
+fn table_block_size(inline: u8) -> usize {
+    std::mem::size_of::<crate::vm::Table>() + inline as usize * std::mem::size_of::<crate::vm::Slot>()
 }
 
 // Heap bytes an object holds, for the byte-paced collection trigger: the
@@ -789,7 +826,7 @@ fn object_bytes(ptr: usize, kind: GcKind) -> usize {
             }
             GcKind::Table => {
                 let t = &*(ptr as *const Table);
-                std::mem::size_of::<Table>()
+                table_block_size(t.gc.extra)
                     + t.array.capacity() * std::mem::size_of::<Value>()
                     + t.hash.capacity_bytes()
             }

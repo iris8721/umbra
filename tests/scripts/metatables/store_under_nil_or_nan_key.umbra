@@ -1,0 +1,16 @@
+@ A raw store under nil or NaN errors; __newindex sees those keys first
+@ (they are never present), and reads just miss.
+fn try(f) {
+    let ok, e = pcall(f)
+    print(ok, string.sub(e, -18))
+}
+try(fn() { let t = {} t[none] = 1 })
+try(fn() { let t = {} t[none] = none })
+try(fn() { let t = {} t[0/0] = 1 })
+try(fn() { let t = setmetatable({}, {}) t[none] = 1 })
+try(fn() { let t = setmetatable({}, {__newindex = {}}) t[0/0] = 1 })
+try(fn() { let t = {1, 2} var k = none t[k] = 3 })
+let t = setmetatable({}, {__newindex = fn(t, k, v) { print(k != k, k == none, v) }})
+t[0/0] = 2
+t[none] = 3
+print(t[none], ({})[0/0], rawget(t, 0/0))

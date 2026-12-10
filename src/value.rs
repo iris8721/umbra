@@ -32,6 +32,7 @@ const PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// The one bit pattern every NaN float is stored as (see the layout notes).
 pub const CANON_NAN: u64 = 0x7FF0_0000_0000_0001;
+const QUIET_NAN: u64 = 0x7FF8_0000_0000_0000;
 
 // The tag is 4 bits: the sign bit (63) sits above the low 3 bits at 50..48.
 // Sign-set tags (8..15) are the original kinds; sign-clear tags (0..7) are
@@ -227,15 +228,23 @@ impl Value {
         None
     }
 
+    // The canonical NaN is a signaling pattern (see CANON_NAN); handing it
+    // to libm as-is breaks C99 identities like pow(NaN, 0) == 1 (MSVC's pow
+    // returns NaN for a signaling operand), so extraction yields a quiet NaN.
+    #[inline(always)]
+    fn float_bits(self) -> f64 {
+        f64::from_bits(if self.0 == CANON_NAN { QUIET_NAN } else { self.0 })
+    }
+
     #[inline(always)]
     pub fn as_float(self) -> Option<f64> {
         if !self.is_float() { return None; }
-        Some(f64::from_bits(self.0))
+        Some(self.float_bits())
     }
 
     #[inline(always)]
     pub fn to_float(self) -> Option<f64> {
-        if self.is_float() { return Some(f64::from_bits(self.0)); }
+        if self.is_float() { return Some(self.float_bits()); }
         self.as_int().map(|n| n as f64)
     }
 

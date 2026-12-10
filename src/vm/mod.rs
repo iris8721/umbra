@@ -225,11 +225,17 @@ impl Vm {
 
     /// The only correct way to box an arbitrary i64: Value::int() alone
     /// truncates anything outside INLINE_INT_MIN..=INLINE_INT_MAX.
-    #[inline]
+    #[inline(always)]
     pub fn make_int(&mut self, n: i64) -> Value {
         if (crate::value::INLINE_INT_MIN..=crate::value::INLINE_INT_MAX).contains(&n) {
             return Value::int(n);
         }
+        self.make_bigint(n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn make_bigint(&mut self, n: i64) -> Value {
         let ptr = self.gc.new_obj(GcBigInt { gc: crate::gc::GcHeader::new(crate::gc::GcKind::BigInt), n });
         Value::bigint(ptr)
     }

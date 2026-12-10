@@ -83,6 +83,7 @@ pub(crate) fn reg_name(proto: &Proto, pc: usize, reg: usize) -> Option<(&'static
 
 // ` (kind 'name')` suffix for the value in `reg` at `pc`, or "" when the
 // register's provenance can't be named.
+#[cold]
 pub(crate) fn varinfo(proto: &Proto, pc: usize, reg: usize) -> String {
     match reg_name(proto, pc, reg) {
         Some((kind, name)) => format!(" ({kind} '{name}')"),
@@ -129,6 +130,7 @@ pub(crate) fn has_position_prefix(msg: &str) -> bool {
 // Rebuilds a bare "attempt to compare" error with operand names appended.
 // Other errors (metamethod failures, already-positioned messages) pass
 // through untouched.
+#[cold]
 pub(crate) fn name_order_err(e: VmError, proto: &Proto, pc: usize, a: Value, b: Value, ra: usize, rb: usize) -> VmError {
     match &e {
         VmError::RuntimeError(m) if m.starts_with("attempt to compare") => {

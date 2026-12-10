@@ -244,8 +244,8 @@ impl TableKey {
         if v.is_float() {
             let f = v.as_float().unwrap();
             if let Some(i) = float_key_int(f) { return Some(TableKey::Int(i)); }
-            // NaN is never a key: reads miss, raw writes are dropped (the
-            // VM raises "table index is NaN" before a script store).
+            // NaN is never a key: reads miss, raw writes are dropped
+            // (Table::try_set reports them; script stores raise an error).
             if f.is_nan() { return None; }
             return Some(TableKey::Ptr(f.to_bits()));
         }
@@ -281,25 +281,33 @@ pub struct KeyMap {
 pub(crate) type Slot = (u64, TableKey, Value);
 
 // The slot array, allocated from the owning VM's pool (null: the global
-// allocator — the globals table and tables built outside a VM). Derefs to
-// a slice of all `cap` slots.
+// allocator — the globals table and tables built outside a VM), or inline:
+// a small presized table's slots live in the same pool block as the Table
+// itself (see Gc::new_table_sized), are freed with it, and are simply
+// abandoned if the map outgrows them. Derefs to a slice of all `cap` slots.
 pub(crate) struct SlotBuf {
     ptr: *mut Slot,
     cap: usize,
     pool: *mut crate::pool::Pool,
+    inline: bool,
 }
 
 impl SlotBuf {
     fn empty(pool: *mut crate::pool::Pool) -> Self {
-        SlotBuf { ptr: std::ptr::NonNull::dangling().as_ptr(), cap: 0, pool }
+        SlotBuf { ptr: std::ptr::NonNull::dangling().as_ptr(), cap: 0, pool, inline: false }
     }
 
     fn with_cap(pool: *mut crate::pool::Pool, cap: usize) -> Self {
         let ptr = crate::pool::alloc_in(pool, cap * std::mem::size_of::<Slot>()) as *mut Slot;
+        Self::init(ptr, cap);
+        SlotBuf { ptr, cap, pool, inline: false }
+    }
+
+    #[inline(always)]
+    fn init(ptr: *mut Slot, cap: usize) {
         for i in 0..cap {
             unsafe { ptr.add(i).write((0u64, TableKey::Bool(false), Value::nil())); }
         }
-        SlotBuf { ptr, cap, pool }
     }
 }
 
@@ -316,7 +324,7 @@ impl std::ops::DerefMut for SlotBuf {
 
 impl Drop for SlotBuf {
     fn drop(&mut self) {
-        if self.cap > 0 {
+        if self.cap > 0 && !self.inline {
             unsafe { crate::pool::free_in(self.pool, self.ptr as *mut u8, self.cap * std::mem::size_of::<Slot>()); }
         }
     }
@@ -325,16 +333,29 @@ impl Drop for SlotBuf {
 impl KeyMap {
     pub(crate) fn new_in(pool: *mut crate::pool::Pool) -> Self { KeyMap { slots: SlotBuf::empty(pool), len: 0, used: 0 } }
 
-    // Sized so `n` keys fit without a grow (load factor below 3/4).
-    pub(crate) fn with_keys_in(pool: *mut crate::pool::Pool, n: usize) -> Self {
-        if n == 0 { return Self::new_in(pool); }
-        let cap = (n * 4 / 3 + 1).next_power_of_two().max(4);
-        KeyMap { slots: SlotBuf::with_cap(pool, cap), len: 0, used: 0 }
+    // Slot capacity that fits `n` keys without a grow (load factor below 3/4).
+    #[inline(always)]
+    pub(crate) fn cap_for_keys(n: usize) -> usize {
+        (n * 4 / 3 + 1).next_power_of_two().max(4)
     }
 
-    // Heap bytes held by the slot array, for the GC's byte-paced trigger.
+    pub(crate) fn with_keys_in(pool: *mut crate::pool::Pool, n: usize) -> Self {
+        if n == 0 { return Self::new_in(pool); }
+        KeyMap { slots: SlotBuf::with_cap(pool, Self::cap_for_keys(n)), len: 0, used: 0 }
+    }
+
+    // A map over `cap` (a power of two) slots at `ptr`, owned by the
+    // enclosing allocation: never freed by the map itself.
+    #[inline(always)]
+    pub(crate) unsafe fn inline_at(pool: *mut crate::pool::Pool, ptr: *mut Slot, cap: usize) -> Self {
+        SlotBuf::init(ptr, cap);
+        KeyMap { slots: SlotBuf { ptr, cap, pool, inline: true }, len: 0, used: 0 }
+    }
+
+    // Heap bytes held by a separately allocated slot array, for the GC's
+    // byte-paced trigger (inline slots are counted with their table).
     pub fn capacity_bytes(&self) -> usize {
-        self.slots.len() * std::mem::size_of::<Slot>()
+        if self.slots.inline { 0 } else { self.slots.len() * std::mem::size_of::<Slot>() }
     }
 
     #[inline(always)]
@@ -494,8 +515,24 @@ impl KeyMap {
     #[inline(always)]
     pub(crate) fn set_str_hinted(&mut self, k: *mut u8, v: Value, hint: &Cell<u32>) {
         let i = hint.get() as usize;
-        if let Some((tag, TableKey::Str(p), sv)) = self.slots.get_mut(i) {
-            if *tag > 1 && *p == k { *sv = v; return; }
+        let cap = self.slots.len();
+        if i < cap {
+            let fits = (self.used + 1) * 4 < cap * 3;
+            let slot = unsafe { self.slots.get_unchecked_mut(i) };
+            if slot.0 > 1 {
+                if let TableKey::Str(p) = slot.1 { if p == k { slot.2 = v; return; } }
+            } else if slot.0 == 0 && fits {
+                // A fresh table filled like the last one this instruction
+                // saw: an empty hinted slot that is the key's home slot
+                // means the key is absent and lands right there.
+                let h = Self::key_hash(&TableKey::Str(k));
+                if (h as usize >> 2) & (cap - 1) == i {
+                    *slot = (h, TableKey::Str(k), v);
+                    self.len += 1;
+                    self.used += 1;
+                    return;
+                }
+            }
         }
         let at = self.insert(TableKey::Str(k), v);
         hint.set(at as u32);
@@ -578,8 +615,17 @@ impl Table {
         })
     }
 
+    // Raw store that drops nil and NaN keys (callers that must reject them
+    // use try_set).
     #[inline(always)]
     pub fn raw_set(&mut self, key: Value, val: Value) {
+        let _ = self.try_set(key, val);
+    }
+
+    // Raw store; false (nothing stored) when the key is nil or NaN, which
+    // a script-level store must report as "table index is nil/NaN".
+    #[inline(always)]
+    pub fn try_set(&mut self, key: Value, val: Value) -> bool {
         // Incremental-GC write barrier: a black table has already been
         // scanned this cycle, so storing a white key/value into it would
         // leave a live object for the sweep to free. One predictable branch
@@ -591,17 +637,17 @@ impl Table {
                 }
             });
         }
-        if key.is_int() && self.set_array(key.as_int().unwrap(), val) { return; }
+        if key.is_int() && self.set_array(key.as_int().unwrap(), val) { return true; }
         // Integral float keys store as the integer key (array part too;
         // from_value maps the rest to TableKey::Int as well).
         if key.is_float() {
             if let Some(i) = float_key_int(key.as_float().unwrap()) {
-                if self.set_array(i, val) { return; }
+                if self.set_array(i, val) { return true; }
             }
         }
-        if let Some(k) = TableKey::from_value(key) {
-            if val.is_nil() { self.hash.remove(&k); } else { self.hash.insert(k, val); }
-        }
+        let Some(k) = TableKey::from_value(key) else { return false };
+        if val.is_nil() { self.hash.remove(&k); } else { self.hash.insert(k, val); }
+        true
     }
 
     // Stores into the array part when `i` is in it or appends to it; false

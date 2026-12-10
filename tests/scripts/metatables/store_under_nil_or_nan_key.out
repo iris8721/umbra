@@ -1,0 +1,9 @@
+false	table index is nil
+false	table index is nil
+false	table index is NaN
+false	table index is nil
+false	table index is NaN
+false	table index is nil
+true	false	2
+false	true	3
+nil	nil	nil
