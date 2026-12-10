@@ -1,7 +1,8 @@
 //! Per-VM size-class allocator for GC objects and the buffers they own
-//! (inline string bytes, table hash slots); see DESIGN.md ("A per-VM pool
-//! allocator"). Blocks up to 64 KB come from per-class free lists carved out
-//! of 256 KB chunks; larger ones go to the global allocator.
+//! (inline string bytes, table hash slots). Per VM rather than a global
+//! allocator, so the host keeps its own. Blocks up to 64 KB come from
+//! per-class free lists carved out of 256 KB chunks; larger ones go to the
+//! global allocator.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 

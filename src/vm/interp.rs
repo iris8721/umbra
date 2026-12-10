@@ -127,7 +127,7 @@ impl Vm {
                 }}
             }
             // GC/budget checkpoint, only where a loop can spin (backward jumps,
-            // calls, returns) or a GC object was just created; see DESIGN.md.
+            // calls, returns) or a GC object was just created.
             macro_rules! ck {
                 () => {
                     self.step_count += 1;

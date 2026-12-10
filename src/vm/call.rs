@@ -3,7 +3,7 @@
 use super::*;
 
 // Script call depth limit (LUAI_MAXSTACK-like: frames live on the heap, so
-// this bounds memory, not the Rust stack); see DESIGN.md ("Recursion limits").
+// this bounds memory, not the Rust stack).
 pub(crate) const MAX_FRAMES: usize = 200_000;
 // Register-stack ceiling in slots (Lua's LUAI_MAXSTACK).
 pub(crate) const MAX_STACK_SLOTS: usize = 1_000_000;

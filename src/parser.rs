@@ -66,8 +66,7 @@ pub struct Parser<'src> {
     ternary_depth: u32,
 }
 
-// Nesting limit, below Lua's ~200 C levels since these frames are fatter;
-// see DESIGN.md ("Recursion limits").
+// Nesting limit, below Lua's ~200 C levels since these frames are fatter.
 pub(crate) const MAX_DEPTH: u32 = 100;
 // Lua has no limit on operator chains; this one only keeps the AST's
 // recursive drop well inside a 2 MiB stack.

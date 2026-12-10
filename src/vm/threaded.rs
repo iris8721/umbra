@@ -1,8 +1,15 @@
 // Tail-call threaded dispatch. Included into vm/mod.rs when build.rs sets
 // cfg(umbra_threaded): optimized x86_64 builds. Handlers cover the match
-// loop's fast paths and hand everything else back to run_inner; the rules
-// that keep the chain off the native stack are in DESIGN.md ("Threaded
-// dispatch by tail call").
+// loop's fast paths and hand everything else back to run_inner.
+//
+// Each handler must end in a call LLVM compiles to `jmp`, or the native stack
+// grows per instruction:
+// - `sysv64-unwind` ABI: Win64 passes only four arguments in registers, and
+//   plain `sysv64` adds abort landing pads that force a frame.
+// - Never pass the address of a local (a key by reference, a `Result` through
+//   memory) to a call; helpers take and return scalars, errors go in th_err.
+// - Hot handlers make no calls; work that must call out continues in a
+//   separate handler-shaped function reached by tail call.
 
 macro_rules! th {
     ($(#[$m:meta])* fn $name:ident($vm:ident, $ip:ident, $base:ident, $i:ident, $proto:ident) $body:block) => {
