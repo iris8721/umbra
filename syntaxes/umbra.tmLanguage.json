@@ -4,26 +4,47 @@
   "scopeName": "source.umbra",
   "fileTypes": ["umbra"],
   "patterns": [
-    { "include": "#comments" },
-    { "include": "#strings" },
-    { "include": "#numbers" },
-    { "include": "#keywords" },
-    { "include": "#labels" },
-    { "include": "#attributes" },
-    { "include": "#operators" },
-    { "include": "#functions" }
+    { "include": "#expression" }
   ],
   "repository": {
+    "expression": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#long-strings" },
+        { "include": "#strings" },
+        { "include": "#numbers" },
+        { "include": "#keywords" },
+        { "include": "#labels" },
+        { "include": "#attributes" },
+        { "include": "#functions" },
+        { "include": "#operators" },
+        { "include": "#braces" }
+      ]
+    },
     "comments": {
       "patterns": [
         {
           "name": "comment.block.umbra",
           "begin": "/\\*",
-          "end": "\\*/"
+          "end": "\\*/",
+          "beginCaptures": { "0": { "name": "punctuation.definition.comment.umbra" } },
+          "endCaptures": { "0": { "name": "punctuation.definition.comment.umbra" } }
         },
         {
-          "name": "comment.line.at.umbra",
-          "match": "@.*$"
+          "name": "comment.line.at-sign.umbra",
+          "match": "(@).*$",
+          "captures": { "1": { "name": "punctuation.definition.comment.umbra" } }
+        }
+      ]
+    },
+    "long-strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.other.multiline.umbra",
+          "begin": "\\[(=*)\\[",
+          "end": "\\]\\1\\]",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.umbra" } },
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.umbra" } }
         }
       ]
     },
@@ -32,7 +53,9 @@
         {
           "name": "string.quoted.double.umbra",
           "begin": "\"",
-          "end": "\"",
+          "end": "\"|$",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.umbra" } },
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.umbra" } },
           "patterns": [
             { "include": "#escapes" },
             { "include": "#interpolation" }
@@ -41,7 +64,9 @@
         {
           "name": "string.quoted.single.umbra",
           "begin": "'",
-          "end": "'",
+          "end": "'|$",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.umbra" } },
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.umbra" } },
           "patterns": [
             { "include": "#escapes" },
             { "include": "#interpolation" }
@@ -53,7 +78,11 @@
       "patterns": [
         {
           "name": "constant.character.escape.umbra",
-          "match": "\\\\(u\\{[0-9a-fA-F]+\\}|x[0-9a-fA-F]{2}|.)"
+          "match": "\\\\(?:[abfnrtv\\\\'\"$]|z\\s*|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\}|[0-9]{1,3}|$)"
+        },
+        {
+          "name": "invalid.illegal.escape.umbra",
+          "match": "\\\\."
         }
       ]
     },
@@ -61,20 +90,27 @@
       "patterns": [
         {
           "name": "meta.interpolation.umbra",
+          "contentName": "source.umbra.embedded",
           "begin": "\\$\\{",
           "end": "\\}",
-          "beginCaptures": {
-            "0": { "name": "punctuation.section.interpolation.begin.umbra" }
-          },
-          "endCaptures": {
-            "0": { "name": "punctuation.section.interpolation.end.umbra" }
-          },
+          "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.umbra" } },
+          "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.umbra" } },
           "patterns": [
-            { "include": "#comments" },
-            { "include": "#strings" },
-            { "include": "#numbers" },
-            { "include": "#keywords" },
-            { "include": "#operators" }
+            { "include": "#expression" }
+          ]
+        }
+      ]
+    },
+    "braces": {
+      "patterns": [
+        {
+          "comment": "Balanced braces so a table or block inside ${...} does not end the interpolation early.",
+          "begin": "\\{",
+          "end": "\\}",
+          "beginCaptures": { "0": { "name": "punctuation.section.braces.begin.umbra" } },
+          "endCaptures": { "0": { "name": "punctuation.section.braces.end.umbra" } },
+          "patterns": [
+            { "include": "#expression" }
           ]
         }
       ]
@@ -82,12 +118,20 @@
     "numbers": {
       "patterns": [
         {
-          "name": "constant.numeric.hex.umbra",
-          "match": "\\b0[xX][0-9a-fA-F_]+(\\.[0-9a-fA-F_]*)?([pP][+-]?[0-9]+)?\\b"
+          "name": "constant.numeric.float.hexadecimal.umbra",
+          "match": "\\b0[xX][0-9a-fA-F_]*(?:\\.(?!\\.)[0-9a-fA-F_]*(?:[pP][+-]?[0-9]+)?|[pP][+-]?[0-9]+)"
         },
         {
-          "name": "constant.numeric.float.umbra",
-          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9]+)?\\b|\\.[0-9][0-9_]*([eE][+-]?[0-9]+)?\\b"
+          "name": "constant.numeric.integer.hexadecimal.umbra",
+          "match": "\\b0[xX][0-9a-fA-F_]*"
+        },
+        {
+          "name": "constant.numeric.float.decimal.umbra",
+          "match": "\\b[0-9][0-9_]*(?:\\.(?!\\.)[0-9_]*(?:[eE][+-]?[0-9]*)?|[eE][+-]?[0-9]*)|(?<![.\\w])\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]*)?"
+        },
+        {
+          "name": "constant.numeric.integer.decimal.umbra",
+          "match": "\\b[0-9][0-9_]*"
         }
       ]
     },
@@ -95,7 +139,7 @@
       "patterns": [
         {
           "name": "keyword.control.umbra",
-          "match": "\\b(if|else|while|for|in|return|break|continue|switch|case|goto|repeat|until|yield)\\b"
+          "match": "\\b(if|else|while|for|in|do|return|break|continue|switch|case|goto|repeat|until|yield)\\b"
         },
         {
           "name": "storage.type.umbra",
@@ -110,8 +154,12 @@
           "match": "\\b(none|true|false)\\b"
         },
         {
-          "name": "variable.language.umbra",
-          "match": "\\b(self|\\.\\.\\.)\\b"
+          "name": "variable.language.self.umbra",
+          "match": "\\bself\\b"
+        },
+        {
+          "name": "variable.language.vararg.umbra",
+          "match": "\\.\\.\\.(?!\\.)"
         }
       ]
     },
@@ -119,7 +167,7 @@
       "patterns": [
         {
           "name": "entity.name.label.umbra",
-          "match": "::[A-Za-z_][A-Za-z0-9_]*::"
+          "match": "::\\s*[A-Za-z_][A-Za-z0-9_]*\\s*::"
         }
       ]
     },
@@ -127,7 +175,7 @@
       "patterns": [
         {
           "name": "storage.modifier.umbra",
-          "match": "<(close|const)>"
+          "match": "<\\s*close\\s*>"
         }
       ]
     },
@@ -135,7 +183,11 @@
       "patterns": [
         {
           "name": "keyword.operator.umbra",
-          "match": "(\\+\\+|--|//=|<<=|>>=|\\.\\.=|&=|\\|=|~=|\\^=|\\+=|-=|\\*=|/=|%=|==|!=|<=|>=|//|<<|>>|\\.\\.|&&|\\|\\||[+*/%^#&~|<>=?:.\\-])"
+          "match": "\\+\\+|--|//=|<<=|>>=|\\.\\.=|&=|\\|=|~=|\\^=|\\+=|-=|\\*=|/=|%=|==|!=|<=|>=|//|<<|>>|\\.\\.|[+*/%^#&~|<>=?\\-]"
+        },
+        {
+          "name": "punctuation.separator.umbra",
+          "match": "[,;:.]"
         }
       ]
     },
@@ -143,7 +195,7 @@
       "patterns": [
         {
           "name": "entity.name.function.umbra",
-          "match": "(?<=\\bfn\\s)[A-Za-z_][A-Za-z0-9_.:]*"
+          "match": "(?<=\\bfn\\s)[A-Za-z_][A-Za-z0-9_]*(?:\\s*[.:]\\s*[A-Za-z_][A-Za-z0-9_]*)*"
         },
         {
           "name": "support.function.umbra",
