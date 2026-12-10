@@ -1,0 +1,4 @@
+let y, m, d = string.match("2026-07-19", "(%d+)-(%d+)-(%d+)")
+print(y)
+print(m)
+print(d)

@@ -1,0 +1,7 @@
+
+let co = coroutine.create(fn() { return 42 })
+var ok, v = coroutine.resume(co)
+print(ok, v)
+print(coroutine.status(co))
+ok, v = coroutine.resume(co)
+print(ok)

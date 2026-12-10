@@ -1,0 +1,9 @@
+fn res(name) { return { close = fn(self, e) { print("close " .. name .. " got " .. tostring(e)) } } }
+let ok, err = pcall(fn() {
+    let a <close> = res("a")
+    let b <close> = res("b")
+    error("x")
+})
+print(ok, err)
+@ The pending error reaches close() as its second argument, and
+@ nested scopes close innermost-first.

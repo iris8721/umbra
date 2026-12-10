@@ -1,0 +1,4 @@
+var s = "a"
+s ..= "b"
+s ..= "c"
+print(s)

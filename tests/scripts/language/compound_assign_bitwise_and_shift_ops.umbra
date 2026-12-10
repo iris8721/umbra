@@ -1,0 +1,7 @@
+var x = 0xF0
+x &= 0x3C  print(x)
+x |= 0x01  print(x)
+x ~= 0xFF  print(x)
+x = 1
+x <<= 4    print(x)
+x >>= 2    print(x)

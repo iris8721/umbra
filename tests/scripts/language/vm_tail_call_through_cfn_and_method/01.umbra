@@ -1,0 +1,3 @@
+@ Host-function tail calls still return through the reused frame.
+fn f() { return tostring(42) }
+print(f())

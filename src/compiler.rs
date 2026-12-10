@@ -2180,3 +2180,37 @@ pub fn compile(block: Block, source: Option<String>) -> CResult<Proto> {
     Ok(proto)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disasm(p: &Proto) -> String {
+        let mut out = String::new();
+        fn dump(p: &Proto, depth: usize, out: &mut String) {
+            use crate::chunk::*;
+            let pad = "  ".repeat(depth);
+            out.push_str(&format!("{pad}proto params={} vararg={} regs={} consts={}\n",
+                p.params, p.is_vararg, p.max_regs, p.consts.len()));
+            for (i, &ins) in p.code.iter().enumerate() {
+                let op = Op::from_u8(iop(ins)).map(|o| format!("{o:?}")).unwrap_or_else(|| "?".into());
+                out.push_str(&format!("{pad}{i:4} {op:10} a={} b={} c={} bx={} sbx={}\n",
+                    ia(ins), ib(ins), ic(ins), ibx(ins), isbx(ins)));
+            }
+            for c in p.protos.iter() { dump(c, depth + 1, out); }
+        }
+        dump(p, 0, &mut out);
+        out
+    }
+
+    #[test]
+    fn vm_superinstructions_emitted() {
+        let (block, errs) = crate::parse("fn f(n) { if n < 2 { return n } return f(n - 1) }");
+        assert!(errs.is_empty());
+        let proto = compile(block, None).unwrap();
+        let dump = disasm(&proto);
+        assert!(dump.contains("LtI"), "{dump}");
+        assert!(dump.contains("SubI"), "{dump}");
+        assert!(dump.contains("TailCall"), "{dump}");
+    }
+}

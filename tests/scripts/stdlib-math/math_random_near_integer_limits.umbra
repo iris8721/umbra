@@ -1,0 +1,2 @@
+let r = math.random(math.maxinteger - 1, math.maxinteger)
+print(r >= math.maxinteger - 1 and r <= math.maxinteger)

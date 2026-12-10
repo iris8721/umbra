@@ -1,0 +1,7 @@
+
+let co = coroutine.create(fn() { yield() })
+print(coroutine.status(co))
+coroutine.resume(co)
+print(coroutine.status(co))
+coroutine.resume(co)
+print(coroutine.status(co))

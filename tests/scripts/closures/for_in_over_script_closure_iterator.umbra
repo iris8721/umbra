@@ -1,0 +1,7 @@
+fn range(n) {
+    var i = 0
+    return fn() { i = i + 1; if i <= n { return i } }
+}
+for v in range(3) { print(v) }
+fn step(state, ctrl) { if ctrl < state { return ctrl + 1, ctrl * 10 } }
+for i, v in step, 3, 0 { print(i, v) }

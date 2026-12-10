@@ -1,0 +1,4 @@
+@ Interpolated strings work as call arguments too.
+fn f(s) { return s }
+let n = "x"
+print(f"${n}")

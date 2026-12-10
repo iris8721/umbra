@@ -969,3 +969,73 @@ impl<'src> Parser<'src> {
 pub fn parse(src: &str) -> (Block, Vec<ParseError>) {
     Parser::parse_chunk(src)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_while_loop() {
+        use crate::ast::Stmt;
+        let (block, errs) = parse("while true { let x = 1 }");
+        assert!(errs.is_empty(), "{:?}", errs);
+        assert!(matches!(block.stmts[0], Stmt::While { .. }));
+    }
+
+    #[test]
+    fn parse_for_numeric() {
+        use crate::ast::Stmt;
+        let (block, errs) = parse("for i = 1, 10, 2 { }");
+        assert!(errs.is_empty(), "{:?}", errs);
+        assert!(matches!(block.stmts[0], Stmt::ForNum { .. }));
+    }
+
+    #[test]
+    fn parse_function_call() {
+        use crate::ast::Stmt;
+        let (block, errs) = parse("print(\"hello\", 42)");
+        assert!(errs.is_empty(), "{:?}", errs);
+        assert!(matches!(block.stmts[0], Stmt::Call(_)));
+    }
+
+    #[test]
+    fn parse_table_constructor() {
+        let (_block, errs) = parse(r#"let t = { x = 1, [2] = 3, "val" }"#);
+        assert!(errs.is_empty(), "{:?}", errs);
+    }
+
+    #[test]
+    fn parse_binary_precedence() {
+        use crate::ast::{Expr, Binop};
+        let (block, errs) = parse("let _ = 1 + 2 * 3");
+        assert!(errs.is_empty(), "{:?}", errs);
+        if let crate::ast::Stmt::Local { values, .. } = &block.stmts[0] {
+            assert!(matches!(values[0], Expr::Binop { op: Binop::Add, .. }));
+        }
+    }
+
+    #[test]
+    fn parse_coroutine_yield() {
+        let (_block, errs) = parse("while true { aimbot() yield() }");
+        assert!(errs.is_empty(), "{:?}", errs);
+    }
+
+    #[test]
+    fn parse_closure_expr() {
+        let (_block, errs) = parse("let f = |x| x * 2");
+        assert!(errs.is_empty(), "{:?}", errs);
+    }
+
+    #[test]
+    fn parse_bare_expression_statement_is_an_error() {
+        let (_block, errs) = parse("fn double(x) { x * 2 }");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].to_string().contains("only via 'return'"), "{}", errs[0]);
+    }
+
+    #[test]
+    fn parse_error_recovery() {
+        let (_block, errs) = parse("let x = @@@");
+        assert!(!errs.is_empty());
+    }
+}

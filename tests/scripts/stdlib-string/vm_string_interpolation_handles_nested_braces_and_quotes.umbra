@@ -1,0 +1,3 @@
+fn f(x) { return x }
+print("value: ${f({a = 1}).a}")
+print("quoted: ${f("}")}")

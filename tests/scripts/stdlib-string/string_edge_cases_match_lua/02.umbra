@@ -1,0 +1,1 @@
+print(string.rep("ab", 0), "|", string.rep("ab", -1), "|", string.rep("ab", 3, "-"), "|", string.rep("", 5))

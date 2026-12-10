@@ -1,0 +1,11 @@
+
+Vec = {}
+Vec.__index = Vec
+Vec.__add = fn(a, b) { return setmetatable({ x = a.x + b.x }, Vec) }
+Vec.__tostring = fn(v) { return "Vec(" .. v.x .. ")" }
+fn Vec.new(x) { return setmetatable({ x = x }, Vec) }
+
+let a = Vec.new(3)
+let b = Vec.new(7)
+let c = a + b
+print(tostring(c))

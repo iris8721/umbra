@@ -1,0 +1,2 @@
+@ random(0) is a full-range integer, like Lua.
+print(math.type(math.random(0)))

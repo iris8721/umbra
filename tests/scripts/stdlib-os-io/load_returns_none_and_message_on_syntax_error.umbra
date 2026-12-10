@@ -1,0 +1,2 @@
+let f, msg = load("syntax error here")
+print(f, type(msg))

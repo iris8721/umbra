@@ -1,0 +1,1 @@
+print(string.byte("héllo", 1, 4))

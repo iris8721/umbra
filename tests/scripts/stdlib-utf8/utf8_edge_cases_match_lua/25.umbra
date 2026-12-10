@@ -1,0 +1,1 @@
+print(utf8.codepoint("😀"), utf8.codepoint("😀", 1, 4))

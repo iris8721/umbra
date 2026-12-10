@@ -1,0 +1,5 @@
+let packed = string.pack("<i4B", 300, 7)
+let n, b, pos = string.unpack("<i4B", packed)
+print(n)
+print(b)
+print(pos)

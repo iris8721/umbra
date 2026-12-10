@@ -1,0 +1,6 @@
+msg
+stack traceback:
+	[string "..."]:1: in function 'deep'
+	[string "..."]:2: in function 'mid'
+	[string "..."]:3: in function 'outer'
+	[string "..."]:4: in main chunk

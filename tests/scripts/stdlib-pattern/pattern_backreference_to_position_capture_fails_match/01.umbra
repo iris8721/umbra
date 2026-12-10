@@ -1,0 +1,2 @@
+@ Lua: %1 against a () capture fails the match rather than erroring.
+print(string.find("aa", "()a%1"))

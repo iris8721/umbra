@@ -1,0 +1,6 @@
+@ Survives collection and stays mutable afterwards.
+let b = bytes.new(8)
+b[1] = 7
+for i = 1, 2000 { let t = {i, i + 1} }
+b[8] = 9
+print(b[1], b[8], #b)

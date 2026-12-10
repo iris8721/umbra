@@ -1,0 +1,2 @@
+@ Extra arguments are ignored.
+print(string.format("%d", 1, 2, 3))

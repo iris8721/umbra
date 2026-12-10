@@ -1,0 +1,2 @@
+let t = {1, 2, 3}
+print(table.remove(t, 4), #t)

@@ -1,0 +1,1 @@
+print(utf8.char(0x1F600), #utf8.char(0x1F600))

@@ -1,0 +1,3 @@
+var n = 0
+for p, c in utf8.codes("héllo") { n = n + 1 }
+print(n)

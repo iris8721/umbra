@@ -1,0 +1,3 @@
+let packed = string.pack("d", 3.5)
+let f = string.unpack("d", packed)
+print(f)

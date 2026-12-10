@@ -1,0 +1,2 @@
+let pk = table.pack(1, none, 3)
+print(pk.n, pk[1], pk[2], pk[3])

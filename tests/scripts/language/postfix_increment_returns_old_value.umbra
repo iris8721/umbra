@@ -1,0 +1,4 @@
+var i = 5
+let old = i++
+print(old)
+print(i)

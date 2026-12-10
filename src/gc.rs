@@ -666,3 +666,56 @@ fn table_weak_mode(t: &crate::vm::Table) -> (bool, bool) {
         _ => (false, false),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Storing a white object into a black (already-scanned) table mid-cycle
+    // must mark it through the write barrier; without it the sweep frees a
+    // reachable object and t.x dangles.
+    #[test]
+    fn gc_write_barrier_keeps_white_stored_into_black_table() {
+        let mut vm = crate::vm::Vm::new();
+        crate::run_with_vm("t = {}", &mut vm).unwrap();
+        let t_val = vm.globals.get_str("t").unwrap();
+        let t_hdr = t_val.as_table().unwrap() as *const GcHeader;
+
+        // Step the collector until the cycle is in flight and t is black.
+        let mut guard = 0;
+        loop {
+            vm.gc_step();
+            guard += 1;
+            assert!(guard < 1_000_000, "cycle never reached a state with t black");
+            if vm.gc.phase() == GcPhase::Pause { break; }
+            if unsafe { (*t_hdr).color } == GcColor::Black { break; }
+        }
+        assert_ne!(vm.gc.phase(), GcPhase::Pause, "cycle finished before t blackened");
+        assert_eq!(unsafe { (*t_hdr).color }, GcColor::Black);
+
+        crate::run_with_vm("t.x = { y = 7 }", &mut vm).unwrap();
+        vm.gc_collect();
+        // Reuse the freed slot if the barrier missed the store.
+        crate::run_with_vm("for i = 1, 2000 { let g = { i } }", &mut vm).unwrap();
+        crate::run_with_vm("assert(t.x.y == 7)", &mut vm).unwrap();
+    }
+
+    // The incremental collector must bound each step: in a churn loop the
+    // largest single step's charged work stays a small fraction of a whole
+    // cycle's work (a stop-the-world collect would be nearly all of it).
+    #[test]
+    fn gc_incremental_steps_bound_max_pause() {
+        let mut vm = crate::vm::Vm::new();
+        crate::run_with_vm(
+            r#"let keep = {}
+for i = 1, 100000 { keep[i] = { i } }
+for i = 1, 5000000 { let t = { i } }"#,
+            &mut vm,
+        ).unwrap();
+        let max_step = vm.gc.max_step_work();
+        let cycle = vm.gc.last_cycle_work();
+        assert!(cycle > 0, "no incremental cycle ran during churn");
+        assert!(max_step * 10 <= cycle,
+            "max step {max_step} exceeds 10% of cycle work {cycle}");
+    }
+}

@@ -1,0 +1,1 @@
+print(tonumber("0x10000000000000000"), tonumber("0xFFFFFFFFFFFFFFFFF"))

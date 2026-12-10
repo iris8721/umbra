@@ -1,0 +1,1 @@
+print(rawequal(1, 1.0), rawequal(-0.0, 0.0), rawequal({}, {}))

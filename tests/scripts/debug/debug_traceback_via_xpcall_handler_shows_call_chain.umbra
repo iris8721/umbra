@@ -1,0 +1,7 @@
+fn inner() { error("boom") }
+fn outer() { inner() }
+let ok, tb = xpcall(outer, debug.traceback)
+print(ok)
+print(string.find(tb, "stack traceback") != nil)
+let a, b = string.gsub(tb, "\n", "|")
+print(b >= 2)

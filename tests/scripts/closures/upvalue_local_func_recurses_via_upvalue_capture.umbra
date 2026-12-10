@@ -1,0 +1,14 @@
+@ Side effect of the live outer-scope chain: a `let fn name(){}`
+@ (local function statement) can now legitimately capture itself as
+@ an upvalue for recursion, since the box it's registered under
+@ exists (empty) before the body compiles, and only gets filled in
+@ with the real closure afterward.
+
+fn make() {
+    let fn fact(n) {
+        if n <= 1 { return 1 }
+        return n * fact(n - 1)
+    }
+    return fact(5)
+}
+print(make())

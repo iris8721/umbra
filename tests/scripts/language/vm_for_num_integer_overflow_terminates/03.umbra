@@ -1,0 +1,4 @@
+@ An integer counter against a float limit above i64::MAX still stops.
+var n = 0
+for i = math.maxinteger - 1, 2^63 { n += 1 }
+print(n)

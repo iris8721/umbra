@@ -1,0 +1,2 @@
+print(os.date("!%Y-%m-%d %H:%M:%S", 1700000000))
+@ Umbra is UTC-only; these are the TZ=UTC Lua values.

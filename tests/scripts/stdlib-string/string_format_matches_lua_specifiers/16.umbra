@@ -1,0 +1,1 @@
+print(string.format("%c", 0) == "\0")

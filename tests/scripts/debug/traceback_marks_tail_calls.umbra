@@ -1,0 +1,4 @@
+fn tail() { error("boom") }
+fn f() { return tail() }
+let ok, tb = xpcall(f, debug.traceback)
+print(tb)

@@ -1,0 +1,8 @@
+
+let base = 100
+let co = coroutine.wrap(fn() {
+    yield(base + 1)
+    yield(base + 2)
+})
+print(co())
+print(co())

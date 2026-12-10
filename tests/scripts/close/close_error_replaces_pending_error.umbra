@@ -1,0 +1,6 @@
+let ok, err = pcall(fn() {
+    let a <close> = { close = fn(self, e) { error("close-fail") } }
+    error("orig")
+})
+print(ok, err)
+@ Lua 5.4: a close() that throws replaces the error being unwound.

@@ -1,0 +1,5 @@
+let co = coroutine.create(fn() {
+    let r <close> = { close = fn(self, e) { print("closed " .. tostring(e)) } }
+    error("co-boom")
+})
+print(coroutine.resume(co))

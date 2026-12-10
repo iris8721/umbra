@@ -1,0 +1,5 @@
+fn next() { print("called"); return 2 }
+switch next() {
+    case 1 { print("one") }
+    case 2 { print("two") }
+}

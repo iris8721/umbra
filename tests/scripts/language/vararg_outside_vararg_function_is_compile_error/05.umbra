@@ -1,0 +1,3 @@
+@ Vararg functions still work.
+fn f(...) { return ... }
+print(f(1, 2))

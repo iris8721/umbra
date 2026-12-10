@@ -1,0 +1,4 @@
+let x = 5
+let big = "B"
+let small = "S"
+print(x > 3 ? big : small)

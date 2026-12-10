@@ -1,0 +1,9 @@
+
+var calls = 0
+let obj = setmetatable({}, {
+    __index    = fn() { calls = calls + 1 return none },
+    __newindex = fn() { calls = calls + 1 },
+})
+rawset(obj, "x", 99)
+let v = rawget(obj, "x")
+print(v, calls)

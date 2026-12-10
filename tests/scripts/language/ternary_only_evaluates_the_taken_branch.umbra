@@ -1,0 +1,2 @@
+fn boom() { error("should not run") }
+print(true ? "ok" : boom())

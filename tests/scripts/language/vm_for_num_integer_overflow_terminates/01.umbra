@@ -1,0 +1,4 @@
+@ The counter must not wrap i64::MAX back to i64::MIN (infinite loop).
+var n = 0
+for i = math.maxinteger - 2, math.maxinteger { n += 1 }
+print(n)

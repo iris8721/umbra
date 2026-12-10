@@ -1,0 +1,6 @@
+var i = 0
+while i < 2 {
+    let r <close> = {close = fn(self) { print("closed") }}
+    i = i + 1
+}
+print("done")

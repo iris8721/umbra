@@ -1,0 +1,5 @@
+let ok, msg = pcall(fn() {
+    print("a")
+    error("deep boom")
+})
+print(msg)

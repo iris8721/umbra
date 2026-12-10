@@ -1,0 +1,1 @@
+print(string.format("%5.2f|%-10s|%.3s|%05d", 3.14159, "hi", "hello", 42))

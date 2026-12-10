@@ -1,0 +1,2 @@
+let s = string.gsub("abc", "%a", fn(c) { return string.upper(c) })
+print(s)

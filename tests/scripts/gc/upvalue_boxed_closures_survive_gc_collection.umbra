@@ -1,0 +1,17 @@
+
+fn make_counter()
+{
+    var n = 0
+    return fn() { n = n + 1; return n }
+}
+let counters = {}
+for i = 1, 20 {
+    counters[i] = make_counter()
+    let junk = {1, 2, 3, 4, 5}
+    let junk2 = {junk, junk, junk}
+}
+for i = 1, 20 {
+    for j = 1, i { counters[i]() }
+}
+print(counters[1]())
+print(counters[20]())

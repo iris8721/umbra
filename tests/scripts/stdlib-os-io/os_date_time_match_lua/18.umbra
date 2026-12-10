@@ -1,0 +1,4 @@
+@ mktime writes the normalized fields back into the table.
+let tt = {year=2024, month=3, day=1}
+os.time(tt)
+print(tt.wday, tt.yday, tt.isdst, tt.hour)

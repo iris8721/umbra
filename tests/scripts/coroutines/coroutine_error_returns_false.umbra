@@ -1,0 +1,6 @@
+
+let co = coroutine.create(fn() {
+  error("boom")
+})
+let ok, msg = coroutine.resume(co)
+print(ok)

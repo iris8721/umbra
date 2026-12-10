@@ -1,0 +1,2 @@
+@ os.time normalizes out-of-range fields like mktime.
+print(os.time({year=2024, month=1, day=1}))

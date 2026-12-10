@@ -1,0 +1,9 @@
+@ Two separately-computed bigints holding the same value must compare
+@ equal and hash to the same table key, not just alias the same pointer.
+let a = 9223372036854775807 - 0
+let b = 9223372036854775806 + 1
+print(a == b)
+let t = {}
+t[a] = "first"
+t[b] = "second"
+print(t[a])

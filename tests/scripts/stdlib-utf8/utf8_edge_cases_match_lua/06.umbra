@@ -1,0 +1,2 @@
+@ j may sit mid-character; i may not.
+print(utf8.len("héllo", 1, 2))

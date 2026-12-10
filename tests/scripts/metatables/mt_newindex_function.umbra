@@ -1,0 +1,15 @@
+
+log = {}
+let obj = setmetatable({}, {
+    __newindex = fn(t, k, v) {
+        log[#log + 1] = k .. "=" .. tostring(v)
+        rawset(t, k, v)
+    }
+})
+obj.x = 10
+obj.x = 20
+obj.y = 30
+print(#log)
+print(log[1])
+print(log[2])
+print(obj.x, obj.y)

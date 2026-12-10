@@ -475,3 +475,69 @@ pub(crate) fn register_getmetatable(vm: &mut Vm, string_meta: Value) {
     });
 
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(non_snake_case)]
+
+    use crate::{api, run_capture, run_with_vm, vm};
+
+    // `__debug_panic` is registered only in this crate's test build, so the
+    // panic-containment tests live here rather than in tests/.
+
+    fn assert_output(src: &str, expected: &[&str]) {
+        assert_eq!(run_capture(src).unwrap(), expected, "script: {src}");
+    }
+
+    #[test]
+    fn pcall_catches_internal_panic_cleanly() {
+        assert_output(
+            "let ok, msg = pcall(__debug_panic)
+            print(ok)
+            print(msg:sub(1, 14))",
+            &["false", "internal error"],
+        );
+    }
+
+    #[test]
+    fn top_level_panic_without_pcall_is_caught_not_crashed() {
+        // A bare __debug_panic() unwinds out of Op::Call; Vm::run must catch it.
+        let mut vm = vm::Vm::new();
+        assert!(run_with_vm("__debug_panic()", &mut vm).is_err());
+        assert!(vm.poisoned);
+    }
+
+    #[test]
+    fn coroutine_resume_panic_is_caught_not_crashed() {
+        // A panic inside a coroutine body must poison the VM, not escape.
+        let mut vm = vm::Vm::new();
+        let result = run_with_vm(
+            "let co = coroutine.create(fn() { __debug_panic() })
+            coroutine.resume(co)",
+            &mut vm,
+        );
+        assert!(result.is_err());
+        assert!(vm.poisoned);
+    }
+
+    #[test]
+    fn vm_poisons_after_panic_and_refuses_further_top_level_runs() {
+        let mut vm = vm::Vm::new();
+        assert!(run_with_vm("pcall(__debug_panic)", &mut vm).is_ok());
+        assert!(vm.poisoned);
+        assert!(run_with_vm("print(1)", &mut vm).is_err());
+    }
+
+    #[test]
+    fn api_pcall_catches_panic_in_native_function_directly() {
+        // Exercises api.rs's own call_value()/umbra_pcall catch_unwind, independent
+        // of vm.rs's — this path never goes through call_value_isolated at all.
+        use std::ffi::CString;
+        let U = api::umbra_newstate();
+        let name = CString::new("__debug_panic").unwrap();
+        unsafe { api::umbra_getglobal(U, name.as_ptr()) };
+        let rc = unsafe { api::umbra_pcall(U, 0, 0) };
+        assert_eq!(rc, 1);
+        unsafe { api::umbra_close(U) };
+    }
+}

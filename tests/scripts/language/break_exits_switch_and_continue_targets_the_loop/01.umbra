@@ -1,0 +1,21 @@
+
+for i = 1, 5 {
+  switch i {
+    case 2 { continue }
+    case 4 { break; print("unreached") }
+    else { print(i) }
+  }
+  print("after", i)
+}
+var n = 0
+while n < 3 {
+  n++
+  switch n { case 2 { break } }
+  print("w", n)
+}
+switch 1 { case 1 { for j = 1, 9 { break } print("inner loop broke") } }
+switch 1 { case 1 { break } }
+print("top-level switch break")
+var log = {}
+switch 1 { case 1 { let c <close> = {close = fn() { log[#log+1] = "closed" }}; break } }
+print(table.concat(log, ","))

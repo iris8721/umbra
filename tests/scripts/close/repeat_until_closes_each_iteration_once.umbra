@@ -1,0 +1,17 @@
+
+var log = {}
+fn mk(n) { return {close = fn() { log[#log+1] = n }} }
+var k = 0
+repeat { let c <close> = mk("c" .. k); k += 1 } until k >= 3
+print(table.concat(log, ","))
+log = {}
+fn g() { var k = 0; repeat { let c <close> = mk("d" .. k); k += 1; if k == 3 { error("x") } } until k >= 5 }
+print(pcall(g) == false, table.concat(log, ","))
+log = {}
+k = 0
+repeat { k += 1; if k == 2 { continue }; let c <close> = mk("e" .. k) } until k >= 3
+print(table.concat(log, ","))
+log = {}
+k = 0
+repeat { let c <close> = mk("f" .. k); let done = k >= 1; k += 1 } until done
+print(table.concat(log, ","))

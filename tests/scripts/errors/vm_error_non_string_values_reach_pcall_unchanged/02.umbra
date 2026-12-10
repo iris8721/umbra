@@ -1,0 +1,2 @@
+let ok, err = pcall(fn() { error(42) })
+print(ok, err)

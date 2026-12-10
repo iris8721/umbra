@@ -1,0 +1,4 @@
+@ Like Lua's iter_aux: a control value inside a character skips
+@ forward to the next character rather than erroring.
+let it = utf8.codes("héllo")
+print(it("héllo", 3))

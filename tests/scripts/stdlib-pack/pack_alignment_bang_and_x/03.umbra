@@ -1,0 +1,1 @@
+string.pack("Xz", "ab")

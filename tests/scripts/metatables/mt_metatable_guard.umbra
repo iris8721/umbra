@@ -1,0 +1,4 @@
+
+let mt = { __metatable = "protected" }
+let t = setmetatable({}, mt)
+print(getmetatable(t))

@@ -1,0 +1,6 @@
+@ `:` after a field is the separator even when a call follows;
+@ `:` after a method call is too.
+let t = {b = 1, m = fn(self) { return "M" }}
+fn c(n) { return n * 10 }
+print(5 > 0 ? t.b : c(1))
+print(5 > 0 ? t:m() : c(1))

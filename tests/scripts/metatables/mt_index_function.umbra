@@ -1,0 +1,6 @@
+
+let obj = setmetatable({}, {
+    __index = fn(t, k) { return k .. "!" }
+})
+print(obj.foo)
+print(obj.bar)

@@ -1,0 +1,1 @@
+print(string.byte("ABC", 1, 3), string.byte("ABC", -1), string.byte("ABC", 0))

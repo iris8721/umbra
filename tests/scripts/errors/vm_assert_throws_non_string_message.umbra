@@ -1,0 +1,2 @@
+let ok, err = pcall(fn() { assert(false, {n = 1}) })
+print(ok, type(err), err.n)

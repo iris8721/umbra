@@ -1,0 +1,6 @@
+var sum = 0
+for i, v in ipairs({1, 2, 3, 4, 5}) {
+    if v % 2 == 0 { continue }
+    sum = sum + v
+}
+print(sum)

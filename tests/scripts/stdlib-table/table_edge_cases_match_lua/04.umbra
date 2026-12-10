@@ -1,0 +1,4 @@
+let t = {10,20,30}
+table.insert(t, 4)
+table.insert(t, 1, 5)
+print(table.concat(t, ","))

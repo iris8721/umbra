@@ -1,0 +1,4 @@
+@ 100k-deep tail recursion would overflow the 200-frame call stack
+@ without tail calls.
+fn loop_(n, acc) { if n == 0 { return acc } return loop_(n - 1, acc + n) }
+print(loop_(100000, 0))

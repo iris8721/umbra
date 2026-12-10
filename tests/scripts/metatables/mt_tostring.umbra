@@ -1,0 +1,5 @@
+
+let mt = { __tostring = fn(t) { return "MyObj<" .. t.id .. ">" } }
+let obj = setmetatable({ id = 42 }, mt)
+print(tostring(obj))
+print(obj)

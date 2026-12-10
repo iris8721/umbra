@@ -1,0 +1,9 @@
+
+let mt = {
+    __eq = fn(a, b) { return a.val == b.val }
+}
+let a = setmetatable({ val = 5 }, mt)
+let b = setmetatable({ val = 5 }, mt)
+let c = setmetatable({ val = 9 }, mt)
+print(a == b)
+print(a == c)

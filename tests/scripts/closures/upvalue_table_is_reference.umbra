@@ -1,0 +1,7 @@
+
+let t = { n = 0 }
+let bump = fn() { t.n = t.n + 1 }
+bump()
+bump()
+bump()
+print(t.n)

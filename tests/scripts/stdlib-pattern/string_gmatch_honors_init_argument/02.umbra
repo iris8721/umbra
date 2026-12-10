@@ -1,0 +1,1 @@
+for w in string.gmatch("abc", "%a", 10) { print(w) }

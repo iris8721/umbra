@@ -1,0 +1,2 @@
+@ Right-associative: a ? b : (c ? d : e)
+print(false ? 1 : true ? 2 : 3)

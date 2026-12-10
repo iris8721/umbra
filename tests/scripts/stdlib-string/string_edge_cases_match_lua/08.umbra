@@ -1,0 +1,2 @@
+@ Byte reversal like Lua; mid-character cuts re-validate.
+print(string.reverse("héllo") == "oll\169\195h")

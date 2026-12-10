@@ -1,0 +1,2 @@
+let ok, code = xpcall(fn() { error({code = 7}) }, fn(m) { return m.code })
+print(ok, code)

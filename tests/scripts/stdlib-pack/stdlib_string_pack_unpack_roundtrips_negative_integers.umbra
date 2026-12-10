@@ -1,0 +1,3 @@
+let packed = string.pack("<i4", -42)
+let n = string.unpack("<i4", packed)
+print(n)

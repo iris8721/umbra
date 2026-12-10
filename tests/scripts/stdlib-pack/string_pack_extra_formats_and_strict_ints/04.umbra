@@ -1,0 +1,1 @@
+string.pack("z", "a\0b")

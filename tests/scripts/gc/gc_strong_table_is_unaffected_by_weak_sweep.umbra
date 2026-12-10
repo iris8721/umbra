@@ -1,0 +1,9 @@
+let cache = {}
+cache.item = {1, 2, 3}
+var i = 0
+while i < 2000 {
+    let junk = {i}
+    i = i + 1
+}
+print(cache.item == nil)
+print(cache.item[1])

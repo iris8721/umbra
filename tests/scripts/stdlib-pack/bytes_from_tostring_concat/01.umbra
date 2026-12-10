@@ -1,0 +1,5 @@
+let b = bytes.from("hi")
+print(#b, b[1], b[2])
+print(bytes.tostring(b))
+print(bytes.tostring(bytes.concat(b, "!", b)))
+print(bytes.len(b))

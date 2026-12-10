@@ -1,0 +1,2 @@
+@ "héllo" has 5 codepoints but 6 bytes (é is 2 bytes in UTF-8).
+print(utf8.len("h\xc3\xa9llo"))

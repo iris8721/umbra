@@ -1,0 +1,2 @@
+@ All values verified against Lua 5.4.7.
+print(string.format("%d %i %u %c %x %X %o", 42, -7, 300, 65, 255, 255, 8))

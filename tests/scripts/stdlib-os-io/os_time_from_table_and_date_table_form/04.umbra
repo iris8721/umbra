@@ -1,0 +1,2 @@
+let t = os.date("*t", 0)
+print(t.year, t.month, t.day, t.wday, t.yday)

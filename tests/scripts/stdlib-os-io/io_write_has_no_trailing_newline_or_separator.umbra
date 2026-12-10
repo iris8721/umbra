@@ -1,0 +1,4 @@
+@ io.write concatenates args directly, unlike print's tab-joining +
+@ trailing newline; each call surfaces as its own hook entry here.
+io.write("a")
+io.write("b", "c")

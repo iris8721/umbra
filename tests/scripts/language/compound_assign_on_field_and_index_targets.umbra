@@ -1,0 +1,6 @@
+let t = {count = 10}
+t.count += 5
+print(t.count)
+let arr = {1, 2, 3}
+arr[2] *= 10
+print(arr[2])

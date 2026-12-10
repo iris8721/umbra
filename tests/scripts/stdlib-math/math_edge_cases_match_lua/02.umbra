@@ -1,0 +1,1 @@
+print(math.ceil(3.2), math.ceil(-3.2), math.type(math.ceil(3.2)))

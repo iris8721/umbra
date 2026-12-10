@@ -1,0 +1,4 @@
+let le = string.pack("<I2", 1)
+let be = string.pack(">I2", 1)
+print(le[1], le[2])
+print(be[1], be[2])

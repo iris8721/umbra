@@ -1,0 +1,1 @@
+print(tonumber("1."), tonumber(".5"), tonumber("1e"), tonumber(""))

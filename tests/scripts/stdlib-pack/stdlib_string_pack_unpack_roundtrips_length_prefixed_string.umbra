@@ -1,0 +1,4 @@
+let packed = string.pack("s1", "hi")
+let s, pos = string.unpack("s1", packed)
+print(bytes.tostring(s))
+print(pos)

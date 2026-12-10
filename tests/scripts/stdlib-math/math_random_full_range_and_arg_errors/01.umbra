@@ -1,0 +1,2 @@
+let r = math.random(math.mininteger, math.maxinteger)
+print(math.type(r))

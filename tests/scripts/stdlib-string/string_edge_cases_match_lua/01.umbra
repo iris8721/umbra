@@ -1,0 +1,2 @@
+let s = "hello"
+print(string.sub(s, -1), string.sub(s, 0), string.sub(s, 100), string.sub(s, -100), string.sub(s, 2, -2), string.sub(s, -3, -1), string.sub(s, 0, 0), string.sub(s, 3, 2), string.sub(s, -100, 100))

@@ -1,0 +1,4 @@
+fn f() {
+    error("boom", 1)
+}
+f()

@@ -1,0 +1,8 @@
+@ A goto that leaves a <close> local's scope must run close() first.
+fn res(name) { return { close = fn(self) { print("close " .. name) } } }
+if true {
+    let r <close> = res("x")
+    goto out
+}
+::out::
+print("after")

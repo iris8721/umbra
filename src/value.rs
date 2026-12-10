@@ -338,3 +338,81 @@ impl std::fmt::Display for Value {
         else { write!(f, "{}", self.type_name()) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_nil() {
+        let v = Value::nil();
+        assert!(v.is_nil());
+        assert!(!v.is_bool());
+        assert!(!v.is_int());
+        assert!(!v.is_float());
+        assert!(!v.is_truthy());
+    }
+
+    #[test]
+    fn value_bool() {
+        assert!(Value::bool(true).is_truthy());
+        assert!(!Value::bool(false).is_truthy());
+        assert_eq!(Value::bool(true).as_bool(), Some(true));
+        assert_eq!(Value::bool(false).as_bool(), Some(false));
+    }
+
+    #[test]
+    fn value_int_roundtrip() {
+        for n in [0i64, 1, -1, 42, -42, i32::MAX as i64, i32::MIN as i64,
+                  (1i64 << 47) - 1, -((1i64 << 47))] {
+            let v = Value::int(n);
+            assert!(v.is_int(), "n={n}");
+            assert_eq!(v.as_int(), Some(n), "n={n}");
+        }
+    }
+
+    #[test]
+    fn value_float_roundtrip() {
+        for f in [0.0f64, 1.0, -1.0, 3.14, f64::INFINITY, f64::NEG_INFINITY,
+                  f64::MAX, f64::MIN_POSITIVE] {
+            let v = Value::float(f);
+            assert!(v.is_float(), "f={f}");
+            assert_eq!(v.as_float().unwrap().to_bits(), f.to_bits(), "f={f}");
+        }
+    }
+
+    #[test]
+    fn value_nan_becomes_nil() {
+        let v = Value::float(f64::NAN);
+        assert!(v.is_nil());
+    }
+
+    #[test]
+    fn value_int_float_equality() {
+        assert_eq!(Value::int(3), Value::float(3.0));
+        assert_eq!(Value::float(0.0), Value::int(0));
+        assert_ne!(Value::int(3), Value::float(3.5));
+    }
+
+    #[test]
+    fn value_size() {
+        assert_eq!(std::mem::size_of::<Value>(), 8);
+    }
+
+    #[test]
+    fn value_ptr_roundtrip() {
+        let x: u64 = 0x0000_DEAD_BEEF_0010;
+        let ptr = x as *mut u8;
+        let v = Value::table(ptr);
+        assert!(v.is_table());
+        assert_eq!(v.as_table().unwrap() as u64, x);
+    }
+
+    #[test]
+    fn value_type_names() {
+        assert_eq!(Value::nil().type_name(),       "nil");
+        assert_eq!(Value::bool(true).type_name(),  "boolean");
+        assert_eq!(Value::int(0).type_name(),       "integer");
+        assert_eq!(Value::float(1.0).type_name(),   "float");
+    }
+}

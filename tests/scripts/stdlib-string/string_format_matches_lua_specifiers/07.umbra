@@ -1,0 +1,1 @@
+print(string.format("%#o %#x %#X", 8, 255, 255))

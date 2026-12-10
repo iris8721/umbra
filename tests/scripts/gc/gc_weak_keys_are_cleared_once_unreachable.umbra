@@ -1,0 +1,16 @@
+let registry = {}
+setmetatable(registry, {__mode = "k"})
+var k = {}
+registry[k] = "data"
+var count = 0
+for key, val in pairs(registry) { count = count + 1 }
+print(count)
+k = nil
+var i = 0
+while i < 2000 {
+    let junk = {i}
+    i = i + 1
+}
+count = 0
+for key, val in pairs(registry) { count = count + 1 }
+print(count)

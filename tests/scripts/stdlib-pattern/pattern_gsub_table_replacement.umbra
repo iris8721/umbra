@@ -1,0 +1,3 @@
+let t = {foo = "bar"}
+let s = string.gsub("hello foo world", "%a+", t)
+print(s)

@@ -1,0 +1,1 @@
+print(utf8.offset("héllo", -1, 6), utf8.offset("héllo", 1, 6), utf8.offset("héllo", 2, 6))

@@ -1,0 +1,7 @@
+@ Expected bytes produced by lua 5.4.7 string.pack on x86-64.
+let b = string.pack("<i4", 0x01020304)
+print(b[1], b[2], b[3], b[4], #b)
+let be = string.pack(">i4", 0x01020304)
+print(be[1], be[2], be[3], be[4])
+let n = string.pack("=i4", 0x01020304)
+print(n[1], n[4])

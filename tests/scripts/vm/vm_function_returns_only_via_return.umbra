@@ -1,0 +1,5 @@
+fn double(x) { return x * 2 } print(double(21))
+fn noret(x) { var y = x * 2 } print(noret(21))
+fn branch(x) { if x { return "yes" } } print(branch(true), branch(false))
+let block = |x| { var y = x } print(block(1))
+let expr = |x| x + 1 print(expr(1))

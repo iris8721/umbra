@@ -1,0 +1,5 @@
+
+let t = {1, 2, none, 4}
+var n = 0
+for i, v in ipairs(t) { n = n + 1 }
+print(n)

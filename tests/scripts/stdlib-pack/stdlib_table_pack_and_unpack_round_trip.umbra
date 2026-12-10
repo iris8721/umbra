@@ -1,0 +1,6 @@
+let t = table.pack(10, 20, 30)
+print(t.n)
+print(t[1])
+print(t[3])
+let a, b, c = table.unpack(t, 1, t.n)
+print(a + b + c)

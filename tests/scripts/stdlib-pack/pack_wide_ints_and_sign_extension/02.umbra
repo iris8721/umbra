@@ -1,0 +1,1 @@
+string.unpack("i16", string.pack("I16", -1))

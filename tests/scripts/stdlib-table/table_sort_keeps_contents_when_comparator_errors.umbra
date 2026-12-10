@@ -1,0 +1,3 @@
+let t = {3, 1, 2}
+let ok = pcall(table.sort, t, fn(a, b) { error("boom") })
+print(ok, #t, t[1] + t[2] + t[3])

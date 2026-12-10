@@ -1,0 +1,1 @@
+print(os.date("!%d %H %I %j %m %M %p %S %U %w %W %x %X %y %Y %%", 1700000000))

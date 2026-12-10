@@ -1,0 +1,6 @@
+@ Lua detects invalid order functions only incidentally during
+@ partitioning; an always-true comparator on an ordered table is
+@ not an error there, so it isn't one here either.
+let t = {3, 1, 2}
+table.sort(t, fn(a, b) { return a < b })
+print(table.concat(t, ","))

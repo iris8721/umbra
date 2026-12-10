@@ -1,0 +1,3 @@
+let t = {10, 20, 30}
+let v = table.remove(t, 2)
+print(v, t[1], t[2])

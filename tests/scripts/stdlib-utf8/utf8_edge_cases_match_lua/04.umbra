@@ -1,0 +1,1 @@
+print(utf8.codepoint("héllo", 3, 2) == none)

@@ -1,0 +1,2 @@
+@ Lua quotes floats as %a hex so they re-read exactly.
+print(string.format("%q", 4.5))

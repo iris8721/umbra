@@ -1,0 +1,1 @@
+print(table.remove({1,2,3}), table.remove({1,2,3}, 1))

@@ -1,0 +1,10 @@
+let cache = {}
+setmetatable(cache, {__mode = "v"})
+cache.item = {1, 2, 3}
+print(cache.item == nil)
+var i = 0
+while i < 2000 {
+    let junk = {i}
+    i = i + 1
+}
+print(cache.item == nil)

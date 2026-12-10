@@ -1,0 +1,7 @@
+let co = coroutine.create(fn() {
+    let ok, err = pcall(fn() { yield(1) })
+    print(ok, err)
+    print(coroutine.isyieldable())
+})
+coroutine.resume(co)
+print(coroutine.isyieldable())

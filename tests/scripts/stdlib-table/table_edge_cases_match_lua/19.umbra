@@ -1,0 +1,4 @@
+@ An always-true comparator is not an error (Lua detects invalid
+@ order functions only incidentally during partitioning).
+let t = {1,2,3}
+print(pcall(table.sort, t, fn(a,b) { return true }))

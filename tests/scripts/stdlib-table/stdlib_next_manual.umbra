@@ -1,0 +1,6 @@
+
+let t = {10, 20, 30}
+var k, v = next(t, none)
+print(k, v)
+k, v = next(t, k)
+print(k, v)

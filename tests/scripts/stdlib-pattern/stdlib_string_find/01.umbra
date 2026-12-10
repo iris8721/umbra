@@ -1,0 +1,2 @@
+let s, e = string.find("hello world", "world")
+print(s, e)

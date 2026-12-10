@@ -1,0 +1,12 @@
+
+let co = coroutine.create(fn() {
+  yield(1)
+  yield(2)
+  return 3
+})
+var ok, v = coroutine.resume(co)
+print(ok, v)
+ok, v = coroutine.resume(co)
+print(ok, v)
+ok, v = coroutine.resume(co)
+print(ok, v)

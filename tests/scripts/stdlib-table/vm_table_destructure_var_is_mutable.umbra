@@ -1,0 +1,4 @@
+let point = {x = 1}
+var {x} = point
+x = x + 1
+print(x)

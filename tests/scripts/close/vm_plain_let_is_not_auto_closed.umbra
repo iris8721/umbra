@@ -1,0 +1,4 @@
+if true {
+    let r = {close = fn(self) { print("should not run") }}
+}
+print("after")

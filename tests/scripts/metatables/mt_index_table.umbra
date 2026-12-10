@@ -1,0 +1,5 @@
+
+let proto = { greet = "hello" }
+let obj = setmetatable({}, { __index = proto })
+print(obj.greet)
+print(obj.missing)

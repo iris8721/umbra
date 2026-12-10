@@ -1,0 +1,1 @@
+print(math.modf(5), math.type(math.modf(5)))

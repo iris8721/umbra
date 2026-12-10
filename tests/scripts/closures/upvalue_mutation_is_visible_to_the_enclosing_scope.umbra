@@ -1,0 +1,6 @@
+
+var x = 1
+let inc = fn() { x = x + 1 }
+inc()
+inc()
+print(x)

@@ -1,0 +1,8 @@
+let T = {}
+T.__index = T
+fn T.new(x) { return setmetatable({x = x}, T) }
+fn T:get() { return self.x }
+fn T:add(n) { return self.x + n }
+let t = T.new(42)
+print(t:get())
+print(t:add(8))

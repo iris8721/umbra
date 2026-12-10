@@ -1,0 +1,1 @@
+[string "..."]:2: attempt to perform arithmetic on a nil value (local 'x')

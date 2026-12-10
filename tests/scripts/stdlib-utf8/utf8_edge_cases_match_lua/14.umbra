@@ -1,0 +1,1 @@
+print(utf8.offset("abc", 4), utf8.offset("abc", 5), utf8.offset("abc", -4))

@@ -1,0 +1,1 @@
+string.format("%.100f", 1.5)

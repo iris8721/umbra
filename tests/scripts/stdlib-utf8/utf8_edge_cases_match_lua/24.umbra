@@ -1,0 +1,3 @@
+var out = ""
+for p, c in utf8.codes("a😀b") { out = out .. p .. ":" .. c .. " " }
+print(out)

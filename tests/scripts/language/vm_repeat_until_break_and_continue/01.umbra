@@ -1,0 +1,8 @@
+var i = 0
+var sum = 0
+repeat {
+    i = i + 1
+    if i % 2 == 0 { continue }
+    sum = sum + i
+} until i >= 5
+print(sum)

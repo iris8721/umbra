@@ -1,0 +1,4 @@
+fn f() { return debug.traceback("hi") }
+let tb = f()
+print(string.find(tb, "^hi") != nil)
+print(string.find(tb, "stack traceback") != nil)

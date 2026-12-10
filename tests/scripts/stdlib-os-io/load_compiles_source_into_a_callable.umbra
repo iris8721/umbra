@@ -1,0 +1,3 @@
+print(load("return 1+1")())
+print(load("return ...")(7, 8))
+print(type(load("let x = 1")))

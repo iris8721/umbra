@@ -1,0 +1,1 @@
+let fn make() { let fn f(x) { return x * 2 } return f } let g = make() print(g(21))

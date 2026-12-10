@@ -11,3 +11,7 @@ opt-level = 3
 
 [[bin]]
 name = "umbra"
+
+[[test]]
+name = "scripts"
+harness = false

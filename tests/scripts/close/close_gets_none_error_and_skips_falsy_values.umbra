@@ -1,0 +1,12 @@
+
+var got = "unset"
+fn noop(...) {}
+do {
+  let c <close> = {close = fn(self, err) { got = err }}
+  noop("x", "y", "z")
+}
+print(got)
+fn f() { let x <close> = none; let y <close> = false; return 1 }
+print(f())
+do { var z <close> = {close = fn() { print("not called") }}; z = false }
+print("done")

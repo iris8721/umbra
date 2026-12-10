@@ -1,0 +1,4 @@
+goto skip
+let x = 1
+::skip::
+print(x)

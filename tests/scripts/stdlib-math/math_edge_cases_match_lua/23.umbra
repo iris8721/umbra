@@ -1,0 +1,2 @@
+@ Numeric strings coerce like luaL_checknumber/luaL_checkinteger.
+print(math.floor("3.5"), math.floor("3"), math.abs("-5"))

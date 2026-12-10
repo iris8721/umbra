@@ -1,0 +1,2 @@
+let t = {m = fn(self) { return "M" }}
+print(true ? t:m() : "no")

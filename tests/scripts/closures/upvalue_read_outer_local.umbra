@@ -1,0 +1,4 @@
+
+let msg = "hello"
+let f = fn() { print(msg) }
+f()

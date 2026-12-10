@@ -1,0 +1,3 @@
+let a, b = string.find("hello 123 world", "%d+")
+print(a)
+print(b)

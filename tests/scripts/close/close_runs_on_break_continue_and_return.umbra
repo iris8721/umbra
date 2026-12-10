@@ -1,0 +1,11 @@
+fn res(name) { return { close = fn(self) { print("close " .. name) } } }
+fn early() {
+    let a <close> = res("ret")
+    return 1
+}
+print(early())
+for i = 1, 2 {
+    let b <close> = res("loop" .. i)
+    if i == 1 { continue }
+    break
+}

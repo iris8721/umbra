@@ -1,0 +1,90 @@
+//! Helpers shared by the Rust-level integration tests.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use umbra::vm::Vm;
+
+/// Runs `src` and returns its printed lines, panicking with the script on failure.
+pub fn capture(src: &str) -> Vec<String> {
+    umbra::run_capture(src).unwrap_or_else(|e| panic!("script failed: {e}\n{src}"))
+}
+
+pub fn assert_output(src: &str, expected: &[&str]) {
+    assert_eq!(capture(src), expected, "script: {src}");
+}
+
+/// Runs `src`, which must fail to compile or run, and returns the error message.
+pub fn run_err(src: &str) -> String {
+    umbra::run(src).expect_err(src)
+}
+
+/// A VM whose `print` output is collected into the returned log.
+pub fn logging_vm() -> (Vm, Arc<Mutex<Vec<String>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = log.clone();
+    (Vm::new_with_print(move |l| sink.lock().unwrap().push(l)), log)
+}
+
+fn unique(tag: &str) -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    format!("umbra_test_{}_{}_{tag}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A unique file path under the system temp dir, removed on drop.
+pub struct TempFile(PathBuf);
+
+impl TempFile {
+    pub fn new(tag: &str) -> Self {
+        TempFile(std::env::temp_dir().join(unique(tag)))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The path as a quoted umbra string literal, for splicing into scripts.
+    pub fn lit(&self) -> String {
+        let s = self.0.to_str().expect("temp path is not UTF-8");
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A module loadable by `require`, removed on drop.
+///
+/// `require` resolves names relative to the working directory (the package
+/// root under `cargo test`), so the file lives in a unique directory under
+/// `target/` rather than the system temp dir.
+pub struct TempModule {
+    dir: PathBuf,
+    name: String,
+}
+
+impl TempModule {
+    pub fn new(source: &str) -> Self {
+        let leaf = unique("mod");
+        let dir = Path::new("target").join(&leaf);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.umbra"), source).unwrap();
+        TempModule { dir, name: format!("target.{leaf}.m") }
+    }
+
+    /// The dotted name to pass to `require`.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for TempModule {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}

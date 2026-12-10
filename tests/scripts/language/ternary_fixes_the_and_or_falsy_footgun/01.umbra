@@ -1,0 +1,3 @@
+@ The classic Lua wart: `cond and a or b` breaks when `a` is falsy,
+@ silently falling through to `b`. A real ternary doesn't have this bug.
+print(true and false or "fallback")

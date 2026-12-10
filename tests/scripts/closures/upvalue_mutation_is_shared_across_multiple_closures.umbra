@@ -1,0 +1,7 @@
+
+var x = 1
+let inc = fn() { x = x + 1 }
+let read = fn() { return x }
+inc()
+inc()
+print(read())

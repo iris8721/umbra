@@ -1,0 +1,4 @@
+let t = {}
+t[math.maxinteger] = "int"
+t[9223372036854775808.0] = "float"
+print(t[math.maxinteger])

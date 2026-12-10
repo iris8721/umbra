@@ -1,0 +1,10 @@
+
+let mt = {
+    __lt = fn(a, b) { return a.val < b.val },
+    __le = fn(a, b) { return a.val <= b.val },
+}
+let a = setmetatable({ val = 3 }, mt)
+let b = setmetatable({ val = 5 }, mt)
+print(a < b)
+print(b < a)
+print(a <= a)

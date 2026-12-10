@@ -1,0 +1,4 @@
+
+var x = 10
+let add = fn(n) { return x + n }
+print(add(5))

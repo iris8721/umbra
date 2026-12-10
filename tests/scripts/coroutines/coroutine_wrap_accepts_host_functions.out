@@ -1,0 +1,7 @@
+a	b
+suspended
+x
+true
+dead
+false	cannot resume dead coroutine
+42

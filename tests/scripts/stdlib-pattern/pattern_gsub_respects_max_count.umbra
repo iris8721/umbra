@@ -1,0 +1,3 @@
+let s, n = string.gsub("aaaa", "a", "b", 2)
+print(s)
+print(n)

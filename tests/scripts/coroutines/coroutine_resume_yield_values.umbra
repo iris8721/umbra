@@ -1,0 +1,8 @@
+let co = coroutine.create(fn() {
+    let x = yield(1)
+    let y = yield(2)
+    print(x, y)
+})
+coroutine.resume(co)
+coroutine.resume(co, 10)
+coroutine.resume(co, 20)

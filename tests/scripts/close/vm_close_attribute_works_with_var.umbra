@@ -1,0 +1,4 @@
+if true {
+    var r <close> = {close = fn(self) { print("closed") }}
+    print("inside")
+}

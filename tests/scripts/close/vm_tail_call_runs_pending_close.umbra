@@ -1,0 +1,7 @@
+@ A <close> local in scope makes `return f()` a normal call: f runs
+@ first, then close() as g's frame unwinds.
+var log = {}
+fn f() { log[#log + 1] = "f" return 1 }
+fn g() { let c <close> = { close = fn() { log[#log + 1] = "c" } } return f() }
+g()
+print(table.concat(log, ","))

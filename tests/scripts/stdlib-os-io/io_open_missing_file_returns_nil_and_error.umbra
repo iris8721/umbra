@@ -1,0 +1,3 @@
+let f, err = io.open("umbra_test_io_open_missing_xyz.txt", "r")
+print(f)
+print(err != nil)

@@ -1,0 +1,4 @@
+@ 2^47 is the smallest magnitude that overflows the 48-bit inline payload;
+@ i64::MAX/MIN can't be written as literals directly (see the mod-overflow
+@ test above), so MIN is built the same way: negate MAX, then subtract 1.
+print(9223372036854775807)

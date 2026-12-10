@@ -1,0 +1,4 @@
+let t = {}
+let k = "a"
+t[k] = 1
+print(k, t.a)

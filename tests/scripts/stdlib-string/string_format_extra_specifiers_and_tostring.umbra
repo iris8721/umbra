@@ -1,0 +1,2 @@
+let o = setmetatable({}, { __tostring = fn() { return "obj" } })
+print(string.format("%s|%c|%o|é%d", o, 65, 8, 1))

@@ -1,0 +1,1 @@
+print(string.format("%#08x", 255))

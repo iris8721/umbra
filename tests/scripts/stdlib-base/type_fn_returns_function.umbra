@@ -1,0 +1,7 @@
+
+fn foo() {}
+let bar = fn() {}
+let baz = |x| x
+print(type(foo))
+print(type(bar))
+print(type(baz))

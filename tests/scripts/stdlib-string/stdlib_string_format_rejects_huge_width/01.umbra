@@ -1,0 +1,2 @@
+string.format("%999999999999d", 1)
+@ Lua's get2digits caps width/precision at two digits.

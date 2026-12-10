@@ -1,0 +1,2 @@
+let t = {"a", "b", "c"}
+print(table.concat(t, "-"))

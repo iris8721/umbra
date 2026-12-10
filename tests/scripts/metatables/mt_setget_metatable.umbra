@@ -1,0 +1,7 @@
+
+let t = {}
+let mt = {}
+setmetatable(t, mt)
+print(getmetatable(t) == mt)
+setmetatable(t, none)
+print(getmetatable(t))

@@ -1,0 +1,1 @@
+print(string.format("%x %o %u", -1, -1, -1))

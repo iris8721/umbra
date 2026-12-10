@@ -1,0 +1,39 @@
+
+var a = {10, 20, 30}
+var i = 1
+a[i++] += 100
+print(i, a[1], a[2], a[3])
+var calls = 0
+fn k() { calls++; return "x" }
+var t = {x = 1}
+t[k()] += 5
+t[k()]++
+print(calls, t.x)
+var q = {n = 0}
+fn mk() { calls++; return q }
+calls = 0
+mk().n += 1
+mk().n++
+print(++mk().n, mk().n--, calls, q.n)
+var log = {}
+var store = {v = 1}
+var p = setmetatable({}, {
+  __index = fn(_, key) { log[#log+1] = "get"; return store[key] },
+  __newindex = fn(_, key, v) { log[#log+1] = "set"; store[key] = v },
+})
+p.v += 10
+p.v++
+print(table.concat(log, ","), store.v)
+var s = {str = "a"}
+s.str ..= "b" .. "c"
+var loc = "x"
+loc ..= "y"
+print(s.str, loc)
+var arr = {1, 2, 3}
+var j = 1
+arr[j] += j++
+print(arr[1], arr[2], j)
+g = 1
+g += 2
+g *= 2
+print(g)

@@ -1,0 +1,5 @@
+print("a")
+goto skip
+print("b")
+::skip::
+print("c")

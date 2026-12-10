@@ -1,0 +1,1 @@
+print(math.ult(1, 2), math.ult(-1, 2), math.ult(2, -1))

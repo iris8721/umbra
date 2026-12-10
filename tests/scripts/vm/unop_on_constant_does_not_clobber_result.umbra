@@ -1,0 +1,10 @@
+@ Regression: Expr::Unop freed the result register after emitting,
+@ so the next temporary overwrote it (-7 + -3 evaluated to 0).
+print(-7 + -3)
+print(-7 * -3)
+print(-7 // -3)
+print(-7 - -3)
+print(#"abc" + 0)
+print(- -3)
+var x = 5
+print(-x + -x)

@@ -1,0 +1,7 @@
+goto inner
+if true {
+  ::inner::
+}
+print(1)
+@ Lua: a label is only visible inside its own block (plus the
+@ enclosing block when it's the block's last statement).

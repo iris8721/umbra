@@ -1,0 +1,5 @@
+
+let adder = setmetatable({}, {
+    __call = fn(self, a, b) { return a + b }
+})
+print(adder(3, 4))

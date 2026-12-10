@@ -1,0 +1,3 @@
+let ok, msg = xpcall(fn() { error("boom") }, fn(m) { error("handler boom") })
+print(ok)
+print(type(msg))

@@ -1,0 +1,5 @@
+
+let t = {10, 20, 30}
+var s = 0
+for i, v in ipairs(t) { s = s + v }
+print(s)

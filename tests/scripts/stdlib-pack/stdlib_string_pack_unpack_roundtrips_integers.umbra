@@ -1,0 +1,4 @@
+let packed = string.pack("<i4", 12345)
+let n, pos = string.unpack("<i4", packed)
+print(n)
+print(pos)

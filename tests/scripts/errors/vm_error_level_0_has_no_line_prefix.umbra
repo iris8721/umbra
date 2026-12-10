@@ -1,0 +1,3 @@
+let ok, msg = pcall(fn() { error("bare", 0) })
+print(ok)
+print(msg)

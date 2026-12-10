@@ -1,0 +1,1 @@
+print(bytes.tostring(string.unpack("z", string.pack("z", "abc"))))

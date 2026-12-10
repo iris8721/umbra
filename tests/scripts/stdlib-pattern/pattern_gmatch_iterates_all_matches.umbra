@@ -1,0 +1,5 @@
+var words = ""
+for w in string.gmatch("the quick brown fox", "%a+") {
+    words = words .. w .. ","
+}
+print(words)

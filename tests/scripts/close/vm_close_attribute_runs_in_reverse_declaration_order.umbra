@@ -1,0 +1,4 @@
+if true {
+    let a <close> = {close = fn(self) { print("close a") }}
+    let b <close> = {close = fn(self) { print("close b") }}
+}

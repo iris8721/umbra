@@ -247,3 +247,15 @@ pub fn format_civil_time(epoch_secs: i64, fmt: &str) -> Result<String, VmError> 
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_date_matches_known_epoch_values() {
+        assert_eq!(format_civil_time(0, "%Y-%m-%d %H:%M:%S").unwrap(), "1970-01-01 00:00:00");
+        assert_eq!(format_civil_time(1700000000, "%Y-%m-%d %H:%M:%S").unwrap(), "2023-11-14 22:13:20");
+        assert_eq!(format_civil_time(1000000000, "%Y-%m-%d %H:%M:%S").unwrap(), "2001-09-09 01:46:40");
+    }
+}

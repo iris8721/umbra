@@ -1,0 +1,3 @@
+
+let obj = setmetatable({}, { __len = fn() { return 42 } })
+print(#obj)

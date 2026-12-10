@@ -1,0 +1,4 @@
+
+let prefix = ">>>"
+fn greet(name) { print(prefix .. name) }
+greet("world")

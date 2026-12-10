@@ -1,0 +1,1 @@
+print(tostring(1e15), tostring(1e16), tostring(2^53), tostring(-0.0), tostring(1/0), tostring(3.0), tostring(0.1))

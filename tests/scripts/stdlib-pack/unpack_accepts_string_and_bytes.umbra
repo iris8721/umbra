@@ -1,0 +1,3 @@
+let b = string.pack("<i2", 258)
+print(string.unpack("<i2", b))
+print(string.unpack("<i2", bytes.tostring(b)))

@@ -1,0 +1,5 @@
+
+let mt = { __concat = fn(a, b) { return a.s .. b.s } }
+let a = setmetatable({ s = "hello" }, mt)
+let b = setmetatable({ s = " world" }, mt)
+print(a .. b)

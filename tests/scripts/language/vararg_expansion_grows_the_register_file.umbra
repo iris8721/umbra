@@ -1,0 +1,4 @@
+fn f(...) { let t = {...} return #t, select("#", ...) }
+let big = {}
+for i = 1, 250 { big[i] = i }
+print(f(table.unpack(big)))

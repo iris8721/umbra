@@ -1,0 +1,6 @@
+@ lua: pack("i16",-1) = ff*16; pack("I16",-1) = ff*8 then 00*8.
+let a = string.pack("i16", -1)
+print(#a, a[1], a[9], a[16])
+let u = string.pack("I16", -1)
+print(u[1], u[9], u[16])
+print(string.unpack("i16", a))

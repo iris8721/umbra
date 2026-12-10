@@ -1,0 +1,1 @@
+print(utf8.len("héllo"), utf8.len(""), utf8.len("😀"))

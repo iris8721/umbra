@@ -1,0 +1,5 @@
+@ Lua: error(v) propagates v itself, so pcall returns the object.
+let ok, err = pcall(fn() { error({code = 42}) })
+print(ok)
+print(type(err))
+print(err.code)

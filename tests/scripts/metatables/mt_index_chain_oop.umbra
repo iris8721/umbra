@@ -1,0 +1,12 @@
+
+Base = {}
+Base.__index = Base
+fn Base.new() { return setmetatable({}, Base) }
+fn Base:greet() { return "hello from base" }
+
+Child = setmetatable({}, { __index = Base })
+Child.__index = Child
+fn Child.new() { return setmetatable({}, Child) }
+
+let obj = Child.new()
+print(obj:greet())

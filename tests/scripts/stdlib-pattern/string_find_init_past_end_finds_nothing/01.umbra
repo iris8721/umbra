@@ -1,0 +1,2 @@
+@ Lua: init > len+1 fails even for an empty pattern.
+print(string.find("abc", "", 5))

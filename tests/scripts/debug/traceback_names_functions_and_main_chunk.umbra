@@ -1,0 +1,4 @@
+fn deep() { return debug.traceback("msg") }
+fn mid() { let t = deep() return t }
+fn outer() { let t = mid() return t }
+print(outer())

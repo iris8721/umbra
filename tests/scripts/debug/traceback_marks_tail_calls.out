@@ -1,0 +1,4 @@
+[string "..."]:1: boom
+stack traceback:
+	[string "..."]:1: in function <[string "..."]:1>
+	(...tail calls...)

@@ -1,0 +1,5 @@
+
+let resume = coroutine.wrap(fn() { return 42 })
+resume()
+let ok, err = pcall(resume)
+print(ok)

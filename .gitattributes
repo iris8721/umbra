@@ -1,1 +1,2 @@
 *.umbra linguist-language=Lua
+tests/scripts/** -text

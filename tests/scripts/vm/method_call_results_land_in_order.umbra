@@ -1,0 +1,7 @@
+let o = { m = fn(self) { return 10, 20 } }
+let a, b = o:m()
+print(a, b)
+var calls = 0
+fn f() { calls = calls + 1; return 1 }
+print(o:m() + f())
+print(calls)

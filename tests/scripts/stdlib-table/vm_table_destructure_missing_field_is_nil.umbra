@@ -1,0 +1,4 @@
+let point = {x = 1}
+let {x, y} = point
+print(x)
+print(y)

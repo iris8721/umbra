@@ -668,3 +668,121 @@ pub(crate) fn parse_hex_float(s: &str) -> Result<f64, ()> {
     }
     Ok(value * 2f64.powi(exp))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile_err(src: &str) -> String {
+        crate::run(src).expect_err(src)
+    }
+
+    #[test]
+    fn lex_basic() {
+        let tokens = Lexer::tokenize("let x = 42 + 3.14").unwrap();
+        assert!(matches!(tokens[0].kind, TokenKind::Let));
+        assert!(matches!(tokens[1].kind, TokenKind::Ident(_)));
+        assert!(matches!(tokens[2].kind, TokenKind::Assign));
+        assert!(matches!(tokens[3].kind, TokenKind::Int(42)));
+        assert!(matches!(tokens[4].kind, TokenKind::Plus));
+        assert!(matches!(tokens[5].kind, TokenKind::Float(_)));
+    }
+
+    #[test]
+    fn lex_string_escapes() {
+        let toks = Lexer::tokenize(r#""hello\nworld""#).unwrap();
+        assert!(matches!(&toks[0].kind, TokenKind::String(s) if s == "hello\nworld"));
+    }
+
+    #[test]
+    fn lex_long_string() {
+        let toks = Lexer::tokenize("[[hello\nworld]]").unwrap();
+        assert!(matches!(&toks[0].kind, TokenKind::String(s) if s == "hello\nworld"));
+    }
+
+    #[test]
+    fn lex_line_comment() {
+        let toks = Lexer::tokenize("42 @ this is a comment\n99").unwrap();
+        assert!(matches!(toks[0].kind, TokenKind::Int(42)));
+        assert!(matches!(toks[1].kind, TokenKind::Int(99)));
+    }
+
+    #[test]
+    fn lex_block_comment() {
+        let toks = Lexer::tokenize("1 /* hello */ 2").unwrap();
+        assert!(matches!(toks[0].kind, TokenKind::Int(1)));
+        assert!(matches!(toks[1].kind, TokenKind::Int(2)));
+    }
+
+    #[test]
+    fn lex_bang_eq() {
+        let toks = Lexer::tokenize("a != b").unwrap();
+        assert!(matches!(toks[1].kind, TokenKind::BangEq));
+    }
+
+    #[test]
+    fn lex_unterminated_block_comment_is_an_error() {
+        assert!(Lexer::tokenize("/* never closed").is_err());
+        assert!(Lexer::tokenize("1 /* ok */ 2 /* never closed").is_err());
+        assert!(Lexer::tokenize("/* ok */ 42").is_ok());
+    }
+
+    #[test]
+    fn lex_string_escape_edge_cases() {
+        // CRLF and lone-CR line continuations both fold to a single \n.
+        let toks = Lexer::tokenize("\"a\\\r\nb\"").unwrap();
+        assert!(matches!(&toks[0].kind, TokenKind::String(s) if s == "a\nb"));
+        let toks = Lexer::tokenize("\"a\\\rb\"").unwrap();
+        assert!(matches!(&toks[0].kind, TokenKind::String(s) if s == "a\nb"));
+        // \z skips whitespace including newlines; \u{...} encodes UTF-8;
+        // \$ escapes the interpolation sigil.
+        let toks = Lexer::tokenize("\"a\\z\n   b\"").unwrap();
+        assert!(matches!(&toks[0].kind, TokenKind::String(s) if s == "ab"));
+        let toks = Lexer::tokenize("\"\\u{48}\\u{49}\"").unwrap();
+        assert!(matches!(&toks[0].kind, TokenKind::String(s) if s == "HI"));
+        let toks = Lexer::tokenize("\"\\${x}\"").unwrap();
+        assert!(matches!(&toks[0].kind, TokenKind::String(s) if s == "${x}"));
+        assert!(Lexer::tokenize("\"\\u{}\"").is_err());
+        assert!(Lexer::tokenize("\"\\u{110000}\"").is_err());
+        assert!(Lexer::tokenize("\"\\q\"").is_err());
+    }
+
+    #[test]
+    fn lex_number_edge_cases() {
+        let toks = Lexer::tokenize("0xA.8p1").unwrap();
+        assert!(matches!(toks[0].kind, TokenKind::Float(f) if f == 21.0));
+        let toks = Lexer::tokenize("0x1p4").unwrap();
+        assert!(matches!(toks[0].kind, TokenKind::Float(f) if f == 16.0));
+        // Hex literals wrap mod 2^64 like Lua.
+        let toks = Lexer::tokenize("0xFFFFFFFFFFFFFFFF").unwrap();
+        assert!(matches!(toks[0].kind, TokenKind::Int(-1)));
+        // Decimal literals past i64 become floats.
+        let toks = Lexer::tokenize("9223372036854775808").unwrap();
+        assert!(matches!(toks[0].kind, TokenKind::Float(_)));
+        // Trailing dot is a float, but `..` still lexes as concat.
+        let toks = Lexer::tokenize("5.").unwrap();
+        assert!(matches!(toks[0].kind, TokenKind::Float(f) if f == 5.0));
+        let toks = Lexer::tokenize("5..2").unwrap();
+        assert!(matches!(toks[0].kind, TokenKind::Int(5)));
+        assert!(matches!(toks[1].kind, TokenKind::DotDot));
+        assert!(matches!(toks[2].kind, TokenKind::Int(2)));
+    }
+
+    #[test]
+    fn lex_leading_dot_float_and_unterminated_long_string() {
+        let toks = Lexer::tokenize(".5").unwrap();
+        assert!(matches!(toks[0].kind, TokenKind::Float(f) if f == 0.5));
+        assert!(Lexer::tokenize("[[abc").is_err());
+    }
+
+    #[test]
+    fn errors_spell_tokens_as_source() {
+        let e = compile_err("fn f() { return 1 & }");
+        assert!(e.contains("unexpected '}'"), "{e}");
+        let e = compile_err("x = &");
+        assert!(e.contains("unexpected '&'"), "{e}");
+        assert_eq!(TokenKind::DotDotEq.to_string(), "..=");
+        assert_eq!(TokenKind::Eof.to_string(), "<eof>");
+        assert_eq!(TokenKind::String("a\"b".into()).to_string(), r#""a\"b""#);
+    }
+}

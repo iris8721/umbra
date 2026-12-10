@@ -1,0 +1,1 @@
+print(os.date("%I %p", 43200))

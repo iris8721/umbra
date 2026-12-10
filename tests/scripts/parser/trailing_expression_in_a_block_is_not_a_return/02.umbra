@@ -1,0 +1,1 @@
+fn k(x) { if x { "yes" } else { "no" } }

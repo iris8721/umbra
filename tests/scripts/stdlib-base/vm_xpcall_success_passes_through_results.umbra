@@ -1,0 +1,4 @@
+let ok, a, b = xpcall(fn() { return 1, 2 }, fn(m) { return m })
+print(ok)
+print(a)
+print(b)

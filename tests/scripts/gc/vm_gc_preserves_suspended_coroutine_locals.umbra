@@ -1,0 +1,14 @@
+@ Without scanning a suspended coroutine's own regs as a GC root, the
+@ allocation pressure below frees `t` and resuming reads a dangling pointer.
+let co = coroutine.create(fn() {
+    let t = {123}
+    yield()
+    print(t[1])
+})
+coroutine.resume(co)
+var i = 0
+while i < 2000 {
+    let junk = {i}
+    i = i + 1
+}
+coroutine.resume(co)

@@ -1,0 +1,3 @@
+let co = coroutine.create(fn() { error({why = "x"}) })
+let ok, err = coroutine.resume(co)
+print(ok, type(err), err.why)

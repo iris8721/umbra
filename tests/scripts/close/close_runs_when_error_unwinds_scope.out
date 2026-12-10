@@ -1,0 +1,3 @@
+close b got [string "..."]:5: x
+close a got [string "..."]:5: x
+false	[string "..."]:5: x

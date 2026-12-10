@@ -1,0 +1,7 @@
+@ Lua's repeat-until scoping rule: `until` can reference locals the body just declared.
+var i = 0
+repeat {
+    let done = i >= 2
+    i = i + 1
+} until done
+print(i)

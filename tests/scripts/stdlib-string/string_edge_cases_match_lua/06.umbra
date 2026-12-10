@@ -1,0 +1,2 @@
+@ C-locale case mapping: ASCII only, like Lua.
+print(string.upper("héllo"), string.lower("HÉLLO"))

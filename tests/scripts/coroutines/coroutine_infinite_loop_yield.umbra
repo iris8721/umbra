@@ -1,0 +1,12 @@
+
+ticks = 0
+let co = coroutine.create(fn() {
+  while true {
+    ticks = ticks + 1
+    yield()
+  }
+})
+coroutine.resume(co)
+coroutine.resume(co)
+coroutine.resume(co)
+print(ticks)

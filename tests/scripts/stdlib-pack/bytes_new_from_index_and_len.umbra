@@ -1,0 +1,6 @@
+let b = bytes.new(4)
+print(#b, type(b))
+b[1] = 65
+b[4] = 255
+print(b[1], b[2], b[4])
+print(b[5], b[0])

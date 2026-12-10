@@ -1,0 +1,1 @@
+string.unpack("b", string.pack("b", 1), 3)

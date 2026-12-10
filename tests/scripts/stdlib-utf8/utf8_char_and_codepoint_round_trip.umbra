@@ -1,0 +1,4 @@
+let s = utf8.char(104, 233, 108, 108, 111)
+print(s)
+print(utf8.codepoint(s, 1))
+print(utf8.codepoint(s, 2))
