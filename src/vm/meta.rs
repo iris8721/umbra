@@ -1,0 +1,154 @@
+use super::*;
+
+impl Vm {
+    pub(crate) fn get_mm(&mut self, obj: Value, name: &str) -> Value {
+        if !obj.is_table() { return Value::nil(); }
+        let mt_ptr = unsafe { &*(obj.as_table().unwrap() as *const Table) }.metatable;
+        let mt_ptr = match mt_ptr { Some(p) => p, None => return Value::nil() };
+        let key = self.intern(name);
+        unsafe { (*mt_ptr).raw_get(key) }
+    }
+
+    pub(crate) fn get_mm2(&mut self, a: Value, b: Value, name: &str) -> Value {
+        let key = self.intern(name);
+        if a.is_table() {
+            let mt_ptr = unsafe { &*(a.as_table().unwrap() as *const Table) }.metatable;
+            if let Some(mt) = mt_ptr {
+                let mm = unsafe { (*mt).raw_get(key) };
+                if !mm.is_nil() { return mm; }
+            }
+        }
+        if b.is_table() {
+            let mt_ptr = unsafe { &*(b.as_table().unwrap() as *const Table) }.metatable;
+            if let Some(mt) = mt_ptr {
+                let mm = unsafe { (*mt).raw_get(key) };
+                if !mm.is_nil() { return mm; }
+            }
+        }
+        Value::nil()
+    }
+
+    pub(crate) fn table_index_chain(&mut self, tbl: Value, key: Value) -> VmResult<Value> {
+        let mut current = tbl;
+        for _ in 0..100 {
+            if !current.is_table() { break; }
+            let (raw, mt_ptr) = {
+                let t = unsafe { &*(current.as_table().unwrap() as *const Table) };
+                (t.raw_get(key), t.metatable)
+            };
+            if !raw.is_nil() { return Ok(raw); }
+            let mt_ptr = match mt_ptr { None => return Ok(Value::nil()), Some(p) => p };
+            let idx_key = self.intern("__index");
+            let mm = unsafe { (*mt_ptr).raw_get(idx_key) };
+            if mm.is_nil() { return Ok(Value::nil()); }
+            if mm.is_table() {
+                current = mm;
+            } else {
+                let res = self.call_value_isolated(mm, &[current, key])?;
+                return Ok(res.into_iter().next().unwrap_or(Value::nil()));
+            }
+        }
+        Err(VmError::RuntimeError("'__index' chain too long; possible loop".into()))
+    }
+
+    pub(crate) fn table_newindex_chain(&mut self, tbl: Value, key: Value, val: Value) -> VmResult<()> {
+        let mut current = tbl;
+        for _ in 0..100 {
+            if !current.is_table() { break; }
+            let (existing, mt_ptr) = {
+                let t = unsafe { &*(current.as_table().unwrap() as *const Table) };
+                (t.raw_get(key), t.metatable)
+            };
+            if !existing.is_nil() {
+                unsafe { table_ref(current) }.raw_set(key, val);
+                return Ok(());
+            }
+            let mt_ptr = match mt_ptr {
+                None => { unsafe { table_ref(current) }.raw_set(key, val); return Ok(()); }
+                Some(p) => p,
+            };
+            let ni_key = self.intern("__newindex");
+            let mm = unsafe { (*mt_ptr).raw_get(ni_key) };
+            if mm.is_nil() {
+                unsafe { table_ref(current) }.raw_set(key, val);
+                return Ok(());
+            }
+            if mm.is_table() {
+                current = mm;
+            } else {
+                let _ = self.call_value_isolated(mm, &[current, key, val])?;
+                return Ok(());
+            }
+        }
+        Err(VmError::RuntimeError("'__newindex' chain too long; possible loop".into()))
+    }
+
+    pub(crate) fn concat_two(&mut self, left: Value, right: Value) -> VmResult<Value> {
+        if (left.is_string() || left.is_number()) && (right.is_string() || right.is_number()) {
+            // Build the RtString in place: one allocation, one memcpy per
+            // operand, no interning — concat results are throwaway and
+            // string identity is content-based everywhere else.
+            let ltmp;
+            let rtmp;
+            let ls: &str = if left.is_string() { unsafe { string_ref(left) } } else { ltmp = coerce_num_str(left); &ltmp };
+            let rs: &str = if right.is_string() { unsafe { string_ref(right) } } else { rtmp = coerce_num_str(right); &rtmp };
+            let mut buf = Vec::with_capacity(ls.len() + rs.len() + 1);
+            buf.extend_from_slice(ls.as_bytes());
+            buf.extend_from_slice(rs.as_bytes());
+            let raw = alloc_string_owned(buf, ls.len() + rs.len());
+            self.gc.register(raw);
+            return Ok(Value::string(raw));
+        }
+        let mm = self.get_mm2(left, right, "__concat");
+        if mm.is_nil() {
+            let bad = if !left.is_string() && !left.is_number() { left } else { right };
+            return Err(VmError::RuntimeError(format!(
+                "attempt to concatenate a {} value", bad.type_name())));
+        }
+        let res = self.call_value_isolated(mm, &[left, right])?;
+        Ok(res.into_iter().next().unwrap_or(Value::nil()))
+    }
+
+    pub(crate) fn values_eq_mm(&mut self, a: Value, b: Value) -> VmResult<bool> {
+        if a.raw_bits() == b.raw_bits() { return Ok(true); }
+        if a.is_table() && b.is_table() {
+            let mm = self.get_mm2(a, b, "__eq");
+            if !mm.is_nil() {
+                let res = self.call_value_isolated(mm, &[a, b])?;
+                return Ok(res.into_iter().next().unwrap_or(Value::nil()).is_truthy());
+            }
+        }
+        Ok(values_equal(a, b))
+    }
+
+    pub(crate) fn value_lt_mm(&mut self, a: Value, b: Value) -> VmResult<bool> {
+        if (a.is_number() && b.is_number()) || (a.is_string() && b.is_string()) {
+            return value_lt(a, b);
+        }
+        let mm = self.get_mm2(a, b, "__lt");
+        if mm.is_nil() {
+            return Err(VmError::RuntimeError(format!(
+                "attempt to compare {} with {}", a.type_name(), b.type_name())));
+        }
+        let res = self.call_value_isolated(mm, &[a, b])?;
+        Ok(res.into_iter().next().unwrap_or(Value::nil()).is_truthy())
+    }
+
+    pub(crate) fn value_le_mm(&mut self, a: Value, b: Value) -> VmResult<bool> {
+        if (a.is_number() && b.is_number()) || (a.is_string() && b.is_string()) {
+            return value_le(a, b);
+        }
+        let mm_le = self.get_mm2(a, b, "__le");
+        if !mm_le.is_nil() {
+            let res = self.call_value_isolated(mm_le, &[a, b])?;
+            return Ok(res.into_iter().next().unwrap_or(Value::nil()).is_truthy());
+        }
+        let mm_lt = self.get_mm2(b, a, "__lt");
+        if !mm_lt.is_nil() {
+            let res = self.call_value_isolated(mm_lt, &[b, a])?;
+            return Ok(!res.into_iter().next().unwrap_or(Value::nil()).is_truthy());
+        }
+        Err(VmError::RuntimeError(format!(
+            "attempt to compare {} with {}", a.type_name(), b.type_name())))
+    }
+}

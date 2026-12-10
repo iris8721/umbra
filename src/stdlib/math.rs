@@ -1,0 +1,198 @@
+use super::*;
+
+thread_local! {
+    static RNG: Cell<u64> = const { Cell::new(6364136223846793005) };
+}
+
+pub(crate) fn open(vm: &mut Vm) {
+    let math_table_ptr = alloc_table_raw();
+    vm.gc.register(math_table_ptr);
+
+    let v_math_floor = vm.make_cfn_val(|args| {
+        let v = args.first().copied().unwrap_or(Value::nil());
+        if v.is_int_like() { return Ok(vec![v]); }
+        let f = num_arg(v, "math.floor")?;
+        Ok(vec![float_to_int_or_float(f.floor())])
+    });
+    let v_math_ceil = vm.make_cfn_val(|args| {
+        let v = args.first().copied().unwrap_or(Value::nil());
+        if v.is_int_like() { return Ok(vec![v]); }
+        let f = num_arg(v, "math.ceil")?;
+        Ok(vec![float_to_int_or_float(f.ceil())])
+    });
+    let v_math_abs = vm.make_cfn_val(|args| {
+        let v = args.first().copied().unwrap_or(Value::nil());
+        if v.is_int_like() { return Ok(vec![make_int_via_current_vm(v.as_int().unwrap().wrapping_abs())]); }
+        let f = num_arg(v, "math.abs")?;
+        Ok(vec![Value::float(f.abs())])
+    });
+    let v_math_sqrt = vm.make_cfn_val(|args| {
+        let f = num_arg(args.first().copied().unwrap_or(Value::nil()), "math.sqrt")?;
+        Ok(vec![Value::float(f.sqrt())])
+    });
+    let v_math_max = vm.make_cfn_val(|args| {
+        if args.is_empty() { return Err(VmError::RuntimeError("math.max: at least one arg required".into())); }
+        num_value_arg(args[0], "math.max")?;
+        // The winner is the original argument, like Lua's lua_pushvalue —
+        // a numeric string stays a string.
+        let mut best = args[0];
+        for &v in &args[1..] {
+            let bv = num_value_arg(best, "math.max")?;
+            let vv = num_value_arg(v, "math.max")?;
+            if num_cmp(bv, vv).is_some_and(|o| o.is_lt()) { best = v; }
+        }
+        Ok(vec![best])
+    });
+    let v_math_min = vm.make_cfn_val(|args| {
+        if args.is_empty() { return Err(VmError::RuntimeError("math.min: at least one arg required".into())); }
+        num_value_arg(args[0], "math.min")?;
+        let mut best = args[0];
+        for &v in &args[1..] {
+            let bv = num_value_arg(best, "math.min")?;
+            let vv = num_value_arg(v, "math.min")?;
+            if num_cmp(bv, vv).is_some_and(|o| o.is_gt()) { best = v; }
+        }
+        Ok(vec![best])
+    });
+    let v_math_sin  = vm.make_cfn_val(|args| {
+        Ok(vec![Value::float(num_arg(args.first().copied().unwrap_or(Value::nil()), "math.sin")?.sin())])
+    });
+    let v_math_cos  = vm.make_cfn_val(|args| {
+        Ok(vec![Value::float(num_arg(args.first().copied().unwrap_or(Value::nil()), "math.cos")?.cos())])
+    });
+    let v_math_tan  = vm.make_cfn_val(|args| {
+        Ok(vec![Value::float(num_arg(args.first().copied().unwrap_or(Value::nil()), "math.tan")?.tan())])
+    });
+    let v_math_exp  = vm.make_cfn_val(|args| {
+        Ok(vec![Value::float(num_arg(args.first().copied().unwrap_or(Value::nil()), "math.exp")?.exp())])
+    });
+    let v_math_log = vm.make_cfn_val(|args| {
+        let x = num_arg(args.first().copied().unwrap_or(Value::nil()), "math.log")?;
+        let result = match args.get(1) {
+            Some(&b) if !b.is_nil() => x.log(num_arg(b, "math.log")?),
+            _ => x.ln(),
+        };
+        Ok(vec![Value::float(result)])
+    });
+    let v_math_modf = vm.make_cfn_val(|args| {
+        let v = args.first().copied().unwrap_or(Value::nil());
+        if v.is_int_like() { return Ok(vec![v, Value::float(0.0)]); }
+        let f = num_arg(v, "math.modf")?;
+        // Lua returns the integral part as an integer when it fits.
+        Ok(vec![float_to_int_or_float(f.trunc()), Value::float(f.fract())])
+    });
+    let v_math_type = vm.make_cfn_val(|args| {
+        let v = args.first().copied().unwrap_or(Value::nil());
+        if v.is_int_like() { return Ok(vec![alloc_string_val("integer")]); }
+        if v.is_float() { return Ok(vec![alloc_string_val("float")]); }
+        Ok(vec![Value::nil()])
+    });
+    let v_math_tointeger = vm.make_cfn_val(|args| {
+        let v = args.first().copied().ok_or_else(||
+            VmError::RuntimeError("math.tointeger: value expected".into()))?;
+        // lua_tointegerx coerces numeric strings too.
+        let v = if v.is_string() {
+            match str_to_number(unsafe { string_ref(v) }) {
+                Some(nv) => nv,
+                None => return Ok(vec![Value::nil()]),
+            }
+        } else { v };
+        if v.is_int_like() { return Ok(vec![v]); }
+        if v.is_float() {
+            let f = v.as_float().unwrap();
+            // Bounds first: `f as i64` saturates, and i64::MAX as f64 is
+            // exactly 2^63, so the round-trip check alone would wrongly
+            // accept 2^63 (and any larger float) as i64::MAX.
+            if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+                let i = f as i64;
+                if i as f64 == f { return Ok(vec![make_int_via_current_vm(i)]); }
+            }
+        }
+        Ok(vec![Value::nil()])
+    });
+    let v_math_random = vm.make_cfn_val(|args| {
+        if args.len() > 2 {
+            return Err(VmError::RuntimeError("math.random: wrong number of arguments".into()));
+        }
+        let r = RNG.with(|c| { let n = splitmix64(c.get()); c.set(n); n });
+        match args.len() {
+            0 => Ok(vec![Value::float((r >> 11) as f64 * (1.0_f64 / (1u64 << 53) as f64))]),
+            1 => {
+                let m = int_arg(args[0], "math.random")?;
+                // m == 0 means "any bits", like Lua's project.
+                if m == 0 { return Ok(vec![make_int_via_current_vm(r as i64)]); }
+                if m < 0 { return Err(VmError::RuntimeError("math.random: interval is empty".into())); }
+                Ok(vec![make_int_via_current_vm(1 + (r % m as u64) as i64)])
+            }
+            _ => {
+                let lo = int_arg(args[0], "math.random")?;
+                let hi = int_arg(args[1], "math.random")?;
+                if lo > hi { return Err(VmError::RuntimeError("math.random: interval is empty".into())); }
+                // The full i64 span can't be a u64 range; Lua treats it
+                // as "any bits" rather than erroring.
+                if lo == i64::MIN && hi == i64::MAX {
+                    return Ok(vec![make_int_via_current_vm(r as i64)]);
+                }
+                let range = hi as i128 - lo as i128 + 1;
+                Ok(vec![make_int_via_current_vm((lo as i128 + (r % range as u64) as i128) as i64)])
+            }
+        }
+    });
+    let v_math_randomseed = vm.make_cfn_val(|args| {
+        let seed = match args.first() { None => 0, Some(&v) => int_arg(v, "math.randomseed")? };
+        RNG.with(|c| c.set(seed as u64));
+        Ok(vec![])
+    });
+    let v_math_fmod = vm.make_cfn_val(|args| {
+        let a = args.first().copied().unwrap_or(Value::nil());
+        let b = args.get(1).copied().unwrap_or(Value::nil());
+        if a.is_int_like() && b.is_int_like() {
+            let (x, y) = (a.as_int().unwrap(), b.as_int().unwrap());
+            if y == 0 { return Err(VmError::RuntimeError("math.fmod: zero divisor".into())); }
+            return Ok(vec![make_int_via_current_vm(x.wrapping_rem(y))]);
+        }
+        let x = num_arg(a, "math.fmod")?;
+        let y = num_arg(b, "math.fmod")?;
+        Ok(vec![Value::float(x % y)])
+    });
+    let v_math_ult = vm.make_cfn_val(|args| {
+        let a = int_arg(args.first().copied().unwrap_or(Value::nil()), "math.ult")?;
+        let b = int_arg(args.get(1).copied().unwrap_or(Value::nil()), "math.ult")?;
+        Ok(vec![Value::bool((a as u64) < (b as u64))])
+    });
+
+    {
+        let mt = unsafe { &mut *(math_table_ptr as *mut Table) };
+        let k = vm.intern("pi");          mt.raw_set(k, Value::float(std::f64::consts::PI));
+        let k = vm.intern("huge");        mt.raw_set(k, Value::float(f64::INFINITY));
+        let k = vm.intern("maxinteger");  let v = vm.make_int(i64::MAX); mt.raw_set(k, v);
+        let k = vm.intern("mininteger");  let v = vm.make_int(i64::MIN); mt.raw_set(k, v);
+        let k = vm.intern("floor");       mt.raw_set(k, v_math_floor);
+        let k = vm.intern("ceil");        mt.raw_set(k, v_math_ceil);
+        let k = vm.intern("abs");         mt.raw_set(k, v_math_abs);
+        let k = vm.intern("sqrt");        mt.raw_set(k, v_math_sqrt);
+        let k = vm.intern("max");         mt.raw_set(k, v_math_max);
+        let k = vm.intern("min");         mt.raw_set(k, v_math_min);
+        let k = vm.intern("sin");         mt.raw_set(k, v_math_sin);
+        let k = vm.intern("cos");         mt.raw_set(k, v_math_cos);
+        let k = vm.intern("tan");         mt.raw_set(k, v_math_tan);
+        let k = vm.intern("exp");         mt.raw_set(k, v_math_exp);
+        let k = vm.intern("log");         mt.raw_set(k, v_math_log);
+        let k = vm.intern("modf");        mt.raw_set(k, v_math_modf);
+        let k = vm.intern("type");        mt.raw_set(k, v_math_type);
+        let k = vm.intern("tointeger");   mt.raw_set(k, v_math_tointeger);
+        let k = vm.intern("random");      mt.raw_set(k, v_math_random);
+        let k = vm.intern("randomseed");  mt.raw_set(k, v_math_randomseed);
+        let k = vm.intern("fmod");        mt.raw_set(k, v_math_fmod);
+        let k = vm.intern("ult");         mt.raw_set(k, v_math_ult);
+    }
+    let k_math = vm.intern("math");
+    vm.globals.raw_set(k_math, Value::table(math_table_ptr));
+}
+
+fn splitmix64(x: u64) -> u64 {
+    let x = x.wrapping_add(0x9e3779b97f4a7c15);
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}

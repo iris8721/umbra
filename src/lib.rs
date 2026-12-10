@@ -9,6 +9,7 @@ pub mod parser;
 pub mod pattern;
 pub mod value;
 pub mod vm;
+mod stdlib;
 
 pub use parser::parse;
 pub use compiler::compile;

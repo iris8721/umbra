@@ -1,0 +1,409 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+use crate::chunk::{Const, Op, Proto, StrConst, ia, ib, ic, ibx, isbx, iop, ici, is_rk, rk_idx};
+use crate::gc::{Gc, GcColor};
+use crate::value::Value;
+
+mod call;
+mod coroutine;
+mod debuginfo;
+mod error;
+mod meta;
+mod object;
+mod ops;
+
+pub use call::*;
+pub use coroutine::*;
+pub(crate) use debuginfo::*;
+pub use error::*;
+pub use object::*;
+pub(crate) use ops::*;
+pub use crate::stdlib::os::format_civil_time;
+
+thread_local! {
+    pub(crate) static CURRENT_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+pub(crate) fn with_current_vm<T>(f: impl FnOnce(&mut Vm) -> T) -> Option<T> {
+    CURRENT_VM.with(|c| {
+        let ptr = c.get();
+        if ptr.is_null() { None } else { Some(f(unsafe { &mut *ptr })) }
+    })
+}
+
+// For plain cfn closures with no direct &mut Vm; falls back to the truncating
+// fast path only if there's truly no VM context, which shouldn't happen
+// while a script is running.
+pub(crate) fn make_int_via_current_vm(n: i64) -> Value {
+    CURRENT_VM.with(|c| {
+        let ptr = c.get();
+        if ptr.is_null() { Value::int(n) } else { unsafe { &mut *ptr }.make_int(n) }
+    })
+}
+
+// print/io.write go through the VM's hook when one is set, else stdout.
+pub(crate) fn emit_line(line: String, newline: bool) {
+    let handled = with_current_vm(|vm| {
+        match &vm.print_hook {
+            Some(hook) => { hook(line.clone()); true }
+            None => false,
+        }
+    }).unwrap_or(false);
+    if handled { return; }
+    if newline { println!("{line}"); } else {
+        use std::io::Write;
+        print!("{line}");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+// Caps any single allocation a script can request (string.rep/format, table
+// range ops) — an allocator failure on an oversized request aborts the
+// process unconditionally and can't be caught, unlike a normal panic.
+pub(crate) const MAX_ALLOC_LEN: usize = 64 * 1024 * 1024;
+
+pub struct Frame {
+    pub proto: *const Proto,
+    pub pc: usize,
+    pub base: usize,
+    pub expected_results: u8,
+    pub upvals_ptr: *mut Value,
+    pub upvals_len: usize,
+    pub varargs: Box<[Value]>,
+    pub top: usize,
+    // The callee value, rooted for the GC. Normal calls leave it nil — the
+    // caller's register window already roots the function — but a tail call
+    // overwrites that window with the new arguments, so the reused frame
+    // must hold the closure itself or its upvalues could be collected.
+    pub callable: Value,
+    // Set when a tail call reused this frame: the traceback prints
+    // "(...tail calls...)" for the frames it replaced.
+    pub tail: bool,
+}
+
+pub struct Vm {
+    pub(crate) regs: Vec<Value>,
+    pub(crate) frames: Vec<Frame>,
+    pub globals: Table,
+    // Bumped on every globals write; GetGlobal callsite caches key on it.
+    pub(crate) globals_gen: u64,
+    pub(crate) string_cache: FxMap<String, Value>,
+    // Interned string constants resolved from live Protos; rooted for the
+    // VM's lifetime so the per-constant cache in StrConst can never dangle.
+    pub(crate) const_strings: Vec<Value>,
+    pub top_level_results: Vec<Value>,
+    pub gc: Gc,
+    pub coroutines: Vec<*mut Coroutine>,
+    pub owned_protos: Vec<Box<crate::chunk::Proto>>,
+    pub string_lib: Value,
+    pub bytes_lib: Value,
+    pub(crate) cfns: Vec<*mut CFunction>,
+    // Values the embedding host holds on its API stack; rooted like registers.
+    pub host_stack: Vec<Value>,
+    pub(crate) print_hook: Option<Box<dyn Fn(String)>>,
+    // Set after a caught panic; further execution is refused rather than risk
+    // UB from continuing on possibly-inconsistent GC/register/frame state.
+    pub poisoned: bool,
+    // Captured when an error is first enriched (frames still intact), so
+    // debug.traceback can report it later even after the stack has unwound.
+    pub last_traceback: Option<String>,
+    // Host-set instruction budget for bounding a runaway script; 0 = unlimited.
+    // Not script-settable — only the embedder (via the C API) controls this.
+    pub step_limit: u64,
+    pub step_count: u64,
+    pub loaded_modules: FxMap<String, Value>,
+    // Frame stacks parked by run_isolated while a nested isolated call
+    // (metamethod, pcall target, __gc) runs; their varargs must stay
+    // reachable to the collector.
+    pub(crate) saved_frames: Vec<Vec<Frame>>,
+    // Registers marked to-be-closed by Op::Tbc, innermost last: (absolute
+    // register index, boxed flag). Op::TbcPop drops the newest mark on a
+    // normal scope exit; unwind_closes drains the rest when an error
+    // discards frames. Kept off Frame so the hot call path stays small.
+    pub(crate) tbc: Vec<(usize, bool)>,
+    pub(crate) coroutine_depth: usize,
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        CURRENT_VM.with(|c| if c.get() == self as *mut Vm { c.set(std::ptr::null_mut()) });
+        for &ptr in &self.coroutines {
+            unsafe { drop(Box::from_raw(ptr)); }
+        }
+        self.gc.free_all();
+        for &ptr in &self.cfns {
+            unsafe { drop(Box::from_raw(ptr)); }
+        }
+    }
+}
+
+impl Vm {
+    pub fn new() -> Self {
+        Self::new_inner(None)
+    }
+    pub fn new_with_print(hook: impl Fn(String) + 'static) -> Self {
+        Self::new_inner(Some(Box::new(hook)))
+    }
+
+    pub(crate) fn new_inner(print_hook: Option<Box<dyn Fn(String)>>) -> Self {
+        let mut vm = Vm {
+            regs: vec![Value::nil(); 256],
+            frames: Vec::with_capacity(200),
+            globals: Table::new(),
+            globals_gen: 0,
+            string_cache: FxMap::default(),
+            const_strings: Vec::new(),
+            top_level_results: Vec::new(),
+            gc: Gc::new(),
+            coroutines: Vec::new(),
+            owned_protos: Vec::new(),
+            cfns: Vec::new(),
+            string_lib: Value::nil(),
+            bytes_lib: Value::nil(),
+            host_stack: Vec::with_capacity(32),
+            print_hook,
+            poisoned: false,
+            last_traceback: None,
+            step_limit: 0,
+            step_count: 0,
+            loaded_modules: FxMap::default(),
+            saved_frames: Vec::new(),
+            tbc: Vec::new(),
+            coroutine_depth: 0,
+        };
+        vm.register_stdlib();
+        vm
+    }
+
+
+    pub(crate) fn intern(&mut self, s: &str) -> Value {
+        if let Some(&v) = self.string_cache.get(s) { return v; }
+        let ptr = alloc_string_raw(s);
+        self.gc.register(ptr);
+        let v = Value::string(ptr);
+        self.string_cache.insert(s.to_owned(), v);
+        v
+    }
+
+    /// The only correct way to box an arbitrary i64: Value::int() alone
+    /// truncates anything outside INLINE_INT_MIN..=INLINE_INT_MAX.
+    #[inline]
+    pub fn make_int(&mut self, n: i64) -> Value {
+        if (crate::value::INLINE_INT_MIN..=crate::value::INLINE_INT_MAX).contains(&n) {
+            return Value::int(n);
+        }
+        let ptr = alloc_bigint_raw(n);
+        self.gc.register(ptr);
+        Value::bigint(ptr)
+    }
+
+    // resume() swaps a coroutine's regs into self.regs for its run, so the live
+    // state at any moment is split between self.regs and every other coroutine's
+    // parked regs — missing the latter frees values a suspended coroutine still holds.
+
+    pub(crate) fn gc_roots(&self) -> Vec<Value> {
+        // Registers are rooted up to the deepest frame's extent; frame.top can
+        // reach past base + max_regs after a multi-value call or `...` spill,
+        // and those results are still live until the next instruction consumes
+        // them.
+        let reg_top = self.frames.iter().map(|f| {
+            (f.base + unsafe { &*f.proto }.max_regs as usize).max(f.top)
+        }).max().unwrap_or(0).min(self.regs.len());
+        let mut roots: Vec<Value> = self.regs[..reg_top].to_vec();
+        // Varargs are copied out of the register window into the frame, so
+        // they need their own scan — nothing else references them. The
+        // callable is rooted for tail calls, which overwrite the caller's
+        // register window (and with it the only other reference).
+        for f in self.frames.iter().chain(self.saved_frames.iter().flatten()) {
+            roots.extend(f.varargs.iter().copied());
+            roots.push(f.callable);
+        }
+        roots.extend(self.globals.array.iter().copied());
+        // globals isn't a GC object, so propagate_table never sees it: root
+        // its hash keys (strings keep the key's pointer alive) and values.
+        for (k, v) in self.globals.hash.iter() {
+            match k {
+                TableKey::Str(p) => roots.push(Value::string(*p)),
+                TableKey::Ptr(bits) => roots.push(Value::from_raw(*bits)),
+                _ => {}
+            }
+            roots.push(*v);
+        }
+        if let Some(mt) = self.globals.metatable {
+            roots.push(Value::table(mt as *mut u8));
+        }
+        roots.extend(self.host_stack.iter().copied());
+        roots.extend(self.const_strings.iter().copied());
+        roots.extend(self.loaded_modules.values().copied());
+        roots.push(self.string_lib);
+        roots.push(self.bytes_lib);
+        for &ptr in &self.coroutines {
+            let co = unsafe { &*ptr };
+            if co.status == CoStatus::Dead { continue; }
+            roots.extend(co.regs.iter().copied());
+            roots.push(co.fn_val);
+            for f in &co.frames {
+                roots.extend(f.varargs.iter().copied());
+                roots.push(f.callable);
+            }
+        }
+        for &(ptr, gc_fn) in self.gc.pending_finalizers.iter().chain(&self.gc.running_finalizers) {
+            roots.push(Value::table(ptr as *mut u8));
+            roots.push(gc_fn);
+        }
+        roots
+    }
+    // One incremental step, called from 'outer's top when a checkpoint fires.
+    // Roots are gathered only for the phases that need them (cycle start and
+    // the atomic step) so ordinary propagate/sweep steps stay cheap.
+    pub(crate) fn gc_step(&mut self) {
+        let roots = if self.gc.needs_roots() { Some(self.gc_roots()) } else { None };
+        self.gc.step(roots, &mut self.string_cache, false);
+    }
+
+    // Run the state machine to Pause with an unbounded budget — a
+    // stop-the-world collection on demand. Steps taken here are forced, so
+    // they don't count toward the max-pause accounting.
+    pub(crate) fn gc_full_cycle(&mut self) {
+        loop {
+            let roots = if self.gc.needs_roots() { Some(self.gc_roots()) } else { None };
+            self.gc.step(roots, &mut self.string_cache, true);
+            if self.gc.phase() == crate::gc::GcPhase::Pause { break; }
+        }
+    }
+
+    // Runs the __gc callbacks the last completed cycle queued. A collection
+    // triggered from inside a finalizer (or any nested collect while
+    // finalizers are draining) must not drain the queue itself: that would
+    // recurse on the Rust stack without bound. The outermost caller drains
+    // iteratively instead.
+    pub(crate) fn run_pending_finalizers(&mut self) {
+        if !self.gc.running_finalizers.is_empty() { return; }
+        let batch = std::mem::take(&mut self.gc.pending_finalizers);
+        if batch.is_empty() { return; }
+        // Kept in running_finalizers (a root) while they run: a nested
+        // collection from inside one finalizer must not sweep the others.
+        self.gc.running_finalizers.extend(batch);
+        let mut i = 0;
+        while i < self.gc.running_finalizers.len() {
+            let (ptr, gc_fn) = self.gc.running_finalizers[i];
+            let _ = self.call_value_isolated(gc_fn, &[Value::table(ptr as *mut u8)]);
+            i += 1;
+        }
+        self.gc.running_finalizers.clear();
+    }
+
+    // Full collection: finish any in-flight cycle, run a fresh one to
+    // completion, drain the finalizers it queued, then collect once more so
+    // objects the finalizers released are reclaimed too.
+    pub fn gc_collect(&mut self) {
+        self.gc_full_cycle();
+        self.run_pending_finalizers();
+        self.gc_full_cycle();
+    }
+
+    // Chunks run in an isolated frame too, so a host calling back into the VM
+    // from inside a registered C function can't collide with the running script.
+    pub fn exec(&mut self, proto: &Proto) -> VmResult<()> {
+        self.run_isolated(proto, std::ptr::null_mut(), 0, &[])
+            .map(|_| ()).map_err(thrown_to_runtime)
+    }
+
+    // Proto must be owned here (not borrowed) so raw closure pointers into it
+    // stay valid after the caller's source/AST goes out of scope.
+    pub fn exec_owned(&mut self, proto: crate::chunk::Proto) -> VmResult<Vec<Value>> {
+        let boxed = Box::new(proto);
+        let ptr: *const Proto = &*boxed;
+        self.owned_protos.push(boxed);
+        self.run_isolated(ptr, std::ptr::null_mut(), 0, &[])
+            .map_err(thrown_to_runtime)
+    }
+
+    pub fn run(&mut self) -> VmResult<()> {
+        if self.poisoned {
+            return Err(VmError::RuntimeError("VM is poisoned by a previous internal error".into()));
+        }
+        // Save/restore: a host C function may reenter the API on a *different*
+        // state (umbra_dostring/umbra_pcall), and leaving CURRENT_VM pointing
+        // at that other VM would register this VM's later allocations on the
+        // wrong collector.
+        let prev_vm = CURRENT_VM.with(|c| c.replace(self as *mut Vm));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner()));
+        CURRENT_VM.with(|c| c.set(prev_vm));
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(self.enrich_error_line(e)),
+            Err(payload) => {
+                self.poisoned = true;
+                Err(VmError::RuntimeError(format!("internal error (panic): {}", panic_message(&*payload))))
+            }
+        }
+    }
+
+    pub(crate) fn register_stdlib(&mut self) {
+        crate::stdlib::base::open(self);
+        crate::stdlib::coroutine::open(self);
+        crate::stdlib::string::open(self);
+        crate::stdlib::bytes::open(self);
+        crate::stdlib::math::open(self);
+        crate::stdlib::table::open(self);
+        crate::stdlib::io::open(self);
+        crate::stdlib::os::open(self);
+        crate::stdlib::utf8::open(self);
+        crate::stdlib::debug::open(self);
+    }
+
+    pub fn set_global_cfn(&mut self, name: &str, f: impl Fn(&[Value]) -> VmResult<Vec<Value>> + 'static) {
+        let k = self.intern(name);
+        let v = self.make_cfn_val(f);
+        self.globals.raw_set(k, v);
+        self.globals_gen += 1;
+    }
+
+    // Not GC-tracked (a cfn box lives until the VM is dropped); bit 47 of the
+    // payload marks it as a cfn rather than a bare Proto pointer.
+    pub fn make_cfn_val(&mut self, f: impl Fn(&[Value]) -> VmResult<Vec<Value>> + 'static) -> Value {
+        let boxed: CFunction = Box::new(f);
+        let outer: Box<CFunction> = Box::new(boxed);
+        let ptr = Box::into_raw(outer);
+        self.cfns.push(ptr);
+        let tagged = ptr as u64 | (1u64 << 47);
+        Value::userdata(tagged as *mut u8)
+    }
+
+    pub fn intern_pub(&mut self, s: &str) -> Value { self.intern(s) }
+
+    /// Host-only instruction budget (0 = unlimited); resets the count.
+    pub fn set_step_limit(&mut self, limit: u64) {
+        self.step_limit = limit;
+        self.step_count = 0;
+    }
+
+    /// Host-only hard ceiling on live GC-tracked objects (0 = unlimited);
+    /// still exceeding it after a collection is an error.
+    pub fn set_max_objects(&mut self, limit: usize) {
+        self.gc.max_objects = limit;
+    }
+
+    pub fn call_cfn(v: Value, args: &[Value]) -> Option<VmResult<Vec<Value>>> {
+        get_cfn(v).map(|f| f(args))
+    }
+
+    pub fn set_global(&mut self, name: &str, v: Value) {
+        let k = self.intern(name);
+        self.globals.raw_set(k, v);
+        self.globals_gen += 1;
+    }
+
+    pub fn get_global(&mut self, name: &str) -> Value {
+        let k = self.intern(name);
+        self.globals.raw_get(k)
+    }
+}
+
+// The dispatch loop is textually part of this module rather than a child
+// module: rustc splits codegen units along module lines, and run_inner's
+// machine code depends on sharing one with the Vm core it calls into (GC
+// checkpoints, make_int, the CURRENT_VM thread-local). As a separate module
+// the for-loop, call and table benchmarks ran 5-30% slower.
+include!("interp.rs");

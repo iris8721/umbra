@@ -1,0 +1,1074 @@
+// The bytecode dispatch loop. Included into vm/mod.rs (see there), so this
+// file shares that module's scope and imports.
+
+impl Vm {
+    #[inline(always)]
+    pub(crate) fn resolve_const(&mut self, proto: &Proto, idx: usize) -> Value {
+        // String constants dominate (every GetGlobal/LoadK name); test for
+        // Str first so the hot case is a compare, not a jump-table hop.
+        let c = unsafe { proto.consts.get_unchecked(idx) };
+        if let Const::Str(sc) = c {
+            let (owner, bits) = sc.cached();
+            if bits != 0 && owner == self as *const Vm as usize {
+                return Value::from_raw(bits);
+            }
+            return self.intern_const_str(sc);
+        }
+        match c {
+            Const::Nil       => Value::nil(),
+            Const::Bool(b)   => Value::bool(*b),
+            Const::Int(n)    => self.make_int(*n),
+            Const::Float(f)  => Value::float(*f),
+            Const::Str(_)    => unreachable!(),
+        }
+    }
+
+    // First-touch path for a string constant; interned constants are rooted
+    // for the VM's lifetime (const_strings): a borrowed Proto (exec) can
+    // outlive a collection, and a collected-then-reused address would
+    // resurrect the cache pointing at an unrelated string.
+    #[cold]
+    pub(crate) fn intern_const_str(&mut self, sc: &StrConst) -> Value {
+        let v = self.intern(&sc.s);
+        sc.set_cached(self as *const Vm as usize, v.raw_bits());
+        self.const_strings.push(v);
+        v
+    }
+
+    // R!/RK! expand to unchecked accesses; a few call sites already sit inside
+    // unsafe blocks, which would warn without this.
+    #[allow(unused_unsafe)]
+    pub fn run_inner(&mut self) -> VmResult<()> {
+        'outer: loop {
+            // GC work runs here, before `frame` becomes a raw pointer into
+            // self.frames: a step may finish a cycle and queue __gc
+            // finalizers, which push frames of their own when drained.
+            if self.gc.should_step() { self.gc_step(); }
+
+            // The hard ceiling can't wait for an incremental cycle to finish:
+            // force a full collection, then error if it's still exceeded.
+            // >= not >: at the ceiling the allocating instruction never gets
+            // to run, so > would spin here instead of reporting.
+            if self.gc.max_objects != 0 && self.gc.live_count() >= self.gc.max_objects {
+                self.gc_collect();
+                if self.gc.live_count() >= self.gc.max_objects {
+                    return Err(VmError::RuntimeError("memory limit exceeded".into()));
+                }
+            }
+
+            if self.step_limit != 0 && self.step_count > self.step_limit {
+                return Err(VmError::RuntimeError("instruction budget exceeded".into()));
+            }
+
+            self.run_pending_finalizers();
+            let frame = self.frames.last_mut().unwrap() as *mut Frame;
+            let mut frame = unsafe { &mut *frame };
+            let mut proto = unsafe { &*frame.proto };
+            let mut base = frame.base;
+            // Cached regs base pointer: self.regs only moves on resize, and
+            // every path that can resize refreshes this before continuing.
+            let mut regs = self.regs.as_mut_ptr();
+
+            // Register and constant indices come from the compiler's own
+            // bytecode (register allocation is bounded by max_regs, which
+            // push_frame sizes the window for), so indexing is unchecked —
+            // the bounds checks were a measurable slice of dispatch cost.
+            macro_rules! R {
+                ($r:expr) => { *unsafe { &mut *regs.add(base + $r) } }
+            }
+            macro_rules! RK {
+                ($x:expr) => {
+                    if is_rk($x) { self.resolve_const(proto, rk_idx($x)) }
+                    else { unsafe { *regs.add(base + $x) } }
+                }
+            }
+            // GC/budget checkpoint. Only needed where a loop can spin
+            // (backward jumps, calls, returns) or a GC object was just
+            // created — checking every instruction was pure dispatch cost.
+            macro_rules! ck {
+                () => {
+                    if self.gc.should_step() || (self.step_limit != 0 && self.step_count > self.step_limit) {
+                        continue 'outer;
+                    }
+                }
+            }
+            macro_rules! arith_op {
+                ($dst:expr, $b:expr, $c:expr, $int_op:expr, $float_op:expr, $mm_name:expr) => {{
+                    let bv = RK!($b);
+                    let cv = RK!($c);
+                    if bv.is_number() && cv.is_number() {
+                        let res = if bv.is_int_like() && cv.is_int_like() {
+                            self.make_int($int_op(bv.as_int().unwrap(), cv.as_int().unwrap())?)
+                        } else {
+                            Value::float($float_op(bv.to_float().unwrap(), cv.to_float().unwrap()))
+                        };
+                        R!($dst) = res;
+                    } else {
+                        let mm = self.get_mm2(bv, cv, $mm_name);
+                        if mm.is_nil() {
+                            let bad = if !bv.is_number() { ($b, bv) } else { ($c, cv) };
+                            return Err(VmError::RuntimeError(format!(
+                                "attempt to perform arithmetic on a {} value{}",
+                                bad.1.type_name(), rk_varinfo(proto, frame.pc - 1, bad.0))));
+                        }
+                        let res = self.call_value_isolated(mm, &[bv, cv])?;
+                        self.regs[base + $dst] = res.into_iter().next().unwrap_or(Value::nil());
+                        continue 'outer;
+                    }
+                }}
+            }
+            // The compiler always emits a Jmp right after a conditional op;
+            // consume it inline so a compare+branch costs one dispatch.
+            // The consumed Jmp still counts as a step, and a backward target
+            // is a loop edge, so it checkpoints like a real Jmp.
+            macro_rules! fused_jmp {
+                ($taken:expr) => {{
+                    let j = unsafe { *proto.code.get_unchecked(frame.pc) };
+                    debug_assert!(iop(j) == Op::Jmp as u8);
+                    frame.pc += 1;
+                    self.step_count += 1;
+                    if $taken {
+                        frame.pc = (frame.pc as i32 + isbx(j)) as usize;
+                        if isbx(j) < 0 { ck!(); }
+                    }
+                }}
+            }
+            // Shared table-index body for GetTable/GetField/SelfOp: yields
+            // the looked-up value. The metamethod path can swap frames, so
+            // it refreshes the cached frame/proto/base/regs before yielding.
+            macro_rules! get_table {
+                ($tv:expr, $kv:expr, $treg:expr) => {{
+                    let tv = $tv;
+                    let kv = $kv;
+                    if tv.is_table() {
+                        let t = unsafe { &*(tv.as_table().unwrap() as *const Table) };
+                        let raw = t.raw_get(kv);
+                        if !raw.is_nil() || t.metatable.is_none() {
+                            raw
+                        } else {
+                            let result = self.table_index_chain(tv, kv)?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                            result
+                        }
+                    } else if tv.is_string() {
+                        if self.string_lib.is_table() {
+                            unsafe { &*(self.string_lib.as_table().unwrap() as *const Table) }.raw_get(kv)
+                        } else {
+                            Value::nil()
+                        }
+                    } else if tv.is_bytes() {
+                        if kv.is_int_like() {
+                            let b = unsafe { &*(tv.as_bytes_ptr().unwrap() as *const RtBytes) };
+                            let i = kv.as_int().unwrap();
+                            if i >= 1 && i <= b.len as i64 {
+                                Value::int(b.data[(i - 1) as usize] as i64)
+                            } else {
+                                Value::nil()
+                            }
+                        } else if self.bytes_lib.is_table() {
+                            unsafe { &*(self.bytes_lib.as_table().unwrap() as *const Table) }.raw_get(kv)
+                        } else {
+                            Value::nil()
+                        }
+                    } else {
+                        return Err(VmError::RuntimeError(format!("attempt to index a {} value{}",
+                            tv.type_name(), varinfo(proto, frame.pc - 1, $treg))));
+                    }
+                }}
+            }
+            macro_rules! set_table {
+                ($tv:expr, $kv:expr, $vv:expr, $treg:expr) => {{
+                    let tv = $tv;
+                    let kv = $kv;
+                    let vv = $vv;
+                    if tv.is_table() {
+                        let t = unsafe { &*(tv.as_table().unwrap() as *const Table) };
+                        if t.metatable.is_none() || !t.raw_get(kv).is_nil() {
+                            unsafe { table_ref(tv) }.raw_set(kv, vv);
+                        } else {
+                            self.table_newindex_chain(tv, kv, vv)?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                        }
+                    } else if tv.is_bytes() {
+                        let b = unsafe { &mut *(tv.as_bytes_ptr().unwrap() as *mut RtBytes) };
+                        let i = match kv.as_int() {
+                            Some(i) if i >= 1 && i <= b.len as i64 => i,
+                            _ => return Err(VmError::RuntimeError("bytes index out of bounds".into())),
+                        };
+                        let n = match vv.as_int() {
+                            Some(n) if (0..=255).contains(&n) => n as u8,
+                            _ => return Err(VmError::RuntimeError("bytes value must be an integer 0-255".into())),
+                        };
+                        b.data[(i - 1) as usize] = n;
+                    } else {
+                        return Err(VmError::RuntimeError(format!("attempt to index a {} value{}",
+                            tv.type_name(), varinfo(proto, frame.pc - 1, $treg))));
+                    }
+                }}
+            }
+
+            // Every compiled Proto ends in Return, so the loop exits through
+            // the Return arm — no per-instruction pc bounds check needed.
+            loop {
+
+                // Cheap per-instruction counting only; the actual gc_collect()/
+                // budget-error handling happens back at 'outer's top, where it's
+                // safe to mutate self.frames (frame/proto aren't held past this point).
+                self.step_count += 1;
+
+
+                let instr = unsafe { *proto.code.get_unchecked(frame.pc) };
+                frame.pc += 1;
+                let a   = || ia(instr);
+                let b   = || ib(instr);
+                let c   = || ic(instr);
+                let bx  = || ibx(instr);
+                let sbx = || isbx(instr);
+
+                // Op is #[repr(u8)] with contiguous variants 0..=TailCall and the
+                // compiler only emits valid opcodes, so decode unchecked.
+                debug_assert!(iop(instr) <= Op::TailCall as u8);
+                match unsafe { std::mem::transmute::<u8, Op>(iop(instr)) } {
+                    Op::LoadNil  => R!(a()) = Value::nil(),
+                    Op::LoadBool => {
+                        R!(a()) = Value::bool(b() != 0);
+                        if c() != 0 { frame.pc += 1; }
+                    }
+                    Op::LoadInt  => R!(a()) = Value::int(sbx() as i64),
+                    Op::LoadK    => {
+                        let v = self.resolve_const(proto, bx());
+                        unsafe { *regs.add(base + a()) = v; }
+                    }
+                    Op::Move     => R!(a()) = R!(b()),
+
+                    Op::Add  => arith_op!(a(), b(), c(), |x: i64, y: i64| -> VmResult<i64> { Ok(x.wrapping_add(y)) }, |x: f64, y: f64| x + y, "__add"),
+                    Op::Sub  => arith_op!(a(), b(), c(), |x: i64, y: i64| -> VmResult<i64> { Ok(x.wrapping_sub(y)) }, |x: f64, y: f64| x - y, "__sub"),
+                    // Immediate arith: C is a signed literal, not an RK
+                    // operand — the int fast path skips the const resolve.
+                    // The metamethod/error path behaves exactly like the
+                    // generic op with the literal as the second operand.
+                    Op::AddI => {
+                        let bv = R!(b());
+                        let k = ici(instr);
+                        if bv.is_int_like() {
+                            let res = self.make_int(bv.as_int().unwrap().wrapping_add(k));
+                            R!(a()) = res;
+                        } else if bv.is_float() {
+                            R!(a()) = Value::float(bv.as_float().unwrap() + k as f64);
+                        } else {
+                            let cv = Value::int(k);
+                            let mm = self.get_mm2(bv, cv, "__add");
+                            if mm.is_nil() {
+                                return Err(VmError::RuntimeError(format!(
+                                    "attempt to perform arithmetic on a {} value{}",
+                                    bv.type_name(), varinfo(proto, frame.pc - 1, b()))));
+                            }
+                            let res = self.call_value_isolated(mm, &[bv, cv])?;
+                            self.regs[base + a()] = res.into_iter().next().unwrap_or(Value::nil());
+                            continue 'outer;
+                        }
+                    }
+                    Op::SubI => {
+                        let bv = R!(b());
+                        let k = ici(instr);
+                        if bv.is_int_like() {
+                            let res = self.make_int(bv.as_int().unwrap().wrapping_sub(k));
+                            R!(a()) = res;
+                        } else if bv.is_float() {
+                            R!(a()) = Value::float(bv.as_float().unwrap() - k as f64);
+                        } else {
+                            let cv = Value::int(k);
+                            let mm = self.get_mm2(bv, cv, "__sub");
+                            if mm.is_nil() {
+                                return Err(VmError::RuntimeError(format!(
+                                    "attempt to perform arithmetic on a {} value{}",
+                                    bv.type_name(), varinfo(proto, frame.pc - 1, b()))));
+                            }
+                            let res = self.call_value_isolated(mm, &[bv, cv])?;
+                            self.regs[base + a()] = res.into_iter().next().unwrap_or(Value::nil());
+                            continue 'outer;
+                        }
+                    }
+                    Op::Mul  => arith_op!(a(), b(), c(), |x: i64, y: i64| -> VmResult<i64> { Ok(x.wrapping_mul(y)) }, |x: f64, y: f64| x * y, "__mul"),
+                    Op::Div  => {
+                        let bv = RK!(b()); let cv = RK!(c());
+                        if bv.is_number() && cv.is_number() {
+                            R!(a()) = Value::float(bv.to_float().unwrap() / cv.to_float().unwrap());
+                        } else {
+                            let mm = self.get_mm2(bv, cv, "__div");
+                            if mm.is_nil() {
+                                let bad = if !bv.is_number() { (b(), bv) } else { (c(), cv) };
+                                return Err(VmError::RuntimeError(format!(
+                                    "attempt to perform arithmetic on a {} value{}",
+                                    bad.1.type_name(), rk_varinfo(proto, frame.pc - 1, bad.0))));
+                            }
+                            let res = self.call_value_isolated(mm, &[bv, cv])?;
+                            self.regs[base + a()] = res.into_iter().next().unwrap_or(Value::nil());
+                            continue 'outer;
+                        }
+                    }
+                    Op::IDiv => arith_op!(a(), b(), c(),
+                        |x: i64, y: i64| -> VmResult<i64> {
+                            if y == 0 { Err(VmError::RuntimeError("attempt to perform 'n//0'".into())) } else { Ok(lua_idiv(x, y)) }
+                        },
+                        |x: f64, y: f64| (x / y).floor(), "__idiv"),
+                    Op::Mod  => arith_op!(a(), b(), c(),
+                        |x: i64, y: i64| -> VmResult<i64> {
+                            if y == 0 { Err(VmError::RuntimeError("attempt to perform 'n%0'".into())) } else { Ok(lua_mod(x, y)) }
+                        },
+                        |x: f64, y: f64| x - (x / y).floor() * y, "__mod"),
+                    Op::Pow  => {
+                        let bv = RK!(b()); let cv = RK!(c());
+                        if bv.is_number() && cv.is_number() {
+                            R!(a()) = Value::float(bv.to_float().unwrap().powf(cv.to_float().unwrap()));
+                        } else {
+                            let mm = self.get_mm2(bv, cv, "__pow");
+                            if mm.is_nil() {
+                                let bad = if !bv.is_number() { (b(), bv) } else { (c(), cv) };
+                                return Err(VmError::RuntimeError(format!(
+                                    "attempt to perform arithmetic on a {} value{}",
+                                    bad.1.type_name(), rk_varinfo(proto, frame.pc - 1, bad.0))));
+                            }
+                            let res = self.call_value_isolated(mm, &[bv, cv])?;
+                            self.regs[base + a()] = res.into_iter().next().unwrap_or(Value::nil());
+                            continue 'outer;
+                        }
+                    }
+                    Op::Unm => {
+                        let v = R!(b());
+                        if v.is_int_like() {
+                            let n = self.make_int(v.as_int().unwrap().wrapping_neg());
+                            R!(a()) = n;
+                        } else if v.is_float() {
+                            R!(a()) = Value::float(-v.as_float().unwrap());
+                        } else {
+                            let mm = self.get_mm(v, "__unm");
+                            if mm.is_nil() {
+                                return Err(VmError::RuntimeError(format!(
+                                    "attempt to perform arithmetic on a {} value{}",
+                                    v.type_name(), varinfo(proto, frame.pc - 1, b()))));
+                            }
+                            let res = self.call_value_isolated(mm, &[v, v])?;
+                            self.regs[base + a()] = res.into_iter().next().unwrap_or(Value::nil());
+                            continue 'outer;
+                        }
+                    }
+                    Op::BAnd => {
+                        let bv = int_val(RK!(b()))?; let cv = int_val(RK!(c()))?;
+                        let res = self.make_int(bv & cv);
+                        R!(a()) = res;
+                    }
+                    Op::BOr  => {
+                        let bv = int_val(RK!(b()))?; let cv = int_val(RK!(c()))?;
+                        let res = self.make_int(bv | cv);
+                        R!(a()) = res;
+                    }
+                    Op::BXor => {
+                        let bv = int_val(RK!(b()))?; let cv = int_val(RK!(c()))?;
+                        let res = self.make_int(bv ^ cv);
+                        R!(a()) = res;
+                    }
+                    Op::Shl  => {
+                        let bv = int_val(RK!(b()))?; let cv = int_val(RK!(c()))?;
+                        let res = self.make_int(lua_shl(bv, cv));
+                        R!(a()) = res;
+                    }
+                    Op::Shr  => {
+                        let bv = int_val(RK!(b()))?; let cv = int_val(RK!(c()))?;
+                        let res = self.make_int(lua_shl(bv, cv.wrapping_neg()));
+                        R!(a()) = res;
+                    }
+                    Op::BNot => {
+                        let v = int_val(R!(b()))?;
+                        let res = self.make_int(!v);
+                        R!(a()) = res;
+                    }
+                    Op::Not  => R!(a()) = Value::bool(!R!(b()).is_truthy()),
+                    Op::Len  => {
+                        let v = R!(b());
+                        if v.is_string() {
+                            let s = unsafe { string_ref(v) };
+                            R!(a()) = Value::int(s.len() as i64);
+                        } else if v.is_bytes() {
+                            let n = unsafe { (*(v.as_bytes_ptr().unwrap() as *const RtBytes)).len };
+                            R!(a()) = Value::int(n as i64);
+                        } else if v.is_table() {
+                            let (len, mt_ptr) = {
+                                let t = unsafe { &*(v.as_table().unwrap() as *const Table) };
+                                (t.length(), t.metatable)
+                            };
+                            if let Some(mt) = mt_ptr {
+                                let key = self.intern("__len");
+                                let mm = unsafe { (*mt).raw_get(key) };
+                                if !mm.is_nil() {
+                                    let res = self.call_value_isolated(mm, &[v])?;
+                                    self.regs[base + a()] = res.into_iter().next().unwrap_or(Value::nil());
+                                    continue 'outer;
+                                }
+                            }
+                            unsafe { *regs.add(base + a()) = Value::int(len); }
+                        } else {
+                            return Err(VmError::RuntimeError(format!("attempt to get length of a {} value{}",
+                                v.type_name(), varinfo(proto, frame.pc - 1, b()))));
+                        }
+                    }
+                    Op::Concat => {
+                        // Snapshot the operand registers: concat_two can run
+                        // a __concat metamethod that reallocates self.regs.
+                        let lo = b();
+                        let mut vals: Vec<Value> = (lo..=c()).map(|i| unsafe { *regs.add(base + i) }).collect();
+                        let mut acc = vals.pop().unwrap_or(Value::nil());
+                        // Rightmost operand's register, for error naming.
+                        let mut acc_reg = c();
+                        for (k, &left) in vals.iter().enumerate().rev() {
+                            match self.concat_two(left, acc) {
+                                Ok(v) => { acc = v; acc_reg = lo + k; }
+                                Err(e) => {
+                                    let (bad, reg) = if !left.is_string() && !left.is_number() {
+                                        (left, lo + k)
+                                    } else {
+                                        (acc, acc_reg)
+                                    };
+                                    return Err(match e {
+                                        VmError::RuntimeError(m) if m.starts_with("attempt to concatenate") =>
+                                            VmError::RuntimeError(format!(
+                                                "attempt to concatenate a {} value{}",
+                                                bad.type_name(), varinfo(proto, frame.pc - 1, reg))),
+                                        other => other,
+                                    });
+                                }
+                            }
+                        }
+                        self.regs[base + a()] = acc;
+                        continue 'outer;
+                    }
+
+                    Op::Eq => {
+                        let bv = RK!(b()); let cv = RK!(c());
+                        let eq = if bv.raw_bits() == cv.raw_bits() {
+                            true
+                        } else {
+                            let eq = self.values_eq_mm(bv, cv)?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                            eq
+                        };
+                        fused_jmp!(eq == (a() != 0));
+                    }
+
+                    Op::Lt => {
+                        let bv = RK!(b()); let cv = RK!(c());
+                        // Numbers compare inline (floats can never be NaN here —
+                        // Value::float maps NaN to nil); only non-numbers take
+                        // the metamethod path, which may swap frames.
+                        let lt = if bv.is_int() && cv.is_int() {
+                            bv.as_int().unwrap() < cv.as_int().unwrap()
+                        } else if bv.is_number() && cv.is_number() {
+                            value_lt(bv, cv)?
+                        } else {
+                            let lt = self.value_lt_mm(bv, cv)
+                                .map_err(|e| name_order_err(e, proto, frame.pc - 1, bv, cv, b(), c()))?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                            lt
+                        };
+                        fused_jmp!(lt == (a() != 0));
+                    }
+                    Op::Le => {
+                        let bv = RK!(b()); let cv = RK!(c());
+                        let le = if bv.is_int() && cv.is_int() {
+                            bv.as_int().unwrap() <= cv.as_int().unwrap()
+                        } else if bv.is_number() && cv.is_number() {
+                            value_le(bv, cv)?
+                        } else {
+                            let le = self.value_le_mm(bv, cv)
+                                .map_err(|e| name_order_err(e, proto, frame.pc - 1, bv, cv, b(), c()))?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                            le
+                        };
+                        fused_jmp!(le == (a() != 0));
+                    }
+
+                    // Immediate compares: R[B] against a signed literal (C).
+                    // GtI/GeI evaluate `imm < R[B]` / `imm <= R[B]` — the
+                    // compiler already swapped the source operands, so the
+                    // metamethod path sees the same argument order the
+                    // generic Lt/Le would.
+                    Op::LtI => {
+                        let bv = R!(b());
+                        let k = ici(instr);
+                        let lt = if bv.is_int() {
+                            bv.as_int().unwrap() < k
+                        } else if bv.is_number() {
+                            value_lt(bv, Value::int(k))?
+                        } else {
+                            let lt = self.value_lt_mm(bv, Value::int(k))
+                                .map_err(|e| name_order_err(e, proto, frame.pc - 1, bv, Value::int(k), b(), usize::MAX))?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                            lt
+                        };
+                        fused_jmp!(lt == (a() != 0));
+                    }
+                    Op::LeI => {
+                        let bv = R!(b());
+                        let k = ici(instr);
+                        let le = if bv.is_int() {
+                            bv.as_int().unwrap() <= k
+                        } else if bv.is_number() {
+                            value_le(bv, Value::int(k))?
+                        } else {
+                            let le = self.value_le_mm(bv, Value::int(k))
+                                .map_err(|e| name_order_err(e, proto, frame.pc - 1, bv, Value::int(k), b(), usize::MAX))?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                            le
+                        };
+                        fused_jmp!(le == (a() != 0));
+                    }
+                    Op::GtI => {
+                        let bv = R!(b());
+                        let k = ici(instr);
+                        let gt = if bv.is_int() {
+                            k < bv.as_int().unwrap()
+                        } else if bv.is_number() {
+                            value_lt(Value::int(k), bv)?
+                        } else {
+                            let gt = self.value_lt_mm(Value::int(k), bv)
+                                .map_err(|e| name_order_err(e, proto, frame.pc - 1, Value::int(k), bv, usize::MAX, b()))?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                            gt
+                        };
+                        fused_jmp!(gt == (a() != 0));
+                    }
+                    Op::GeI => {
+                        let bv = R!(b());
+                        let k = ici(instr);
+                        let ge = if bv.is_int() {
+                            k <= bv.as_int().unwrap()
+                        } else if bv.is_number() {
+                            value_le(Value::int(k), bv)?
+                        } else {
+                            let ge = self.value_le_mm(Value::int(k), bv)
+                                .map_err(|e| name_order_err(e, proto, frame.pc - 1, Value::int(k), bv, usize::MAX, b()))?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                            ge
+                        };
+                        fused_jmp!(ge == (a() != 0));
+                    }
+                    Op::EqI => {
+                        let bv = R!(b());
+                        let cv = Value::int(ici(instr));
+                        let eq = if bv.raw_bits() == cv.raw_bits() {
+                            true
+                        } else {
+                            let eq = self.values_eq_mm(bv, cv)?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                            eq
+                        };
+                        fused_jmp!(eq == (a() != 0));
+                    }
+
+                    Op::Test => {
+                        fused_jmp!(R!(a()).is_truthy() == (c() != 0));
+                    }
+                    Op::TestSet => {
+                        let bv = R!(b());
+                        let taken = bv.is_truthy() == (c() != 0);
+                        if taken { R!(a()) = bv; }
+                        fused_jmp!(taken);
+                    }
+                    Op::Jmp => {
+                        frame.pc = (frame.pc as i32 + sbx()) as usize;
+                        if sbx() < 0 { ck!(); }
+                    }
+
+                    Op::NewTable => {
+                        let ptr = alloc_table_raw();
+                        self.gc.register(ptr);
+                        unsafe { *regs.add(base + a()) = Value::table(ptr); }
+                        ck!();
+                    }
+                    Op::GetTable => {
+                        let v = get_table!(R!(b()), RK!(c()), b());
+                        R!(a()) = v;
+                    }
+                    Op::SetTable => {
+                        set_table!(R!(a()), RK!(b()), RK!(c()), a());
+                    }
+                    Op::GetField => {
+                        let kv = self.resolve_const(proto, c());
+                        let v = get_table!(R!(b()), kv, b());
+                        R!(a()) = v;
+                    }
+                    Op::SetField => {
+                        let kv = self.resolve_const(proto, b());
+                        set_table!(R!(a()), kv, RK!(c()), a());
+                    }
+                    Op::SelfOp => {
+                        let tv = R!(b());
+                        let kv = self.resolve_const(proto, c());
+                        R!(a() + 1) = tv;
+                        let v = get_table!(tv, kv, b());
+                        R!(a()) = v;
+                    }
+                    Op::SetList => {
+                        let tv = R!(a());
+                        let t = unsafe { table_ref(tv) };
+                        let offset = (c() as usize - 1) * 50;
+                        let n = if b() == 0 { frame.top.saturating_sub(base + a() + 1) } else { b() };
+                        for i in 1..=n {
+                            let v = R!(a() + i);
+                            t.raw_set(Value::int((offset + i) as i64), v);
+                        }
+                    }
+
+                    Op::GetGlobal => {
+                        let bi = bx();
+                        let cached = proto.global_cache.get(bi).map(|c| c.get());
+                        if let Some((owner, g, bits)) = cached {
+                            if bits != 0 && owner == self as *const Vm as usize
+                                && g == self.globals_gen
+                            {
+                                unsafe { *regs.add(base + a()) = Value::from_raw(bits); }
+                                continue;
+                            }
+                        }
+                        let k = self.resolve_const(proto, bi);
+                        if !k.is_string() {
+                            return Err(VmError::RuntimeError("invalid global name".into()));
+                        }
+                        let v = self.globals.raw_get(k);
+                        if let Some(c) = proto.global_cache.get(bi) {
+                            c.set((self as *const Vm as usize, self.globals_gen, v.raw_bits()));
+                        }
+                        unsafe { *regs.add(base + a()) = v; }
+                    }
+                    Op::SetGlobal => {
+                        let k = self.resolve_const(proto, bx());
+                        if !k.is_string() {
+                            return Err(VmError::RuntimeError("invalid global name".into()));
+                        }
+                        let v = unsafe { *regs.add(base + a()) };
+                        self.globals.raw_set(k, v);
+                        self.globals_gen += 1;
+                    }
+
+                    Op::Call => {
+                        let fn_val = R!(a());
+                        let nargs = if b() == 0 { frame.top.saturating_sub(base + a() + 1) as u8 } else { (b() - 1) as u8 };
+                        let nresults = if c() == 0 { 255 } else { (c() - 1) as u8 };
+
+                        // Proto-callables (script functions/closures) are the
+                        // common case; cfn and __call checks come after.
+                        if let Some(cp) = get_proto_callable(fn_val) {
+                            self.push_frame(cp.proto, cp.upvals_ptr, cp.upvals_len, base + a() + 1, nargs, nresults)?;
+                            // Refresh in place instead of re-entering 'outer;
+                            // the checkpoint below covers the GC/budget check.
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                            continue;
+                        } else if let Some(cfn) = get_cfn(fn_val) {
+                            let args_base = base + a() + 1;
+                            let args: Vec<Value> = (0..nargs as usize)
+                                .map(|i| unsafe { *regs.add(args_base + i) })
+                                .collect();
+                            let results = cfn(&args)?;
+                            // `continue 'outer` re-fetches `frame`/`proto` from self.frames;
+                            // a CFunction may have swapped frames (e.g. coroutine.resume),
+                            // so the old references must not be touched past this point.
+                            self.place_results(base + a(), results, nresults);
+                            continue 'outer;
+                        } else if fn_val.is_table() {
+                            let mm = self.get_mm(fn_val, "__call");
+                            if mm.is_nil() {
+                                return Err(VmError::RuntimeError(format!("attempt to call a table value{}",
+                                    varinfo(proto, frame.pc - 1, a()))));
+                            }
+                            let args_base = base + a() + 1;
+                            let mut mm_args = Vec::with_capacity(nargs as usize + 1);
+                            mm_args.push(fn_val);
+                            for i in 0..nargs as usize { mm_args.push(unsafe { *regs.add(args_base + i) }); }
+                            let results = self.call_value_isolated(mm, &mm_args)?;
+                            self.place_results(base + a(), results, nresults);
+                            continue 'outer;
+                        } else {
+                            return Err(VmError::RuntimeError(format!("attempt to call a {} value{}",
+                                fn_val.type_name(), varinfo(proto, frame.pc - 1, a()))));
+                        }
+                    }
+
+                    // `return f(...)`: the callee takes over this frame —
+                    // args move down to base, pc/proto/upvals swap, and the
+                    // original caller's expected_results stays in force.
+                    // The compiler only emits it when no <close> mark is
+                    // pending in this frame, so nothing here needs unwinding.
+                    Op::TailCall => {
+                        let fn_val = R!(a());
+                        let nargs = if b() == 0 { frame.top.saturating_sub(base + a() + 1) } else { b() - 1 };
+
+                        if let Some(cp) = get_proto_callable(fn_val) {
+                            let p = unsafe { &*cp.proto };
+                            let needed = base + (p.max_regs as usize).max(nargs) + 8;
+                            if needed > self.regs.len() {
+                                self.regs.resize(needed + 64, Value::nil());
+                                regs = self.regs.as_mut_ptr();
+                            }
+                            unsafe {
+                                std::ptr::copy(
+                                    regs.add(base + a() + 1),
+                                    regs.add(base),
+                                    nargs,
+                                );
+                            }
+                            let varargs: Box<[Value]> = if p.is_vararg && nargs > p.params as usize {
+                                self.regs[base + p.params as usize..base + nargs].to_vec().into_boxed_slice()
+                            } else {
+                                Box::new([])
+                            };
+                            frame.proto = cp.proto;
+                            frame.pc = 0;
+                            frame.upvals_ptr = cp.upvals_ptr;
+                            frame.upvals_len = cp.upvals_len;
+                            frame.varargs = varargs;
+                            frame.top = base;
+                            frame.callable = fn_val;
+                            frame.tail = true;
+                            proto = p;
+                            ck!();
+                            continue;
+                        } else if let Some(cfn) = get_cfn(fn_val) {
+                            let args_base = base + a() + 1;
+                            let args: Vec<Value> = (0..nargs)
+                                .map(|i| unsafe { *regs.add(args_base + i) })
+                                .collect();
+                            let expected = frame.expected_results;
+                            let base_save = base;
+                            let results = cfn(&args)?;
+                            // A yield propagates with the frame still live:
+                            // resume() drops the results at base+a() and the
+                            // compiler-emitted Return after this op sends
+                            // them to the original caller.
+                            self.frames.pop();
+                            if self.frames.is_empty() {
+                                self.top_level_results = results;
+                                return Ok(());
+                            }
+                            self.place_results(base_save - 1, results, expected);
+                            continue 'outer;
+                        } else if fn_val.is_table() {
+                            let mm = self.get_mm(fn_val, "__call");
+                            if mm.is_nil() {
+                                return Err(VmError::RuntimeError(format!("attempt to call a table value{}",
+                                    varinfo(proto, frame.pc - 1, a()))));
+                            }
+                            let args_base = base + a() + 1;
+                            let mut mm_args = Vec::with_capacity(nargs + 1);
+                            mm_args.push(fn_val);
+                            for i in 0..nargs { mm_args.push(unsafe { *regs.add(args_base + i) }); }
+                            let expected = frame.expected_results;
+                            let base_save = base;
+                            let results = self.call_value_isolated(mm, &mm_args)?;
+                            self.frames.pop();
+                            if self.frames.is_empty() {
+                                self.top_level_results = results;
+                                return Ok(());
+                            }
+                            self.place_results(base_save - 1, results, expected);
+                            continue 'outer;
+                        } else {
+                            return Err(VmError::RuntimeError(format!("attempt to call a {} value{}",
+                                fn_val.type_name(), varinfo(proto, frame.pc - 1, a()))));
+                        }
+                    }
+
+                    Op::Return => {
+                        let nv = if b() == 0 { frame.top.saturating_sub(base + a()) } else { b() - 1 };
+                        let expected = frame.expected_results;
+                        let base_save = base;
+                        self.frames.pop();
+                        if self.frames.is_empty() {
+                            self.top_level_results =
+                                self.regs[base_save + a()..base_save + a() + nv].to_vec();
+                            return Ok(());
+                        }
+                        // The frame was pushed at (call site A) + 1, so results land
+                        // back on the calling instruction's A register. Source and
+                        // destination overlap (dst < src), so move in place.
+                        self.place_results_from(base_save - 1, base_save + a(), nv, expected);
+                        frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                        proto = unsafe { &*frame.proto };
+                        base = frame.base;
+                        regs = self.regs.as_mut_ptr();
+                        ck!();
+                        continue;
+                    }
+
+                    Op::ForPrep => {
+                        // R!(a) keeps the initial value; ForLoop treats it as
+                        // the next candidate index. No init-step subtraction:
+                        // an i64 wrap there (e.g. init=mininteger, step=1)
+                        // would corrupt the first iteration.
+                        to_number(R!(a()), "initial value")?;
+                        to_number(R!(a() + 1), "limit")?;
+                        let step = to_number(R!(a() + 2), "step")?;
+                        if matches!(step, Num::Int(0)) || matches!(step, Num::Float(f) if f == 0.0) {
+                            return Err(VmError::RuntimeError("'for' step is zero".into()));
+                        }
+                        frame.pc = (frame.pc as i32 + sbx()) as usize;
+                    }
+                    Op::ForLoop => {
+                        let idx  = to_number(R!(a()), "initial value")?;
+                        let lim  = to_number(R!(a() + 1), "limit")?;
+                        let step = to_number(R!(a() + 2), "step")?;
+                        let in_range = if num_is_positive(step) {
+                            num_le(idx, lim)
+                        } else {
+                            num_le(lim, idx)
+                        };
+                        if in_range {
+                            R!(a() + 3) = R!(a());
+                            // Advance the candidate for the next check. Integer
+                            // overflow must terminate the loop (Lua semantics),
+                            // not wrap the counter back to the other end.
+                            R!(a()) = num_add(idx, step);
+                            frame.pc = (frame.pc as i32 + sbx()) as usize;
+                            ck!();
+                        }
+                    }
+
+                    // Frame layout is base=fn, +1 state, +2 control, +3 unused,
+                    // +4.. loop vars; a script iterator's frame is pushed at a+5
+                    // so its Return lands the results on a+4 like the cfn path.
+                    Op::TForCall => {
+                        let fn_val = R!(a());
+                        let state  = R!(a() + 1);
+                        let ctrl   = R!(a() + 2);
+                        let nresults = c() as u8;
+                        if let Some(cfn) = get_cfn(fn_val) {
+                            let results = cfn(&[state, ctrl])?;
+                            self.place_results(base + a() + 4, results, nresults);
+                            continue 'outer;
+                        } else {
+                            let cp = get_proto_callable(fn_val)
+                                .ok_or_else(|| VmError::RuntimeError(format!(
+                                    "attempt to call a {} value (for iterator 'for iterator')",
+                                    fn_val.type_name())))?;
+                            let new_base = base + a() + 5;
+                            let needed = new_base + unsafe { &*cp.proto }.max_regs as usize + 8;
+                            if needed > self.regs.len() { self.regs.resize(needed, Value::nil()); }
+                            self.regs[new_base] = state;
+                            self.regs[new_base + 1] = ctrl;
+                            self.push_frame(cp.proto, cp.upvals_ptr, cp.upvals_len, new_base, 2, nresults)?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                            proto = unsafe { &*frame.proto };
+                            base = frame.base;
+                            regs = self.regs.as_mut_ptr();
+                            ck!();
+                            continue;
+                        }
+                    }
+                    Op::TForLoop => {
+                        if !R!(a() + 4).is_nil() {
+                            R!(a() + 2) = R!(a() + 4);
+                            frame.pc = (frame.pc as i32 + sbx()) as usize;
+                            ck!();
+                        }
+                    }
+
+                    Op::Closure => {
+                        let inner_proto = unsafe { proto.protos.get_unchecked(bx()) };
+                        let closure_val = if inner_proto.upvals.is_empty() {
+                            Value::userdata(inner_proto as *const Proto as *mut u8)
+                        } else {
+                            let upvals: Vec<Value> = inner_proto.upvals.iter().map(|desc| {
+                                if desc.in_stack {
+                                    unsafe { *regs.add(base + desc.idx as usize) }
+                                } else if (desc.idx as usize) < frame.upvals_len {
+                                    unsafe { *frame.upvals_ptr.add(desc.idx as usize) }
+                                } else {
+                                    Value::nil()
+                                }
+                            }).collect();
+                            let lc = Box::new(LuaClosure {
+                                gc: crate::gc::GcHeader::new(crate::gc::GcKind::Closure),
+                                proto: inner_proto as *const Proto,
+                                upvals,
+                            });
+                            let ptr = Box::into_raw(lc) as *mut u8;
+                            self.gc.register(ptr);
+                            Value::closure(ptr)
+                        };
+                        unsafe { *regs.add(base + a()) = closure_val; }
+                        ck!();
+                    }
+                    Op::GetUpval => {
+                        let v = if b() < frame.upvals_len {
+                            unsafe { *frame.upvals_ptr.add(b()) }
+                        } else {
+                            Value::nil()
+                        };
+                        R!(a()) = v;
+                    }
+                    Op::SetUpval => {
+                        if b() < frame.upvals_len {
+                            let v = R!(a());
+                            // Write barrier: the owning closure may already be
+                            // black this cycle. upvals_ptr borrows the closure's
+                            // Vec, so the owner isn't reachable from here —
+                            // mark the value unconditionally when a cycle is
+                            // live (over-marking only costs retention).
+                            self.gc.barrier_val(v);
+                            unsafe { *frame.upvals_ptr.add(b()) = v; }
+                        }
+                    }
+
+                    Op::Vararg => {
+                        let n = if b() == 0 { frame.varargs.len() } else { b() - 1 };
+                        if base + a() + n > self.regs.len() { self.regs.resize(base + a() + n + 64, Value::nil()); regs = self.regs.as_mut_ptr(); }
+                        for i in 0..n {
+                            R!(a() + i) = frame.varargs.get(i).copied().unwrap_or(Value::nil());
+                        }
+                        if b() == 0 { frame.top = base + a() + n; }
+                    }
+
+                    Op::Tbc    => self.tbc.push((base + a(), b() != 0)),
+                    Op::TbcPop => { self.tbc.pop(); }
+                }
+            }
+        }
+    }
+
+    // Writes a call's results at `at`, nil-padding to `expected` (255 = keep
+    // them all and record the new top for a following b=0 Call/Return).
+    pub(crate) fn place_results(&mut self, at: usize, results: Vec<Value>, expected: u8) {
+        let nr = results.len();
+        let fill = if expected == 255 { nr } else { expected as usize };
+        if at + fill > self.regs.len() { self.regs.resize(at + fill + 64, Value::nil()); }
+        for (i, v) in results.into_iter().take(fill).enumerate() { self.regs[at + i] = v; }
+        for i in nr..fill { self.regs[at + i] = Value::nil(); }
+        if expected == 255 {
+            if let Some(f) = self.frames.last_mut() { f.top = at + nr; }
+        }
+    }
+
+    // Same contract as place_results, but the results already sit in the
+    // register window at `src..src+nr` (a returning frame's values), so they
+    // move in place instead of round-tripping through a Vec.
+    #[inline(always)]
+    pub(crate) fn place_results_from(&mut self, at: usize, src: usize, nr: usize, expected: u8) {
+        let fill = if expected == 255 { nr } else { expected as usize };
+        if at + fill > self.regs.len() { self.regs.resize(at + fill + 64, Value::nil()); }
+        let n = nr.min(fill);
+        // dst < src always (results land one slot below the callee's base),
+        // so a forward copy is safe; a plain loop beats memmove's call
+        // overhead for the 0-2 results most returns carry.
+        if src != at {
+            for i in 0..n { self.regs[at + i] = self.regs[src + i]; }
+        }
+        for i in n..fill { self.regs[at + i] = Value::nil(); }
+        if expected == 255 {
+            if let Some(f) = self.frames.last_mut() { f.top = at + nr; }
+        }
+    }
+}
+
+// Lua floor division/modulo on integers: the result rounds toward -inf and
+// the remainder takes the divisor's sign (unlike Rust's div_euclid, which
+// keeps the remainder non-negative). wrapping_* keeps i64::MIN // -1 and
+// i64::MIN % -1 panic-free (MIN and 0 respectively, like Lua's wrap).
+fn lua_idiv(x: i64, y: i64) -> i64 {
+    let q = x.wrapping_div(y);
+    let r = x.wrapping_rem(y);
+    if r != 0 && (r < 0) != (y < 0) { q - 1 } else { q }
+}
+
+fn lua_mod(x: i64, y: i64) -> i64 {
+    let r = x.wrapping_rem(y);
+    if r != 0 && (r < 0) != (y < 0) { r + y } else { r }
+}
+
+// Lua shift semantics: negative counts shift the other way, |n| >= 64 gives 0.
+fn lua_shl(x: i64, n: i64) -> i64 {
+    if n <= -64 || n >= 64 { 0 }
+    else if n >= 0 { ((x as u64) << n) as i64 }
+    else { ((x as u64) >> -n) as i64 }
+}
+
+#[derive(Clone, Copy)]
+enum Num { Int(i64), Float(f64) }
+
+fn to_number(v: Value, what: &str) -> VmResult<Num> {
+    if v.is_int_like() { return Ok(Num::Int(v.as_int().unwrap())); }
+    if v.is_float() { return Ok(Num::Float(v.as_float().unwrap())); }
+    Err(VmError::RuntimeError(format!("'for' {what} must be a number, got {}", v.type_name())))
+}
+
+fn num_add(a: Num, b: Num) -> Value {
+    match (a, b) {
+        // Overflow pushes the candidate past every limit as +/-inf, so the
+        // loop terminates instead of wrapping the counter (Lua semantics).
+        (Num::Int(x), Num::Int(y)) => match x.checked_add(y) {
+            Some(n) => make_int_via_current_vm(n),
+            None => Value::float(if y >= 0 { f64::INFINITY } else { f64::NEG_INFINITY }),
+        },
+        (Num::Float(x), Num::Float(y)) => Value::float(x + y),
+        (Num::Int(x), Num::Float(y)) => Value::float(x as f64 + y),
+        (Num::Float(x), Num::Int(y)) => Value::float(x + y as f64),
+    }
+}
+
+fn num_le(a: Num, b: Num) -> bool {
+    use crate::value::cmp_int_float;
+    match (a, b) {
+        (Num::Int(x), Num::Int(y))     => x <= y,
+        (Num::Float(x), Num::Float(y)) => x <= y,
+        // Exact int/float compare: `x as f64` would round e.g. i64::MAX up to
+        // 2^63 and wrongly include it in a `<= 2^63` range.
+        (Num::Int(x), Num::Float(y))   => cmp_int_float(x, y).is_some_and(|o| o.is_le()),
+        (Num::Float(x), Num::Int(y))   => cmp_int_float(y, x).is_some_and(|o| o.is_ge()),
+    }
+}
+
+fn num_is_positive(n: Num) -> bool {
+    match n { Num::Int(x) => x > 0, Num::Float(x) => x > 0.0 }
+}
