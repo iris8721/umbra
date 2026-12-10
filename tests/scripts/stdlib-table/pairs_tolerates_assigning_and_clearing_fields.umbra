@@ -1,0 +1,15 @@
+@ During pairs, existing fields may be assigned or cleared (Lua rules): every
+@ key is still visited exactly once, on mixed array/hash tables too.
+let t = {10, 20, 30, x = 1, y = 2, z = 3}
+t[9] = 90
+t[2.5] = 4
+var n = 0
+var sum = 0
+for k, v in pairs(t) {
+    n = n + 1
+    sum = sum + v
+    if n % 2 == 0 { t[k] = none } else { t[k] = v * 100 }
+}
+var left = 0
+for k, v in pairs(t) { left = left + 1 }
+print(n, sum, left)

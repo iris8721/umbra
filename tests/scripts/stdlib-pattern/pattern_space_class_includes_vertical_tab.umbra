@@ -1,0 +1,4 @@
+@ %s is C isspace: vertical tab (\v, 0x0B) and form feed are whitespace too.
+print(string.find("a\vb", "%s"), string.find("\v", "^%s$"), string.find("x\fy", "%s"))
+let r = string.gsub("a\v\t b", "%s+", "_")
+print(string.find("\v", "%S"), r)

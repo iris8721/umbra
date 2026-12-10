@@ -296,8 +296,10 @@ impl KeyMap {
     }
 
     // Slot index where the probe for `k` stops: the key's own slot on a hit,
-    // or the first empty slot on a miss. next() uses it to resume iteration
-    // without rescanning the whole map.
+    // the tombstone it left if it was removed, or the first empty slot on a
+    // miss. next() uses it to resume iteration without rescanning the whole
+    // map; stopping at the tombstone is what lets a traversal continue past
+    // a field cleared under it.
     pub(crate) fn probe_slot(&self, k: &TableKey) -> Option<usize> {
         if self.slots.is_empty() { return None; }
         let mask = self.slots.len() - 1;
@@ -306,6 +308,18 @@ impl KeyMap {
         loop {
             let (tag, sk, _) = unsafe { self.slots.get_unchecked(i) };
             if *tag == 0 || (*tag == h && sk == k) { return Some(i); }
+            // A tombstone keeps its dead key. Compare by identity only: a
+            // dead string key may already be freed, so it must not be read.
+            if *tag == 1 {
+                let same = match (sk, k) {
+                    (TableKey::Int(a), TableKey::Int(b)) => a == b,
+                    (TableKey::Str(a), TableKey::Str(b)) => a == b,
+                    (TableKey::Bool(a), TableKey::Bool(b)) => a == b,
+                    (TableKey::Ptr(a), TableKey::Ptr(b)) => a == b,
+                    _ => false,
+                };
+                if same { return Some(i); }
+            }
             i = (i + 1) & mask;
         }
     }
@@ -328,26 +342,35 @@ impl KeyMap {
     }
 
     pub fn insert(&mut self, k: TableKey, v: Value) {
-        if (self.used + 1) * 4 >= self.slots.len().max(1) * 3 { self.grow(); }
-        let mask = self.slots.len() - 1;
+        if self.slots.is_empty() { self.grow(); }
         let h = Self::key_hash(&k);
-        let mut i = (h as usize >> 2) & mask;
-        let mut tomb = usize::MAX;
-        loop {
-            let slot = unsafe { self.slots.get_unchecked_mut(i) };
-            if slot.0 == 0 {
-                let at = if tomb != usize::MAX { tomb } else { i };
-                self.slots[at] = (h, k, v);
-                self.len += 1;
-                if tomb == usize::MAX { self.used += 1; }
-                return;
+        'probe: loop {
+            let mask = self.slots.len() - 1;
+            let mut i = (h as usize >> 2) & mask;
+            let mut tomb = usize::MAX;
+            loop {
+                let slot = unsafe { self.slots.get_unchecked_mut(i) };
+                if slot.0 == 0 {
+                    // Only a new key that takes an empty slot may grow (and
+                    // so reorder) the map: overwriting an existing field is
+                    // allowed during a traversal and must keep next()'s place.
+                    if tomb == usize::MAX && (self.used + 1) * 4 >= self.slots.len() * 3 {
+                        self.grow();
+                        continue 'probe;
+                    }
+                    let at = if tomb != usize::MAX { tomb } else { i };
+                    self.slots[at] = (h, k, v);
+                    self.len += 1;
+                    if tomb == usize::MAX { self.used += 1; }
+                    return;
+                }
+                if slot.0 == h && slot.1 == k {
+                    slot.2 = v;
+                    return;
+                }
+                if slot.0 == 1 && tomb == usize::MAX { tomb = i; }
+                i = (i + 1) & mask;
             }
-            if slot.0 == h && slot.1 == k {
-                slot.2 = v;
-                return;
-            }
-            if slot.0 == 1 && tomb == usize::MAX { tomb = i; }
-            i = (i + 1) & mask;
         }
     }
 
@@ -461,9 +484,26 @@ impl Table {
             if self.hash.len > 0 { self.hash.remove(&TableKey::Int(i)); }
             let idx = (i - 1) as usize;
             if idx == self.array.len() {
+                // Clearing the slot just past the end must not grow the
+                // array: a traversal clearing that key (from the hash part)
+                // would see the array reach it and lose its place.
+                if val.is_nil() { return true; }
                 self.array.push(val);
             } else {
                 self.array[idx] = val;
+            }
+            // Integer keys stored past the end (an out-of-order fill) move
+            // into the array once its last slot is filled, so `#t` stays a
+            // border and every array-range key lives in the array. Plain
+            // appends to a table without a hash part skip this.
+            if self.hash.len > 0 && idx + 1 == self.array.len() && !val.is_nil() {
+                loop {
+                    let k = TableKey::Int(self.array.len() as i64 + 1);
+                    let Some(&v) = self.hash.get(&k) else { break };
+                    self.hash.remove(&k);
+                    self.array.push(v);
+                    if self.hash.len == 0 { break; }
+                }
             }
             return true;
         }

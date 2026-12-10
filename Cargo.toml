@@ -15,3 +15,7 @@ name = "umbra"
 [[test]]
 name = "scripts"
 harness = false
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+regex = { version = "1", default-features = false, features = ["std", "perf"] }

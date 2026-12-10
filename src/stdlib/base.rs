@@ -320,24 +320,24 @@ pub(crate) fn open(vm: &mut Vm) {
                 _ => key,
             };
             // Resume by position instead of rescanning: an int key inside
-            // the array part continues at that index; anything else probes
-            // the hash for its slot and continues after it. A deleted or
-            // never-present key resumes where it would have sat, which is
-            // strictly more useful than Lua's "invalid key" error.
+            // the array part continues at that index (even if the slot was
+            // cleared since: Lua allows clearing fields mid-traversal);
+            // anything else is in the hash, so the array part is done and
+            // the scan continues after the key's slot. A deleted hash key
+            // is found through its tombstone; a never-present key resumes
+            // where it would have sat, which is strictly more useful than
+            // Lua's "invalid key" error.
             let mut ai = 0usize;
             let mut hi = 0usize;
             if !key.is_nil() {
-                if key.is_int_like() {
-                    let i = key.as_int().unwrap();
-                    if i >= 1 && (i as usize) <= t.array.len()
-                        && !t.array[(i - 1) as usize].is_nil() {
-                        ai = i as usize;
-                    } else {
-                        hi = t.hash.probe_slot(&TableKey::Int(i))
-                            .map(|s| s + 1).unwrap_or(0);
-                    }
-                } else if let Some(tk) = TableKey::from_value(key) {
-                    hi = t.hash.probe_slot(&tk).map(|s| s + 1).unwrap_or(0);
+                let in_array = key.as_int().filter(|&i| i >= 1 && (i as usize) <= t.array.len());
+                if let Some(i) = in_array {
+                    ai = i as usize;
+                } else {
+                    ai = t.array.len();
+                    hi = TableKey::from_value(key)
+                        .and_then(|tk| t.hash.probe_slot(&tk))
+                        .map(|s| s + 1).unwrap_or(0);
                 }
             }
             for i in ai..t.array.len() {

@@ -25,7 +25,7 @@ fn match_class(c: u8, cl: u8) -> bool {
         b'd' => c.is_ascii_digit(),
         b'l' => c.is_ascii_lowercase(),
         b'u' => c.is_ascii_uppercase(),
-        b's' => c.is_ascii_whitespace(),
+        b's' => c.is_ascii_whitespace() || c == 0x0B, // C isspace includes \v
         b'w' => c.is_ascii_alphanumeric(),
         b'c' => c.is_ascii_control(),
         b'p' => c.is_ascii_punctuation(),
@@ -266,5 +266,232 @@ pub fn find_from(subj: &[u8], pat: &[u8], init: usize) -> Result<Option<Match>, 
         }
         if anchored || s >= subj.len() { return Ok(None); }
         s += 1;
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    //! Property tests: the matcher never panics on arbitrary patterns, and on
+    //! the regular subset of Lua patterns (classes, sets, the four
+    //! quantifiers, anchors, captures) it agrees with a backtracking regex
+    //! engine, whose leftmost-first semantics are the same as Lua's.
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Debug, Clone)]
+    enum Class {
+        Lit(u8),
+        Any,
+        Named(u8),
+        Set { neg: bool, parts: Vec<SetPart> },
+    }
+
+    #[derive(Debug, Clone)]
+    enum SetPart {
+        Lit(u8),
+        Range(u8, u8),
+        Named(u8),
+    }
+
+    #[derive(Debug, Clone)]
+    enum Elem {
+        Single(Class, Option<u8>),
+        Capture(Vec<Elem>),
+        Position,
+    }
+
+    const LITS: &[u8] = b"abcxyz019 \t\n\x0b\x0c\r-.%()[]^$*+?A\x00\x80\xff";
+
+    // Regex set body (without brackets) for each Lua class letter, with the
+    // C <ctype.h> definitions Lua uses.
+    fn class_body(c: u8) -> &'static str {
+        match c.to_ascii_lowercase() {
+            b'a' => "A-Za-z",
+            b'd' => "0-9",
+            b'l' => "a-z",
+            b'u' => "A-Z",
+            b's' => "\\t\\n\\x0B\\x0C\\r ",
+            b'w' => "0-9A-Za-z",
+            b'x' => "0-9A-Fa-f",
+            b'p' => "!-/:-@\\[-`{-~",
+            b'c' => "\\x00-\\x1F\\x7F",
+            b'g' => "!-~",
+            _ => unreachable!(),
+        }
+    }
+
+    fn named() -> impl Strategy<Value = u8> {
+        prop::sample::select(b"adlsuwxpcgADLSUWXPCG".to_vec())
+    }
+
+    fn lit() -> impl Strategy<Value = u8> {
+        prop::sample::select(LITS.to_vec())
+    }
+
+    fn class() -> impl Strategy<Value = Class> {
+        let part = prop_oneof![
+            lit().prop_map(SetPart::Lit),
+            (prop::sample::select(b"a0x".to_vec()), 0u8..6).prop_map(|(a, d)| SetPart::Range(a, a + d)),
+            named().prop_map(SetPart::Named),
+        ];
+        prop_oneof![
+            3 => lit().prop_map(Class::Lit),
+            1 => Just(Class::Any),
+            2 => named().prop_map(Class::Named),
+            2 => (any::<bool>(), prop::collection::vec(part, 1..4))
+                .prop_map(|(neg, parts)| Class::Set { neg, parts }),
+        ]
+    }
+
+    fn elems(depth: u32) -> BoxedStrategy<Vec<Elem>> {
+        let single = (class(), prop::option::of(prop::sample::select(b"*+-?".to_vec())))
+            .prop_map(|(c, q)| Elem::Single(c, q));
+        let elem = if depth == 0 {
+            prop_oneof![8 => single, 1 => Just(Elem::Position)].boxed()
+        } else {
+            prop_oneof![
+                8 => single,
+                1 => Just(Elem::Position),
+                2 => elems(depth - 1).prop_map(Elem::Capture),
+            ].boxed()
+        };
+        prop::collection::vec(elem, 0..5).boxed()
+    }
+
+    fn lua_lit(c: u8, out: &mut Vec<u8>) {
+        if !c.is_ascii_alphanumeric() && c.is_ascii_punctuation() { out.push(b'%'); }
+        out.push(c);
+    }
+
+    fn render_class(c: &Class, lua: &mut Vec<u8>, re: &mut String) {
+        match c {
+            Class::Lit(b) => { lua_lit(*b, lua); re.push_str(&format!("\\x{b:02X}")); }
+            Class::Any => { lua.push(b'.'); re.push('.'); }
+            Class::Named(n) => {
+                lua.extend_from_slice(&[b'%', *n]);
+                let neg = if n.is_ascii_uppercase() { "^" } else { "" };
+                re.push_str(&format!("[{neg}{}]", class_body(*n)));
+            }
+            Class::Set { neg, parts } => {
+                lua.push(b'[');
+                re.push('[');
+                if *neg { lua.push(b'^'); re.push('^'); }
+                for p in parts {
+                    match p {
+                        SetPart::Lit(b) => { lua_lit(*b, lua); re.push_str(&format!("\\x{b:02X}")); }
+                        SetPart::Range(a, b) => {
+                            lua.extend_from_slice(&[*a, b'-', *b]);
+                            re.push_str(&format!("\\x{a:02X}-\\x{b:02X}"));
+                        }
+                        SetPart::Named(n) => {
+                            lua.extend_from_slice(&[b'%', *n]);
+                            let neg = if n.is_ascii_uppercase() { "^" } else { "" };
+                            re.push_str(&format!("[{neg}{}]", class_body(*n)));
+                        }
+                    }
+                }
+                lua.push(b']');
+                re.push(']');
+            }
+        }
+    }
+
+    fn render(es: &[Elem], lua: &mut Vec<u8>, re: &mut String) {
+        for e in es {
+            match e {
+                Elem::Single(c, q) => {
+                    render_class(c, lua, re);
+                    if let Some(q) = q {
+                        lua.push(*q);
+                        if *q == b'-' { re.push_str("*?") } else { re.push(*q as char) }
+                    }
+                }
+                Elem::Capture(inner) => {
+                    lua.push(b'(');
+                    re.push('(');
+                    // `()` alone is a position capture in Lua; keep it a
+                    // string capture by never rendering an empty body.
+                    if inner.is_empty() {
+                        render(&[Elem::Single(Class::Any, Some(b'?'))], lua, re);
+                    } else {
+                        render(inner, lua, re);
+                    }
+                    lua.push(b')');
+                    re.push(')');
+                }
+                Elem::Position => { lua.extend_from_slice(b"()"); re.push_str("()"); }
+            }
+        }
+    }
+
+    fn subject() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(lit(), 0..14)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(3000))]
+
+        #[test]
+        fn agrees_with_backtracking_regex(es in elems(2), anchor_start: bool, anchor_end: bool,
+                                          subj in subject(), init_frac in 0usize..=100) {
+            let mut lua = Vec::new();
+            let mut re = String::from("(?s-u)");
+            if anchor_start { lua.push(b'^'); re.push('^'); }
+            render(&es, &mut lua, &mut re);
+            if anchor_end { lua.push(b'$'); re.push('$'); }
+            let init = subj.len() * init_frac / 100;
+
+            let rx = regex::bytes::Regex::new(&re).unwrap();
+            let want = rx.captures(&subj[init..]);
+            let got = find_from(&subj, &lua, init)
+                .map_err(|e| TestCaseError::fail(format!("{:?}: {e}", String::from_utf8_lossy(&lua))))?;
+            let shown = String::from_utf8_lossy(&lua).into_owned();
+            match (got, want) {
+                (None, None) => {}
+                (Some(m), Some(c)) => {
+                    let whole = c.get(0).unwrap();
+                    prop_assert_eq!((m.start, m.end), (whole.start() + init, whole.end() + init),
+                        "pattern {:?} subject {:?}", shown, subj);
+                    prop_assert_eq!(m.captures.len(), c.len() - 1);
+                    for (i, cap) in m.captures.iter().enumerate() {
+                        let g = c.get(i + 1).unwrap();
+                        match cap {
+                            Capture::Str(s, e) => prop_assert_eq!((*s, *e), (g.start() + init, g.end() + init),
+                                "capture {} of {:?} on {:?}", i + 1, shown, subj),
+                            Capture::Position(p) => prop_assert_eq!(*p, g.start() + init + 1),
+                        }
+                    }
+                }
+                (g, w) => prop_assert!(false, "pattern {:?} on {:?} at {}: got {:?}, regex {:?}",
+                    shown, subj, init, g.map(|m| (m.start, m.end)), w.map(|c| c.get(0).unwrap().range())),
+            }
+        }
+
+        #[test]
+        fn literal_patterns_find_the_first_occurrence(needle in subject(), hay in subject(), init_frac in 0usize..=100) {
+            let mut pat = Vec::new();
+            for &b in &needle { lua_lit(b, &mut pat); }
+            let init = hay.len() * init_frac / 100;
+            let want = (init..=hay.len()).find(|&i| hay[i..].starts_with(&needle));
+            let got = find_from(&hay, &pat, init).unwrap().map(|m| (m.start, m.end));
+            prop_assert_eq!(got, want.map(|i| (i, i + needle.len())));
+        }
+
+        #[test]
+        fn arbitrary_patterns_never_panic(
+            pat in prop::collection::vec(prop::sample::select(b"%[]^$().*+-?abfd0129A \x00\xff".to_vec()), 0..24),
+            subj in subject(),
+            init in 0usize..20,
+        ) {
+            if let Ok(Some(m)) = find_from(&subj, &pat, init) {
+                prop_assert!(m.start <= m.end && m.end <= subj.len());
+                for c in &m.captures {
+                    match *c {
+                        Capture::Str(s, e) => prop_assert!(s <= e && e <= subj.len()),
+                        Capture::Position(p) => prop_assert!(p >= 1 && p <= subj.len() + 1),
+                    }
+                }
+            }
+        }
     }
 }

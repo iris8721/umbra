@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cb08c81539b740b5f9018d50de1d51705a8d1755b9ff7bb1f22f4b62aa9685e0 # shrinks to n = 0, holes = [], tail = []
+cc e14ed5d810ea3793473afd719ddaf25d1c712770c5ad5b5c5e99bccd03888619 # shrinks to ops = [Set(Nil, None)]
+cc 4cac52c9f9363f4a11a7d4fc6a08868b8509078813c530d7b8b15e7acdb57c8d # shrinks to ops = [Set(I(2), Some(0)), Set(I(1), Some(0)), Len]
+cc 48eec05aee8f8b03e3b1ed4572126c3f1b8f1901bad7501ac9257612f745ec7f # shrinks to n = 6, holes = [], tail = [Set(F(8.0), Some(0)), Set(I(7), Some(0))]
+cc 323ab9aecdfd07996ff46c3dc85de290a6faa48a5c5e82197389013bd700f7f4 # shrinks to ops = [Set(I(2), Some(0)), Set(F(1.0), None), Set(F(1.0), Some(0)), Len]
+cc 6e17d62267a09080e5fbc805bfd12ab7e02865f83b52b229c266521e1c61273a # shrinks to ops = [Set(I(1), Some(0)), Set(I(3), Some(0)), Set(I(2), None), Set(I(2), Some(0)), Len]
+cc 358b6bf6311d4e58bfa9a4840c4f0454105f235a95f835594fceeccc8ff45b44 # shrinks to ops = [Set(F(1.0), Some(0)), Set(I(3), Some(0)), Set(I(2), None), Set(I(6), Some(0)), Set(I(65), Some(0)), Traverse { clear_every: 3 }]

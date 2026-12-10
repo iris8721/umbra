@@ -1,0 +1,11 @@
+@ Keys filled from the top down land past the array's end first; once the
+@ array reaches them they belong to it, so #t is a border and insert appends.
+let t = {}
+for i = 5, 1, -1 { t[i] = i * 10 }
+print(#t)
+table.insert(t, 60)
+print(#t, t[2], t[6])
+let u = {}
+u[2] = "b"
+u[1] = "a"
+print(#u, table.concat(u, ","))

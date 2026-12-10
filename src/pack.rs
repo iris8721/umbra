@@ -355,3 +355,243 @@ pub fn packsize(fmt: &str) -> Result<usize, String> {
     }
     Ok(total)
 }
+
+#[cfg(test)]
+mod prop_tests {
+    //! Property tests: random well-formed formats roundtrip through
+    //! pack/unpack against an independent layout model, and arbitrary
+    //! formats/data never panic.
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Debug, Clone)]
+    enum Item {
+        Int { spec: String, size: usize, signed: bool, n: i64 },
+        F32(f32),
+        F64(f64),
+        Chars(usize, Vec<u8>),
+        LenStr(usize, Vec<u8>),
+        ZStr(Vec<u8>),
+        Pad,
+        Endian(u8),
+        MaxAlign(usize),
+        AlignTo(usize),
+    }
+
+    fn int_item() -> impl Strategy<Value = Item> {
+        let spec = prop_oneof![
+            Just(("b".to_string(), 1, true)), Just(("B".to_string(), 1, false)),
+            Just(("h".to_string(), 2, true)), Just(("H".to_string(), 2, false)),
+            Just(("l".to_string(), 8, true)), Just(("L".to_string(), 8, false)),
+            Just(("j".to_string(), 8, true)), Just(("J".to_string(), 8, false)),
+            Just(("T".to_string(), 8, false)), Just(("i".to_string(), 4, true)),
+            Just(("I".to_string(), 4, false)),
+            (1usize..=16, any::<bool>()).prop_map(|(n, s)| (format!("{}{n}", if s { 'i' } else { 'I' }), n, s)),
+        ];
+        (spec, any::<i64>(), any::<u8>()).prop_map(|((spec, size, signed), raw, pick)| {
+            // Fit the value to the size: a random in-range value, or a range edge.
+            let n = if size >= 8 {
+                raw
+            } else {
+                let bits = size as u32 * 8;
+                let (lo, hi) = if signed {
+                    (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+                } else {
+                    (0, (1i64 << bits) - 1)
+                };
+                match pick % 4 { 0 => lo, 1 => hi, _ => lo + (raw.rem_euclid(hi - lo + 1)) }
+            };
+            Item::Int { spec, size, signed, n }
+        })
+    }
+
+    fn bytes(max: usize, nonzero: bool) -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(if nonzero { 1u8..=255 } else { 0u8..=255 }, 0..max)
+    }
+
+    fn item() -> impl Strategy<Value = Item> {
+        prop_oneof![
+            4 => int_item(),
+            1 => any::<f32>().prop_map(Item::F32),
+            1 => any::<f64>().prop_map(Item::F64),
+            1 => (0usize..12).prop_flat_map(|n| (Just(n), bytes(n + 1, false)))
+                .prop_map(|(n, mut s)| { s.truncate(n); Item::Chars(n, s) }),
+            1 => (1usize..=16, bytes(20, false)).prop_map(|(n, s)| Item::LenStr(n, s)),
+            1 => bytes(20, true).prop_map(Item::ZStr),
+            1 => Just(Item::Pad),
+            1 => prop_oneof![Just(b'<'), Just(b'>'), Just(b'=')].prop_map(Item::Endian),
+            1 => prop_oneof![Just(1usize), Just(2), Just(4), Just(8), Just(16)].prop_map(Item::MaxAlign),
+            1 => prop_oneof![Just(1usize), Just(2), Just(4), Just(8), Just(16)].prop_map(Item::AlignTo),
+        ]
+    }
+
+    fn render(items: &[Item]) -> (String, Vec<PackValue>) {
+        let mut fmt = String::new();
+        let mut args = Vec::new();
+        for it in items {
+            match it {
+                Item::Int { spec, n, .. } => { fmt += spec; args.push(PackValue::Int(*n)); }
+                Item::F32(v) => { fmt += "f"; args.push(PackValue::Float(*v as f64)); }
+                Item::F64(v) => { fmt += "d"; args.push(PackValue::Float(*v)); }
+                Item::Chars(n, s) => { fmt += &format!("c{n}"); args.push(PackValue::Str(s.clone())); }
+                Item::LenStr(n, s) => { fmt += &format!("s{n}"); args.push(PackValue::Str(s.clone())); }
+                Item::ZStr(s) => { fmt += "z"; args.push(PackValue::Str(s.clone())); }
+                Item::Pad => fmt += "x",
+                Item::Endian(c) => fmt.push(*c as char),
+                Item::MaxAlign(n) => fmt += &format!("!{n}"),
+                Item::AlignTo(n) => fmt += &format!("Xi{n}"),
+            }
+            fmt.push(' ');
+        }
+        (fmt, args)
+    }
+
+    // Independent model of the packed layout: expected bytes for every item,
+    // with alignment padding computed from Lua's rules.
+    // None when the format must be rejected (an alignment that is not a
+    // power of two).
+    fn model(items: &[Item]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut little = true;
+        let mut maxalign = 1usize;
+        let align = |out: &mut Vec<u8>, size: usize, maxalign: usize| -> Option<()> {
+            let a = size.min(maxalign);
+            if size > 1 && a > 1 {
+                if !a.is_power_of_two() { return None; }
+                while out.len() % a != 0 { out.push(0); }
+            }
+            Some(())
+        };
+        let put = |out: &mut Vec<u8>, le: &[u8], little: bool| {
+            if little { out.extend_from_slice(le) } else { out.extend(le.iter().rev()) }
+        };
+        for it in items {
+            match it {
+                Item::Int { size, signed, n, .. } => {
+                    align(&mut out, *size, maxalign)?;
+                    let wide: i128 = if *signed { *n as i128 } else { *n as u64 as i128 };
+                    put(&mut out, &wide.to_le_bytes()[..*size], little);
+                }
+                Item::F32(v) => { align(&mut out, 4, maxalign)?; put(&mut out, &v.to_le_bytes(), little); }
+                Item::F64(v) => { align(&mut out, 8, maxalign)?; put(&mut out, &v.to_le_bytes(), little); }
+                Item::Chars(n, s) => { out.extend_from_slice(s); out.resize(out.len() + n - s.len(), 0); }
+                Item::LenStr(n, s) => {
+                    align(&mut out, *n, maxalign)?;
+                    put(&mut out, &(s.len() as u128).to_le_bytes()[..*n], little);
+                    out.extend_from_slice(s);
+                }
+                Item::ZStr(s) => { out.extend_from_slice(s); out.push(0); }
+                Item::Pad => out.push(0),
+                Item::Endian(c) => little = *c != b'>',
+                Item::MaxAlign(n) => maxalign = *n,
+                Item::AlignTo(n) => align(&mut out, *n, maxalign)?,
+            }
+        }
+        Some(out)
+    }
+
+    fn same(a: &PackValue, b: &PackValue) -> bool {
+        match (a, b) {
+            (PackValue::Int(x), PackValue::Int(y)) => x == y,
+            (PackValue::Float(x), PackValue::Float(y)) => x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()),
+            (PackValue::Str(x), PackValue::Str(y)) => x == y,
+            _ => false,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        #[test]
+        fn pack_matches_layout_model_and_roundtrips(items in prop::collection::vec(item(), 0..12)) {
+            // A LenStr's length prefix must fit its size; the generator only
+            // makes strings shorter than 2^8, which every size >= 1 holds.
+            let (fmt, args) = render(&items);
+            let Some(want) = model(&items) else {
+                prop_assert!(pack(&fmt, &args).is_err(), "fmt {} should be rejected", fmt);
+                prop_assert!(packsize(&fmt).is_err() || items.iter().any(|i| matches!(i, Item::LenStr(..) | Item::ZStr(_))));
+                return Ok(());
+            };
+            let packed = pack(&fmt, &args).map_err(|e| TestCaseError::fail(format!("{fmt}: {e}")))?;
+            prop_assert_eq!(&packed, &want, "fmt {}", fmt);
+
+            let (vals, end) = unpack(&fmt, &packed, 1).map_err(|e| TestCaseError::fail(format!("{fmt}: {e}")))?;
+            prop_assert_eq!(end, packed.len(), "fmt {}", fmt);
+            let expected: Vec<PackValue> = args.iter().zip(items.iter().filter(|i| !matches!(i,
+                Item::Pad | Item::Endian(_) | Item::MaxAlign(_) | Item::AlignTo(_))))
+                .map(|(a, it)| match (a, it) {
+                    (PackValue::Str(s), Item::Chars(n, _)) => {
+                        let mut s = s.clone();
+                        s.resize(*n, 0);
+                        PackValue::Str(s)
+                    }
+                    _ => a.clone(),
+                })
+                .collect();
+            prop_assert_eq!(vals.len(), expected.len());
+            for (v, e) in vals.iter().zip(&expected) {
+                prop_assert!(same(v, e), "fmt {}: got {:?}, want {:?}", fmt, v, e);
+            }
+
+            let variable = items.iter().any(|i| matches!(i, Item::LenStr(..) | Item::ZStr(_)));
+            match packsize(&fmt) {
+                Ok(n) => { prop_assert!(!variable); prop_assert_eq!(n, packed.len()); }
+                Err(_) => prop_assert!(variable),
+            }
+        }
+
+        #[test]
+        fn unpack_at_offset_skips_prefix(items in prop::collection::vec(item(), 1..6),
+                                         blocks in 0usize..3, fill: u8) {
+            // Unpacking from position k+1 must not depend on the k bytes
+            // before it. Alignment is relative to the start of the data
+            // (Lua's str_unpack aligns on the absolute position), so the
+            // prefix is a whole number of maximal-alignment blocks.
+            let (fmt, args) = render(&items);
+            let Ok(packed) = pack(&fmt, &args) else { return Ok(()) };
+            let prefix = vec![fill; 16 * blocks];
+            let mut data = prefix.clone();
+            data.extend_from_slice(&packed);
+            let (a, end_a) = unpack(&fmt, &packed, 1).unwrap();
+            let start = prefix.len() as i64 + 1;
+            // A negative start counts from the end.
+            let neg = start - data.len() as i64 - 1;
+            for s in [start, neg] {
+                if s == 0 { continue; }
+                let (b, end_b) = unpack(&fmt, &data, s).unwrap();
+                prop_assert_eq!(end_b, end_a + prefix.len());
+                prop_assert!(a.iter().zip(&b).all(|(x, y)| same(x, y)) && a.len() == b.len());
+            }
+        }
+
+        #[test]
+        fn out_of_range_ints_are_rejected(size in 1usize..8, signed: bool, n: i64) {
+            let bits = size as u32 * 8;
+            let fits = if signed {
+                n >= -(1i64 << (bits - 1)) && n < (1i64 << (bits - 1))
+            } else {
+                (n as u64) < (1u64 << bits)
+            };
+            let fmt = format!("{}{size}", if signed { 'i' } else { 'I' });
+            prop_assert_eq!(pack(&fmt, &[PackValue::Int(n)]).is_ok(), fits);
+        }
+
+        #[test]
+        fn arbitrary_formats_never_panic(
+            fmt in "[bBhHlLjJTiIfdnczsxX!<>= 0-9]{0,16}",
+            data in bytes(40, false),
+            start in -50i64..50,
+            ints in prop::collection::vec(any::<i64>(), 0..6),
+            strs in prop::collection::vec(bytes(6, false), 0..4),
+        ) {
+            let mut args: Vec<PackValue> = ints.iter().map(|&n| PackValue::Int(n)).collect();
+            args.extend(strs.into_iter().map(PackValue::Str));
+            args.push(PackValue::Float(1.5));
+            let _ = pack(&fmt, &args);
+            let _ = packsize(&fmt);
+            if let Ok((_, end)) = unpack(&fmt, &data, start) {
+                prop_assert!(end <= data.len());
+            }
+        }
+    }
+}
