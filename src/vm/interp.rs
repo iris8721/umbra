@@ -38,35 +38,58 @@ impl Vm {
         v
     }
 
-    // R!/RK! expand to unchecked accesses; a few call sites already sit inside
-    // unsafe blocks, which would warn without this.
-    #[allow(unused_unsafe)]
+    #[cfg(not(umbra_threaded))]
     pub fn run_inner(&mut self) -> VmResult<()> {
+        self.run_loop::<false>(false).map(|_| ())
+    }
+
+    // The checkpoint work at the top of the dispatch loop: GC step, memory
+    // ceiling, instruction budget, pending finalizers.
+    #[inline(always)]
+    pub(crate) fn run_head(&mut self) -> VmResult<()> {
+        // GC work runs here, before `frame` becomes a raw pointer into
+        // self.frames: a step may finish a cycle and queue __gc
+        // finalizers, which push frames of their own when drained.
+        if self.gc.should_step() { self.gc_step(); }
+        self.gc.check_at = if self.gc.should_step() { 0 }
+            else if self.step_limit != 0 { self.step_limit }
+            else { u64::MAX };
+
+        // The hard ceiling can't wait for an incremental cycle to finish:
+        // force a full collection, then error if it's still exceeded.
+        // >= not >: at the ceiling the allocating instruction never gets
+        // to run, so > would spin here instead of reporting.
+        if self.gc.max_objects != 0 && self.gc.live_count() >= self.gc.max_objects {
+            self.gc_collect();
+            if self.gc.live_count() >= self.gc.max_objects {
+                return Err(VmError::RuntimeError("memory limit exceeded".into()));
+            }
+        }
+
+        if self.step_limit != 0 && self.step_count > self.step_limit {
+            return Err(VmError::RuntimeError("instruction budget exceeded".into()));
+        }
+
+        self.run_pending_finalizers();
+        Ok(())
+    }
+
+    // The match loop. ONE (threaded dispatch's fallback): run a single
+    // instruction, plus the checkpoint work unless `skip_head`, then return
+    // Ok(false) with frame.pc at the next one. Ok(true): a Return or a
+    // native tail call ended the run.
+    //
+    // R!/RK! expand to unchecked accesses; a few call sites already sit
+    // inside unsafe blocks, which would warn without the allow.
+    #[cfg_attr(umbra_threaded, inline(never))]
+    #[allow(unused_unsafe)]
+    pub(crate) fn run_loop<const ONE: bool>(&mut self, skip_head: bool) -> VmResult<bool> {
+        let mut stepped = false;
         'outer: loop {
-            // GC work runs here, before `frame` becomes a raw pointer into
-            // self.frames: a step may finish a cycle and queue __gc
-            // finalizers, which push frames of their own when drained.
-            if self.gc.should_step() { self.gc_step(); }
-            self.gc.check_at = if self.gc.should_step() { 0 }
-                else if self.step_limit != 0 { self.step_limit }
-                else { u64::MAX };
-
-            // The hard ceiling can't wait for an incremental cycle to finish:
-            // force a full collection, then error if it's still exceeded.
-            // >= not >: at the ceiling the allocating instruction never gets
-            // to run, so > would spin here instead of reporting.
-            if self.gc.max_objects != 0 && self.gc.live_count() >= self.gc.max_objects {
-                self.gc_collect();
-                if self.gc.live_count() >= self.gc.max_objects {
-                    return Err(VmError::RuntimeError("memory limit exceeded".into()));
-                }
-            }
-
-            if self.step_limit != 0 && self.step_count > self.step_limit {
-                return Err(VmError::RuntimeError("instruction budget exceeded".into()));
-            }
-
-            self.run_pending_finalizers();
+            // Only the first entry may skip the checkpoint work: every
+            // 'outer re-entry does it, exactly as in the plain loop.
+            if !(ONE && skip_head && !stepped) { self.run_head()?; }
+            if ONE && stepped { return Ok(false); }
             let frame = self.frames.last_mut().unwrap() as *mut Frame;
             let mut frame = unsafe { &mut *frame };
             let mut proto = unsafe { &*frame.proto };
@@ -237,6 +260,10 @@ impl Vm {
             // Every compiled Proto ends in Return, so the loop exits through
             // the Return arm — no per-instruction pc bounds check needed.
             loop {
+                if ONE {
+                    if stepped { frame.pc = pc; return Ok(false); }
+                    stepped = true;
+                }
                 let instr = unsafe { *proto.code.get_unchecked(pc) };
                 pc += 1; frame.pc = pc;
                 let a   = move || ia(instr);
@@ -633,7 +660,7 @@ impl Vm {
                     }
 
                     Op::TailCall => {
-                        if self.op_tailcall(instr)? { return Ok(()); }
+                        if self.op_tailcall(instr)? { return Ok(true); }
                         continue 'outer;
                     }
 
@@ -641,7 +668,7 @@ impl Vm {
                         // <close> marks to run, or the end of this run:
                         // out of line.
                         if c() != 0 || self.frames.len() - 1 == self.fresh_floor {
-                            if self.op_return_slow(instr)? { return Ok(()); }
+                            if self.op_return_slow(instr)? { return Ok(true); }
                             continue 'outer;
                         }
                         let base = frame.base;

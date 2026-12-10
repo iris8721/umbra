@@ -43,6 +43,16 @@ fn emit_doc(out: &mut String, docs: &HashMap<String, Vec<String>>, name: &str) {
 }
 
 fn main() {
+    // Threaded dispatch (src/vm/threaded.rs) relies on LLVM turning every
+    // handler's final call into a sibling call (`jmp`): that needs
+    // optimizations (at opt-level 0 each instruction would leave a native
+    // frame behind) and the sysv64 calling convention, which exists only on
+    // x86_64. Other builds keep the match loop.
+    println!("cargo::rustc-check-cfg=cfg(umbra_threaded)");
+    let optimized = std::env::var("OPT_LEVEL").is_ok_and(|o| o != "0");
+    if optimized && std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "x86_64") {
+        println!("cargo::rustc-cfg=umbra_threaded");
+    }
     let crate_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let out = std::path::PathBuf::from(&crate_dir).join("umbra.h");
     let api_rs = std::fs::read_to_string(std::path::Path::new(&crate_dir).join("src/api.rs"))

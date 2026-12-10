@@ -128,6 +128,10 @@ pub struct Vm {
     // Modules whose chunk is currently running: a require that finds its
     // own name here is a cycle.
     pub(crate) require_loading: Vec<String>,
+    // An error raised inside the threaded handler chain, which returns
+    // only a status code (see threaded.rs).
+    #[cfg(umbra_threaded)]
+    pub(crate) th_err: Option<VmError>,
 }
 
 impl Drop for Vm {
@@ -177,6 +181,8 @@ impl Vm {
             k_newindex: Value::nil(),
             fresh_floor: 0,
             fresh_nres: 0,
+            #[cfg(umbra_threaded)]
+            th_err: None,
         };
         vm.k_index = vm.intern("__index");
         vm.const_strings.push(vm.k_index);
@@ -456,6 +462,10 @@ impl Vm {
 // checkpoints, make_int). As a separate module
 // the for-loop, call and table benchmarks ran 5-30% slower.
 include!("interp.rs");
+// Tail-call threaded dispatch over the same instruction set; the match
+// loop stays as its fallback for everything off the fast paths.
+#[cfg(umbra_threaded)]
+include!("threaded.rs");
 
 #[cfg(test)]
 mod tests {

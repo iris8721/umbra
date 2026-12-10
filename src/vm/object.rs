@@ -89,6 +89,13 @@ impl RtString {
         self.hash.set(h);
         h
     }
+
+    // The hash if it was already computed (no call on this path).
+    #[inline(always)]
+    pub(crate) fn cached_hash(&self) -> Option<u64> {
+        let h = self.hash.get();
+        (h != 0).then_some(h)
+    }
 }
 
 // Bytes a string of `len` bytes occupies: header, payload, NUL.
@@ -322,16 +329,19 @@ impl KeyMap {
         if self.slots.inline { 0 } else { self.slots.len() * std::mem::size_of::<Slot>() }
     }
 
+    // Probes index on the LOW bits of a key hash, but multiplication only
+    // spreads entropy upward: float/pointer keys (mantissa low bits are
+    // zero) would otherwise all land in the same few slots. Fold the
+    // product's high bits back down so every key type scatters.
+    #[inline(always)]
+    fn mix(h: u64) -> u64 {
+        let h = h.wrapping_mul(0x9E3779B97F4A7C15);
+        (h ^ (h >> 32)) | 2
+    }
+
     #[inline(always)]
     pub(crate) fn key_hash(k: &TableKey) -> u64 {
-        // Probes index on the LOW bits of this hash, but multiplication only
-        // spreads entropy upward: float/pointer keys (mantissa low bits are
-        // zero) would otherwise all land in the same few slots. Fold the
-        // product's high bits back down so every key type scatters.
-        let mix = |h: u64| {
-            let h = h.wrapping_mul(0x9E3779B97F4A7C15);
-            (h ^ (h >> 32)) | 2
-        };
+        let mix = Self::mix;
         match k {
             TableKey::Int(n)  => mix(*n as u64),
             TableKey::Str(p)  => mix(unsafe { (*(*p as *const RtString)).hash() }),
@@ -369,15 +379,36 @@ impl KeyMap {
         }
     }
 
+    // The hinted slot alone, no probe: its index when it holds string key
+    // `k`. (The threaded handlers stop here so their fast paths make no
+    // calls; the probe continues in a separate cold function.)
+    #[inline(always)]
+    fn str_at_hint(&self, k: *mut u8, hint: &Cell<u32>) -> Option<usize> {
+        let i = hint.get() as usize;
+        match self.slots.get(i) {
+            Some((tag, TableKey::Str(p), _)) if *tag > 1 && *p == k => Some(i),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_str_at_hint(&self, k: *mut u8, hint: &Cell<u32>) -> Option<Value> {
+        self.str_at_hint(k, hint).map(|i| unsafe { self.slots.get_unchecked(i).2 })
+    }
+
+    #[cfg(umbra_threaded)]
+    #[inline(always)]
+    pub(crate) fn get_str_at_hint_mut(&mut self, k: *mut u8, hint: &Cell<u32>) -> Option<&mut Value> {
+        let i = self.str_at_hint(k, hint)?;
+        Some(unsafe { &mut self.slots.get_unchecked_mut(i).2 })
+    }
+
     // Inline-cache lookup for a string key: try the slot this instruction
     // hit last time (same key pointer), else probe and remember the slot.
     // Hints are only ever hints — a stale one just costs the full probe.
     #[inline(always)]
     pub fn get_str_hinted(&self, k: *mut u8, hint: &Cell<u32>) -> Option<Value> {
-        let i = hint.get() as usize;
-        if let Some((tag, TableKey::Str(p), v)) = self.slots.get(i) {
-            if *tag > 1 && *p == k { return Some(*v); }
-        }
+        if let Some(v) = self.get_str_at_hint(k, hint) { return Some(v); }
         let idx = self.probe_slot(&TableKey::Str(k))?;
         let s = unsafe { self.slots.get_unchecked(idx) };
         if s.0 > 1 { hint.set(idx as u32); Some(s.2) } else { None }
@@ -385,9 +416,8 @@ impl KeyMap {
 
     #[inline(always)]
     pub fn get_str_hinted_mut(&mut self, k: *mut u8, hint: &Cell<u32>) -> Option<&mut Value> {
-        let i = hint.get() as usize;
-        if let Some((tag, TableKey::Str(p), _)) = self.slots.get(i) {
-            if *tag > 1 && *p == k { return Some(&mut self.slots[i].2); }
+        if let Some(i) = self.str_at_hint(k, hint) {
+            return Some(unsafe { &mut self.slots.get_unchecked_mut(i).2 });
         }
         let idx = self.probe_slot(&TableKey::Str(k))?;
         let s = unsafe { self.slots.get_unchecked_mut(idx) };
@@ -478,28 +508,38 @@ impl KeyMap {
     // insert probe (which also finds an existing key) and remember its slot.
     #[inline(always)]
     pub(crate) fn set_str_hinted(&mut self, k: *mut u8, v: Value, hint: &Cell<u32>) {
+        if self.set_str_at_hint(k, v, hint) { return; }
+        let at = self.insert(TableKey::Str(k), v);
+        hint.set(at as u32);
+    }
+
+    // set_str_hinted's no-probe half: true when the store landed in the
+    // hinted slot.
+    #[inline(always)]
+    pub(crate) fn set_str_at_hint(&mut self, k: *mut u8, v: Value, hint: &Cell<u32>) -> bool {
         let i = hint.get() as usize;
         let cap = self.slots.len();
         if i < cap {
             let fits = (self.used + 1) * 4 < cap * 3;
             let slot = unsafe { self.slots.get_unchecked_mut(i) };
             if slot.0 > 1 {
-                if let TableKey::Str(p) = slot.1 { if p == k { slot.2 = v; return; } }
+                if let TableKey::Str(p) = slot.1 { if p == k { slot.2 = v; return true; } }
             } else if slot.0 == 0 && fits {
                 // A fresh table filled like the last one this instruction
                 // saw: an empty hinted slot that is the key's home slot
-                // means the key is absent and lands right there.
-                let h = Self::key_hash(&TableKey::Str(k));
+                // means the key is absent and lands right there. (Only with
+                // the key's hash cached: computing it is a call.)
+                let Some(sh) = (unsafe { &*(k as *const RtString) }).cached_hash() else { return false };
+                let h = Self::mix(sh);
                 if (h as usize >> 2) & (cap - 1) == i {
                     *slot = (h, TableKey::Str(k), v);
                     self.len += 1;
                     self.used += 1;
-                    return;
+                    return true;
                 }
             }
         }
-        let at = self.insert(TableKey::Str(k), v);
-        hint.set(at as u32);
+        false
     }
 
     pub fn remove(&mut self, k: &TableKey) {
