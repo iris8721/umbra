@@ -71,12 +71,11 @@ impl Pool {
             if chunk.is_null() { handle_alloc_error(layout); }
             self.chunks.push(chunk);
             self.bump = chunk;
-            // SAFETY: one past the end of the CHUNK-byte allocation.
-            self.end = unsafe { chunk.add(CHUNK) };
+            self.end = chunk.wrapping_add(CHUNK);
         }
         let p = self.bump;
-        // SAFETY: the check above leaves at least `sz` bytes between bump and end.
-        self.bump = unsafe { p.add(sz) };
+        // The check above leaves at least `sz` bytes between bump and end.
+        self.bump = p.wrapping_add(sz);
         p
     }
 

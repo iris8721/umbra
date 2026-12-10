@@ -10,7 +10,7 @@ use std::rc::Rc;
 use crate::chunk::Proto;
 use crate::error::Error;
 use crate::value::Value;
-use crate::vm::{Vm, VmError, string_ref, table_ref, thrown_to_runtime};
+use crate::vm::{Vm, VmError, thrown_to_runtime};
 
 /// A value passed between Rust and scripts.
 ///
@@ -158,8 +158,7 @@ fn to_script(vm: &Vm, v: Value) -> ScriptValue {
     if let Some(b) = v.as_bool() { return ScriptValue::Bool(b); }
     if let Some(n) = v.as_int() { return ScriptValue::Int(n); }
     if let Some(f) = v.as_float() { return ScriptValue::Float(f); }
-    // SAFETY: `v` is a string [live].
-    if v.is_string() { return ScriptValue::Str(unsafe { string_ref(v) }.to_owned()); }
+    if let Some(s) = v.as_str() { return ScriptValue::Str(s.to_owned()); }
     let h = Handle::new(vm, v);
     if v.is_table() { ScriptValue::Table(h) }
     else if v.is_coroutine() { ScriptValue::Coroutine(h) }
@@ -314,8 +313,7 @@ macro_rules! vm_methods {
             let vm = self.vm();
             let t = table_of(vm, table)?;
             let k = from_script(vm, &key.into())?;
-            // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
-            let v = unsafe { table_ref(t) }.raw_get(k);
+            let v = t.table_ref().unwrap().raw_get(k);
             Ok(to_script(vm, v))
         }
 
@@ -326,8 +324,7 @@ macro_rules! vm_methods {
             let t = table_of(vm, table)?;
             let k = from_script(vm, &key.into())?;
             let v = from_script(vm, &value.into())?;
-            // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
-            if unsafe { table_ref(t) }.try_set(k, v, &mut vm.gc) {
+            if t.table_mut().unwrap().try_set(k, v, &mut vm.gc) {
                 Ok(())
             } else {
                 Err(Error::runtime(if k.is_nil() { "table index is nil" } else { "table index is NaN" }))

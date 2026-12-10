@@ -32,8 +32,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let sep = match args.get(2) {
             None => String::new(),
             Some(&v) if v.is_nil() => String::new(),
-            // SAFETY: `v` is a string [live].
-            Some(&v) if v.is_string() => unsafe { string_ref(v) }.to_owned(),
+            Some(&v) if v.is_string() => v.as_str().unwrap().to_owned(),
             Some(&v) if v.is_number() => coerce_to_concat_str(v),
             Some(_) => return Err(VmError::RuntimeError("string.rep: string expected".into())),
         };
@@ -220,12 +219,10 @@ pub(crate) fn open(vm: &mut Vm) {
         let fmt = str_arg(args, 0, "string.pack")?;
         let mut pvals = Vec::new();
         for &v in args.get(1..).unwrap_or(&[]) {
-            let pv = if v.is_string() {
-                // SAFETY: `v` is a string [live].
-                pack::PackValue::Str(unsafe { string_ref(v) }.as_bytes().to_vec())
+            let pv = if let Some(s) = v.as_str() {
+                pack::PackValue::Str(s.as_bytes().to_vec())
             } else if v.is_bytes() {
-                // SAFETY: `v` is a bytes value [live]; no other reference to it is held [excl].
-                pack::PackValue::Str(unsafe { bytes_ref(v) }.data.to_vec())
+                pack::PackValue::Str(v.obj::<RtBytes>().unwrap().data.to_vec())
             } else if v.is_int_like() {
                 pack::PackValue::Int(v.as_int().unwrap())
             } else if v.is_float() {
@@ -242,10 +239,8 @@ pub(crate) fn open(vm: &mut Vm) {
     let v_str_unpack = vm.make_cfn_val(|vm, args| {
         let fmt = str_arg(args, 0, "string.unpack")?;
         let data: &[u8] = match args.get(1) {
-            // SAFETY: `v` is a string [live].
-            Some(&v) if v.is_string() => unsafe { string_ref(v) }.as_bytes(),
-            // SAFETY: `v` is a bytes value [live]; no other reference to it is held [excl].
-            Some(&v) if v.is_bytes() => &unsafe { bytes_ref(v) }.data,
+            Some(&v) if v.is_string() => v.as_str().unwrap().as_bytes(),
+            Some(&v) if v.is_bytes() => &v.obj::<RtBytes>().unwrap().data,
             _ => return Err(VmError::RuntimeError("string.unpack: bytes or string expected".into())),
         };
         let init = opt_int_arg(args, 2, "string.unpack", 1)?;
@@ -266,8 +261,7 @@ pub(crate) fn open(vm: &mut Vm) {
     });
 
     {
-        // SAFETY: `str_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
-        let st = unsafe { &mut *str_table_ptr.cast::<Table>() };
+        let st = Value::table(str_table_ptr).table_mut().unwrap();
         let k = vm.intern("len");     st.raw_set(k, v_str_len, &mut vm.gc);
         let k = vm.intern("sub");     st.raw_set(k, v_str_sub, &mut vm.gc);
         let k = vm.intern("rep");     st.raw_set(k, v_str_rep, &mut vm.gc);
@@ -289,8 +283,7 @@ pub(crate) fn open(vm: &mut Vm) {
     vm.string_lib = str_table_val;
     let meta_ptr = vm.gc.new_table();
     let k_index = vm.intern("__index");
-    // SAFETY: `meta_ptr` is the table allocated above [live]; nothing else refers to it yet.
-    unsafe { &mut *meta_ptr.cast::<Table>() }.raw_set(k_index, str_table_val, &mut vm.gc);
+    Value::table(meta_ptr).table_mut().unwrap().raw_set(k_index, str_table_val, &mut vm.gc);
     vm.string_meta = Value::table(meta_ptr);
     let k_string = vm.intern("string");
     vm.globals.raw_set(k_string, str_table_val, &mut vm.gc);
@@ -313,9 +306,8 @@ fn apply_gsub_repl(vm: &mut Vm, repl: Value, subj: &[u8], m: &pattern::Match, wh
             pattern::Capture::Position(p) => p.to_string().into_bytes(),
         }
     };
-    if repl.is_string() {
-        // SAFETY: `repl` is a string [live].
-        let rb = unsafe { string_ref(repl) }.as_bytes().to_vec();
+    if let Some(s) = repl.as_str() {
+        let rb = s.as_bytes().to_vec();
         let mut result = Vec::new();
         let mut i = 0;
         while i < rb.len() {
@@ -359,8 +351,7 @@ fn apply_gsub_repl(vm: &mut Vm, repl: Value, subj: &[u8], m: &pattern::Match, wh
                 pattern::Capture::Position(p) => vm.make_int(*p as i64),
             }
         };
-        // SAFETY: `repl` is a table [live]; no other reference to it is held [excl].
-        let v = unsafe { table_ref(repl) }.raw_get(key);
+        let v = repl.table_ref().unwrap().raw_get(key);
         return gsub_result_value(v);
     }
     if get_cfn(repl).is_some() || get_proto_callable(repl).is_some() {
@@ -378,8 +369,7 @@ fn apply_gsub_repl(vm: &mut Vm, repl: Value, subj: &[u8], m: &pattern::Match, wh
 
 fn gsub_result_value(v: Value) -> VmResult<Option<Vec<u8>>> {
     if !v.is_truthy() { return Ok(None); }
-    // SAFETY: `v` is a string [live].
-    if v.is_string() { return Ok(Some(unsafe { string_ref(v) }.as_bytes().to_vec())); }
+    if let Some(s) = v.as_str() { return Ok(Some(s.as_bytes().to_vec())); }
     if v.is_number() { return Ok(Some(format!("{v}").into_bytes())); }
     Err(VmError::RuntimeError("invalid replacement value (a table/function must return a string/number/false/nil)".into()))
 }

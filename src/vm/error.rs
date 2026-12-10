@@ -53,8 +53,7 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 pub(crate) fn thrown_to_runtime(e: VmError) -> VmError {
     match e {
         VmError::Thrown(v) if v.is_string() =>
-            // SAFETY: `v` is a string [live].
-            VmError::RuntimeError(unsafe { string_ref(v) }.to_owned()),
+            VmError::RuntimeError(v.as_str().unwrap().to_owned()),
         VmError::Thrown(v) => VmError::RuntimeError(format!("{v}")),
         other => other,
     }

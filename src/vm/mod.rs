@@ -3,31 +3,37 @@
 //!
 //! # Safety invariants
 //!
-//! The interpreter's `unsafe` code relies on these invariants; `// SAFETY:`
-//! comments refer to them by tag.
+//! The VM's raw pointers are dereferenced in a few accessors, which rely on
+//! these invariants:
 //!
-//! - **\[live\]** A `Value` tagged as a heap kind (string, bytes, table,
-//!   closure, cell, coroutine, big int) points at an object of that kind
-//!   allocated by this VM's `Gc` (`#[repr(C)]`, `GcHeader` first). The
-//!   collector frees only objects unreachable from the roots (registers,
-//!   frames, globals, the host stack, the registry, pinned values), so a
-//!   value read from a root, an argument slice, a reachable table or a
-//!   reachable closure is live while it is in use. A table's `metatable`
-//!   and a table key's `TableKey::Str` pointer are traced the same way.
-//! - **\[excl\]** `table_ref` and `bytes_ref` return unbounded `&mut`
-//!   references. Callers use each one for a single expression or a short
-//!   block and never hold two references to the same object at once.
-//! - **\[proto\]** `Frame::proto` and closure protos point at Protos owned by
-//!   `Vm::owned_protos` (boxed, kept for the VM's lifetime) or nested in
-//!   one; `Frame::upvals_ptr` points at the running closure's `upvals_len`
-//!   upvalue slots, which stay live while the closure's frame does.
-//! - **\[code\]** Bytecode is produced only by the compiler, which keeps
-//!   register operands below the proto's `max_regs`, constant, proto and
-//!   upvalue indices within their tables, and jump targets inside the code.
+//! - Heap values. A `Value` tagged as a heap kind (string, bytes, table,
+//!   closure, cell, coroutine, big int, native function) points at an
+//!   object of that kind allocated by this VM's `Gc` (`#[repr(C)]`,
+//!   `GcHeader` first). The collector frees only objects unreachable from
+//!   the roots (registers, frames, globals, the host stack, the registry,
+//!   pinned values), so a value read from a root, an argument slice, a
+//!   reachable table or a reachable closure is live while it is in use. A
+//!   table's metatable and its `TableKey::Str` keys are traced the same way.
+//! - Heap access. `Value::obj`/`obj_mut` (and `as_str`, `table_ref`,
+//!   `table_mut`, `Table::meta`) turn such a value into a reference whose
+//!   lifetime is not tied to anything, since a `Value` is a plain bit
+//!   pattern. Callers use each reference for one expression or a short
+//!   block: never across a collection that could free the object, and a
+//!   `&mut` never alongside another reference to the same object. The VM
+//!   is single-threaded and table operations do not re-enter it, so this
+//!   holds as long as no reference is kept across a call into the VM.
+//! - Protos. `Frame::proto` and every callable's proto point at Protos
+//!   owned by `Vm::owned_protos` (boxed, kept for the VM's lifetime) or
+//!   nested in one, so `Frame::proto()` hands out `&'a Proto` for any `'a`
+//!   within the VM's life. `Frame::upvals_ptr` points at the running
+//!   closure's `upvals_len` upvalue slots, live while its frame is.
+//! - Bytecode. Only the compiler produces bytecode, and it keeps register
+//!   operands below the proto's `max_regs`, constant, proto and upvalue
+//!   indices within their tables, and jump targets inside the code.
 //!   `push_frame` grows `regs` to cover `base + max_regs` before a frame
-//!   runs, so unchecked register, constant and instruction accesses stay in
-//!   bounds.
-//! - **\[frame\]** A `&mut Frame` derived from `frames.last_mut()` stays valid
+//!   runs, so the dispatch loops' unchecked register, constant and
+//!   instruction accesses stay in bounds.
+//! - Frames. A `&mut Frame` derived from `frames.last_mut()` stays valid
 //!   until `frames` is pushed to or popped; code holding one re-derives it
 //!   after any call that can do either.
 
@@ -85,6 +91,24 @@ pub struct Frame {
     // Pushed by call_fresh (entered from native code, not a call
     // instruction): tracebacks don't name it after the caller's call site.
     pub fresh: bool,
+}
+
+impl Frame {
+    // The running function's proto (Protos outlive every frame, see the
+    // module docs).
+    #[inline(always)]
+    pub(crate) fn proto<'a>(&self) -> &'a Proto {
+        // SAFETY: frame protos are owned by the VM for its whole lifetime.
+        unsafe { &*self.proto }
+    }
+
+    // Upvalue slot `i` of the running closure; None when out of range.
+    #[inline(always)]
+    pub(crate) fn upval<'a>(&self, i: usize) -> Option<&'a mut Value> {
+        // SAFETY: `upvals_ptr` points at `upvals_len` slots of the running
+        // closure, which its caller keeps reachable while this frame runs.
+        (i < self.upvals_len).then(|| unsafe { &mut *self.upvals_ptr.add(i) })
+    }
 }
 
 pub struct Vm {
@@ -301,8 +325,7 @@ impl Vm {
     // a dangling pointer.
     pub(crate) fn gc_roots(&mut self) -> Vec<Value> {
         let reg_top = self.frames.iter().map(|f| {
-            // SAFETY: [proto] frames and callables point at live Protos.
-            (f.base + unsafe { &*f.proto }.max_regs as usize).max(f.top)
+            (f.base + f.proto().max_regs as usize).max(f.top)
         }).max().unwrap_or(0).min(self.regs.len());
         self.regs[reg_top..].fill(Value::nil());
         let mut roots: Vec<Value> = self.regs[..reg_top].to_vec();

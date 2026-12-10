@@ -32,11 +32,9 @@ pub(crate) fn open(vm: &mut Vm) {
 
     let status_val = vm.make_cfn_val(|vm, args| {
         let co_val = args.first().copied().unwrap_or(Value::nil());
-        if !co_val.is_coroutine() {
+        let Some(co) = co_val.obj::<Coroutine>() else {
             return Err(VmError::RuntimeError("coroutine.status: expected coroutine".into()));
-        }
-        // SAFETY: `co_val` is a coroutine [live].
-        let co = unsafe { &*(co_val.as_coroutine().unwrap() as *const Coroutine) };
+        };
         let s = match co.status {
             CoStatus::Suspended => "suspended",
             CoStatus::Running   => "running",
@@ -58,8 +56,7 @@ pub(crate) fn open(vm: &mut Vm) {
         Ok(vec![Value::bool(vm.coroutine_depth > 0)])
     });
 
-    // SAFETY: `co_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
-    let ct = unsafe { &mut *co_table_ptr.cast::<Table>() };
+    let ct = Value::table(co_table_ptr).table_mut().unwrap();
     let k_create      = vm.intern("create");
     let k_resume      = vm.intern("resume");
     let k_status      = vm.intern("status");

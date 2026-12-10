@@ -74,6 +74,19 @@ impl UmbraState {
         }
     }
 
+    #[expect(clippy::cast_sign_loss, reason = "idx is checked positive before the conversion")]
+    fn settop(&mut self, idx: c_int) {
+        let api_base = self.vm.api_base;
+        if idx >= 0 {
+            // Clamped: an extreme idx would otherwise force a multi-GB allocation abort.
+            let new_len = (api_base + idx as usize).min(api_base + crate::vm::MAX_ALLOC_LEN);
+            self.stack_mut().resize(new_len, Value::nil());
+        } else {
+            let new_len = (self.stack().len().cast_signed() + idx as isize).max(api_base.cast_signed()).cast_unsigned();
+            self.stack_mut().truncate(new_len);
+        }
+    }
+
     fn get(&self, idx: c_int) -> Value {
         self.abs_idx(idx).map(|i| self.stack()[i]).unwrap_or(Value::nil())
     }
@@ -104,13 +117,29 @@ impl UmbraState {
     }
 }
 
-/// The C string at `s`, lossily decoded; None for NULL.
-///
-/// # Safety
-/// `s` must be NULL or point to a NUL-terminated string that outlives `'a`.
-unsafe fn cstr<'a>(s: *const c_char) -> Option<std::borrow::Cow<'a, str>> {
-    // SAFETY: `s` is non-null and NUL-terminated (this function's contract).
-    if s.is_null() { None } else { Some(unsafe { CStr::from_ptr(s) }.to_string_lossy()) }
+// The state behind an API function's `U` argument. Every API function
+// requires `U` to be a live state from umbra_newstate (or the one a
+// registered C function receives), used from one thread at a time, so the
+// reference is valid for the call.
+macro_rules! state {
+    (mut $U:ident) => {
+        // SAFETY: the API function's contract, as above.
+        unsafe { &mut *$U }
+    };
+    ($U:ident) => {
+        // SAFETY: the API function's contract, as above.
+        unsafe { &*$U }
+    };
+}
+
+// An API function's C string argument, lossily decoded; None for NULL.
+// String arguments must be NULL or NUL-terminated (each function's contract).
+macro_rules! cstr {
+    ($s:ident) => {
+        if $s.is_null() { None }
+        // SAFETY: non-null, so NUL-terminated per the function's contract.
+        else { Some(unsafe { CStr::from_ptr($s) }.to_string_lossy()) }
+    };
 }
 
 /// Create a new state with the standard library loaded.
@@ -142,8 +171,7 @@ pub unsafe extern "C" fn umbra_close(U: *mut UmbraState) {
 #[unsafe(no_mangle)]
 #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "the host stack is capped at api_base + MAX_ALLOC_LEN slots, far below c_int::MAX")]
 pub unsafe extern "C" fn umbra_gettop(U: *const UmbraState) -> c_int {
-    // SAFETY: `U` is a live state (this function's contract).
-    let s = unsafe { &*U };
+    let s = state!(U);
     s.stack().len().saturating_sub(s.vm.api_base) as c_int
 }
 
@@ -152,19 +180,8 @@ pub unsafe extern "C" fn umbra_gettop(U: *const UmbraState) -> c_int {
 /// # Safety
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
-#[expect(clippy::cast_sign_loss, reason = "idx is checked positive before the conversion")]
 pub unsafe extern "C" fn umbra_settop(U: *mut UmbraState, idx: c_int) {
-    // SAFETY: `U` is a live state (this function's contract).
-    let s = unsafe { &mut *U };
-    let api_base = s.vm.api_base;
-    if idx >= 0 {
-        // Clamped: an extreme idx would otherwise force a multi-GB allocation abort.
-        let new_len = (api_base + idx as usize).min(api_base + crate::vm::MAX_ALLOC_LEN);
-        s.stack_mut().resize(new_len, Value::nil());
-    } else {
-        let new_len = (s.stack().len().cast_signed() + idx as isize).max(api_base.cast_signed()).cast_unsigned();
-        s.stack_mut().truncate(new_len);
-    }
+    state!(mut U).settop(idx);
 }
 
 /// Pop n values from the stack.
@@ -174,8 +191,7 @@ pub unsafe extern "C" fn umbra_settop(U: *mut UmbraState, idx: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_pop(U: *mut UmbraState, n: c_int) {
     if n <= 0 { return; }
-    // SAFETY: `U` is a live state (this function's contract).
-    unsafe { umbra_settop(U, -n); }
+    state!(mut U).settop(-n);
 }
 
 /// Push nil (the `none` value). Stack: +1.
@@ -184,8 +200,7 @@ pub unsafe extern "C" fn umbra_pop(U: *mut UmbraState, n: c_int) {
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_pushnil(U: *mut UmbraState) {
-    // SAFETY: `U` is a live state (this function's contract).
-    unsafe { (*U).stack_mut().push(Value::nil()); }
+    state!(mut U).stack_mut().push(Value::nil());
 }
 
 /// Push a float. Stack: +1.
@@ -194,8 +209,7 @@ pub unsafe extern "C" fn umbra_pushnil(U: *mut UmbraState) {
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_pushnumber(U: *mut UmbraState, n: c_double) {
-    // SAFETY: `U` is a live state (this function's contract).
-    unsafe { (*U).stack_mut().push(Value::float(n)); }
+    state!(mut U).stack_mut().push(Value::float(n));
 }
 
 /// Push an integer (heap-boxed if outside the 48-bit inline range). Stack: +1.
@@ -204,8 +218,7 @@ pub unsafe extern "C" fn umbra_pushnumber(U: *mut UmbraState, n: c_double) {
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_pushinteger(U: *mut UmbraState, n: i64) {
-    // SAFETY: `U` is a live state (this function's contract).
-    let state = unsafe { &mut *U };
+    let state = state!(mut U);
     let v = state.vm.make_int(n);
     state.stack_mut().push(v);
 }
@@ -216,8 +229,7 @@ pub unsafe extern "C" fn umbra_pushinteger(U: *mut UmbraState, n: i64) {
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_pushboolean(U: *mut UmbraState, b: c_int) {
-    // SAFETY: `U` is a live state (this function's contract).
-    unsafe { (*U).stack_mut().push(Value::bool(b != 0)); }
+    state!(mut U).stack_mut().push(Value::bool(b != 0));
 }
 
 /// Push a NUL-terminated string (interned); NULL pushes nil. Stack: +1.
@@ -227,10 +239,8 @@ pub unsafe extern "C" fn umbra_pushboolean(U: *mut UmbraState, b: c_int) {
 /// `s` must be NULL or point to a NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_pushstring(U: *mut UmbraState, s: *const c_char) {
-    // SAFETY: `U` is a live state (this function's contract).
-    let state = unsafe { &mut *U };
-    // SAFETY: `s` is NULL or NUL-terminated (this function's contract).
-    let v = match unsafe { cstr(s) } {
+    let state = state!(mut U);
+    let v = match cstr!(s) {
         Some(rs) => state.vm.intern(rs.as_ref()),
         None => Value::nil(),
     };
@@ -243,8 +253,7 @@ pub unsafe extern "C" fn umbra_pushstring(U: *mut UmbraState, s: *const c_char) 
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_type(U: *const UmbraState, idx: c_int) -> c_int {
-    // SAFETY: `U` is a live state (this function's contract).
-    let v = unsafe { (*U).get(idx) };
+    let v = state!(U).get(idx);
     if v.is_nil()    { return UMBRA_TNIL; }
     if v.is_bool()   { return UMBRA_TBOOLEAN; }
     if v.is_int_like() { return UMBRA_TINTEGER; }
@@ -261,8 +270,7 @@ pub unsafe extern "C" fn umbra_type(U: *const UmbraState, idx: c_int) -> c_int {
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_isnumber(U: *const UmbraState, idx: c_int) -> c_int {
-    // SAFETY: `U` is a live state (this function's contract).
-    let v = unsafe { (*U).get(idx) };
+    let v = state!(U).get(idx);
     c_int::from(v.is_int_like() || v.is_float())
 }
 
@@ -272,8 +280,7 @@ pub unsafe extern "C" fn umbra_isnumber(U: *const UmbraState, idx: c_int) -> c_i
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_isstring(U: *const UmbraState, idx: c_int) -> c_int {
-    // SAFETY: `U` is a live state (this function's contract).
-    c_int::from(unsafe { (*U).get(idx) }.is_string())
+    c_int::from(state!(U).get(idx).is_string())
 }
 
 /// 1 if the value at idx is nil, else 0.
@@ -282,8 +289,7 @@ pub unsafe extern "C" fn umbra_isstring(U: *const UmbraState, idx: c_int) -> c_i
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_isnil(U: *const UmbraState, idx: c_int) -> c_int {
-    // SAFETY: `U` is a live state (this function's contract).
-    c_int::from(unsafe { (*U).get(idx) }.is_nil())
+    c_int::from(state!(U).get(idx).is_nil())
 }
 
 /// 1 if the value at idx is callable (script function or C function), else 0.
@@ -292,8 +298,7 @@ pub unsafe extern "C" fn umbra_isnil(U: *const UmbraState, idx: c_int) -> c_int 
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_isfunction(U: *const UmbraState, idx: c_int) -> c_int {
-    // SAFETY: `U` is a live state (this function's contract).
-    let v = unsafe { (*U).get(idx) };
+    let v = state!(U).get(idx);
     c_int::from(v.is_userdata() || v.is_closure())
 }
 
@@ -303,8 +308,7 @@ pub unsafe extern "C" fn umbra_isfunction(U: *const UmbraState, idx: c_int) -> c
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_tonumber(U: *const UmbraState, idx: c_int) -> c_double {
-    // SAFETY: `U` is a live state (this function's contract).
-    let v = unsafe { (*U).get(idx) };
+    let v = state!(U).get(idx);
     if v.is_float() { v.as_float().unwrap() }
     else if v.is_int_like() { v.as_int().unwrap() as c_double }
     else { 0.0 }
@@ -317,8 +321,7 @@ pub unsafe extern "C" fn umbra_tonumber(U: *const UmbraState, idx: c_int) -> c_d
 #[unsafe(no_mangle)]
 #[expect(clippy::cast_possible_truncation, reason = "documented C API behavior: floats truncate (saturating at the i64 bounds)")]
 pub unsafe extern "C" fn umbra_tointeger(U: *const UmbraState, idx: c_int) -> i64 {
-    // SAFETY: `U` is a live state (this function's contract).
-    let v = unsafe { (*U).get(idx) };
+    let v = state!(U).get(idx);
     if v.is_int_like() { v.as_int().unwrap() }
     else if v.is_float() { v.as_float().unwrap() as i64 }
     else { 0 }
@@ -330,8 +333,7 @@ pub unsafe extern "C" fn umbra_tointeger(U: *const UmbraState, idx: c_int) -> i6
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_toboolean(U: *const UmbraState, idx: c_int) -> c_int {
-    // SAFETY: `U` is a live state (this function's contract).
-    c_int::from(unsafe { (*U).get(idx) }.is_truthy())
+    c_int::from(state!(U).get(idx).is_truthy())
 }
 
 // Safety: the returned pointer aliases the interned string's heap allocation
@@ -344,15 +346,8 @@ pub unsafe extern "C" fn umbra_toboolean(U: *const UmbraState, idx: c_int) -> c_
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_tostring(U: *const UmbraState, idx: c_int) -> *const c_char {
-    // SAFETY: `U` is a live state (this function's contract).
-    let v = unsafe { (*U).get(idx) };
-    if v.is_string() {
-        let ptr = v.as_string().unwrap() as *const crate::vm::RtString;
-        // SAFETY: `v` is a live string [live]; its bytes are NUL-terminated.
-        unsafe { (*ptr).as_c_ptr().cast::<c_char>() }
-    } else {
-        std::ptr::null()
-    }
+    let v = state!(U).get(idx);
+    v.obj::<crate::vm::RtString>().map_or(std::ptr::null(), |s| s.as_c_ptr().cast::<c_char>())
 }
 
 /// Push the global named `name` (nil if unset or name is NULL). Stack: +1.
@@ -362,10 +357,8 @@ pub unsafe extern "C" fn umbra_tostring(U: *const UmbraState, idx: c_int) -> *co
 /// `name` must be NULL or point to a NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_getglobal(U: *mut UmbraState, name: *const c_char) {
-    // SAFETY: `U` is a live state (this function's contract).
-    let state = unsafe { &mut *U };
-    // SAFETY: `name` is NULL or NUL-terminated (this function's contract).
-    let v = match unsafe { cstr(name) } {
+    let state = state!(mut U);
+    let v = match cstr!(name) {
         Some(rs) => state.vm.get_global(rs.as_ref()),
         None => Value::nil(),
     };
@@ -379,8 +372,7 @@ pub unsafe extern "C" fn umbra_getglobal(U: *mut UmbraState, name: *const c_char
 /// `name` must be NULL or point to a NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_setglobal(U: *mut UmbraState, name: *const c_char) {
-    // SAFETY: `U` is a live state (this function's contract).
-    let state = unsafe { &mut *U };
+    let state = state!(mut U);
     // Clamp to the current C frame like settop does: with an empty frame the
     // pop must not steal a slot belonging to the caller's stack.
     let v = if state.stack().len() > state.vm.api_base {
@@ -388,8 +380,7 @@ pub unsafe extern "C" fn umbra_setglobal(U: *mut UmbraState, name: *const c_char
     } else {
         Value::nil()
     };
-    // SAFETY: `name` is NULL or NUL-terminated (this function's contract).
-    if let Some(rs) = unsafe { cstr(name) } {
+    if let Some(rs) = cstr!(name) {
         state.vm.set_global(rs.as_ref(), v);
     }
 }
@@ -402,13 +393,11 @@ pub unsafe extern "C" fn umbra_setglobal(U: *mut UmbraState, name: *const c_char
 /// `src` must be NULL or point to a NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_dostring(U: *mut UmbraState, src: *const c_char) -> c_int {
-    // SAFETY: `U` is a live state (this function's contract).
-    let state = unsafe { &mut *U };
+    let state = state!(mut U);
     if state.vm.poisoned {
         return state.push_error("umbra_dostring: VM is poisoned by a previous internal error");
     }
-    // SAFETY: `src` is NULL or NUL-terminated (this function's contract).
-    let Some(rs) = (unsafe { cstr(src) }) else {
+    let Some(rs) = cstr!(src) else {
         return state.push_error("umbra_dostring: null source");
     };
     // An unwind must never reach this extern "C" boundary uncaught.
@@ -452,8 +441,7 @@ pub unsafe extern "C" fn umbra_dostring(U: *mut UmbraState, src: *const c_char) 
 #[unsafe(no_mangle)]
 #[expect(clippy::cast_sign_loss, reason = "nres is checked non-negative before the conversion")]
 pub unsafe extern "C" fn umbra_pcall(U: *mut UmbraState, nargs: c_int, nres: c_int) -> c_int {
-    // SAFETY: `U` is a live state (this function's contract).
-    let state = unsafe { &mut *U };
+    let state = state!(mut U);
     if state.vm.poisoned {
         return state.push_error("umbra_pcall: VM is poisoned by a previous internal error");
     }
@@ -500,8 +488,7 @@ pub unsafe extern "C" fn umbra_pcall(U: *mut UmbraState, nargs: c_int, nres: c_i
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_gc_collect(U: *mut UmbraState) {
-    // SAFETY: `U` is a live state (this function's contract).
-    unsafe { (*U).vm.gc_collect(); }
+    state!(mut U).vm.gc_collect();
 }
 
 /// Set the object-count threshold that triggers automatic collection.
@@ -510,8 +497,7 @@ pub unsafe extern "C" fn umbra_gc_collect(U: *mut UmbraState) {
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_gc_setstep(U: *mut UmbraState, threshold: usize) {
-    // SAFETY: `U` is a live state (this function's contract).
-    unsafe { (*U).vm.gc.threshold = threshold; }
+    state!(mut U).vm.gc.threshold = threshold;
 }
 
 /// Bounds how many execution steps a script may take before erroring out
@@ -525,8 +511,7 @@ pub unsafe extern "C" fn umbra_gc_setstep(U: *mut UmbraState, threshold: usize) 
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_set_step_limit(U: *mut UmbraState, limit: u64) {
-    // SAFETY: `U` is a live state (this function's contract).
-    unsafe { (*U).vm.set_step_limit(limit); }
+    state!(mut U).vm.set_step_limit(limit);
 }
 
 /// Host-only hard ceiling on live GC-tracked objects (0 = unlimited); exceeding
@@ -537,8 +522,7 @@ pub unsafe extern "C" fn umbra_set_step_limit(U: *mut UmbraState, limit: u64) {
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_set_max_objects(U: *mut UmbraState, limit: usize) {
-    // SAFETY: `U` is a live state (this function's contract).
-    unsafe { (*U).vm.set_max_objects(limit); }
+    state!(mut U).vm.set_max_objects(limit);
 }
 
 /// Number of live GC-tracked objects.
@@ -547,8 +531,7 @@ pub unsafe extern "C" fn umbra_set_max_objects(U: *mut UmbraState, limit: usize)
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_gc_livecount(U: *const UmbraState) -> usize {
-    // SAFETY: `U` is a live state (this function's contract).
-    unsafe { (*U).vm.gc.live_count() }
+    state!(U).vm.gc.live_count()
 }
 
 /// Register f as a global callable; f gets a fresh frame with args at 1..n
@@ -567,13 +550,11 @@ pub unsafe extern "C" fn umbra_register(
     name: *const c_char,
     f: UmbraCFunction,
 ) {
-    // SAFETY: `U` is a live state (this function's contract).
-    let state = unsafe { &mut *U };
+    let state = state!(mut U);
     // Option<fn> is ABI-identical to a raw pointer: a C host passing NULL
     // arrives as None and must not be registered (calling it would jump to 0).
     let Some(f) = f else { return };
-    // SAFETY: `name` is NULL or NUL-terminated (this function's contract).
-    let rs = match unsafe { cstr(name) } {
+    let rs = match cstr!(name) {
         Some(rs) => rs.into_owned(),
         None => return,
     };

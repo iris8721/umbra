@@ -223,12 +223,7 @@ impl Value {
             let raw = (self.0 & PAYLOAD_MASK).cast_signed();
             return Some((raw << 16) >> 16);
         }
-        if self.is_bigint() {
-            let ptr = (self.0 & PAYLOAD_MASK) as *const crate::vm::GcBigInt;
-            // SAFETY: a big-int value points at a live GcBigInt (crate::vm [live]).
-            return Some(unsafe { (*ptr).n });
-        }
-        None
+        self.obj::<crate::vm::GcBigInt>().map(|b| b.n)
     }
 
     // The canonical NaN is a signaling pattern (see CANON_NAN); handing it

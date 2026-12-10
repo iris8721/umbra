@@ -24,9 +24,8 @@ pub(crate) mod utf8;
 // (int_from_val silently truncated non-integral floats and defaulted
 // non-numbers to 0).
 fn int_arg(v: Value, who: &str) -> VmResult<i64> {
-    let v = if v.is_string() {
-        // SAFETY: `v` is a string [live].
-        match str_to_number(unsafe { string_ref(v) }) {
+    let v = if let Some(s) = v.as_str() {
+        match str_to_number(s) {
             Some(Num::Int(i)) => return Ok(i),
             Some(Num::Float(f)) => Value::float(f),
             None => return Err(VmError::RuntimeError(format!("{who}: integer expected, got string"))),
@@ -51,9 +50,8 @@ fn opt_int_arg(args: &[Value], idx: usize, who: &'static str, default: i64) -> V
 // numeric strings convert (as a float even for integral strings).
 fn num_arg(v: Value, who: &str) -> VmResult<f64> {
     if let Some(f) = v.to_float() { return Ok(f); }
-    if v.is_string() {
-        // SAFETY: `v` is a string [live].
-        match str_to_number(unsafe { string_ref(v) }) {
+    if let Some(s) = v.as_str() {
+        match str_to_number(s) {
             Some(Num::Int(i)) => return Ok(i as f64),
             Some(Num::Float(f)) => return Ok(f),
             None => {}
@@ -63,8 +61,7 @@ fn num_arg(v: Value, who: &str) -> VmResult<f64> {
 }
 fn str_arg<'a>(args: &'a [Value], idx: usize, fn_name: &'static str) -> VmResult<&'a str> {
     match args.get(idx) {
-        // SAFETY: `*v` is a string [live].
-        Some(v) if v.is_string() => Ok(unsafe { string_ref(*v) }),
+        Some(v) if v.is_string() => Ok(v.as_str().unwrap()),
         _ => Err(VmError::RuntimeError(format!("{fn_name}: string expected"))),
     }
 }

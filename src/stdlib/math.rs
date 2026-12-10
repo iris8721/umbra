@@ -88,9 +88,8 @@ pub(crate) fn open(vm: &mut Vm) {
         let v = args.first().copied().ok_or_else(||
             VmError::RuntimeError("math.tointeger: value expected".into()))?;
         // lua_tointegerx coerces numeric strings too.
-        let v = if v.is_string() {
-            // SAFETY: `v` is a string [live].
-            match str_to_number(unsafe { string_ref(v) }) {
+        let v = if let Some(s) = v.as_str() {
+            match str_to_number(s) {
                 Some(Num::Int(n)) => return Ok(vec![vm.make_int(n)]),
                 Some(Num::Float(f)) => Value::float(f),
                 None => return Ok(vec![Value::nil()]),
@@ -163,8 +162,7 @@ pub(crate) fn open(vm: &mut Vm) {
     });
 
     {
-        // SAFETY: `math_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
-        let mt = unsafe { &mut *math_table_ptr.cast::<Table>() };
+        let mt = Value::table(math_table_ptr).table_mut().unwrap();
         let k = vm.intern("pi");          mt.raw_set(k, Value::float(std::f64::consts::PI), &mut vm.gc);
         let k = vm.intern("huge");        mt.raw_set(k, Value::float(f64::INFINITY), &mut vm.gc);
         let k = vm.intern("maxinteger");  let v = vm.make_int(i64::MAX); mt.raw_set(k, v, &mut vm.gc);

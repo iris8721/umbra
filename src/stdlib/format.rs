@@ -192,9 +192,8 @@ pub(crate) fn string_format(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<
             Ok(())
         };
         let fmt_int = |v: Value| -> VmResult<i64> {
-            let v = if v.is_string() {
-                // SAFETY: `v` is a string [live].
-                match str_to_number(unsafe { string_ref(v) }).ok_or_else(|| num_err("number expected"))? {
+            let v = if let Some(s) = v.as_str() {
+                match str_to_number(s).ok_or_else(|| num_err("number expected"))? {
                     Num::Int(n) => return Ok(n),
                     Num::Float(f) => Value::float(f),
                 }
@@ -210,9 +209,8 @@ pub(crate) fn string_format(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<
         };
         let fmt_num = |v: Value| -> VmResult<f64> {
             if let Some(f) = v.to_float() { return Ok(f); }
-            if v.is_string() {
-                // SAFETY: `v` is a string [live].
-                match str_to_number(unsafe { string_ref(v) }) {
+            if let Some(s) = v.as_str() {
+                match str_to_number(s) {
                     Some(Num::Int(n)) => return Ok(n as f64),
                     Some(Num::Float(f)) => return Ok(f),
                     None => {}
@@ -355,9 +353,8 @@ pub(crate) fn string_format(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<
                         let body = fmt_a(f.abs(), None, false);
                         if f.is_sign_negative() { format!("-{body}") } else { body }
                     }
-                } else if v.is_string() {
-                    // SAFETY: `v` is a string [live].
-                    let sb = unsafe { string_ref(v) }.as_bytes();
+                } else if let Some(s) = v.as_str() {
+                    let sb = s.as_bytes();
                     let mut q: Vec<u8> = Vec::with_capacity(sb.len() + 2);
                     q.push(b'"');
                     for (i, &b) in sb.iter().enumerate() {

@@ -32,8 +32,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let Some(base) = base else {
             if v.is_number() { return Ok(vec![v]); }
             if !v.is_string() { return Ok(vec![Value::nil()]); }
-            // SAFETY: `v` is a string [live].
-            let s = unsafe { string_ref(v) };
+            let s = v.as_str().unwrap();
             return Ok(vec![str_to_number(s).map_or(Value::nil(), |n| vm.num_value(n))]);
         };
         // With an explicit base the argument must be a string, like Lua.
@@ -45,8 +44,7 @@ pub(crate) fn open(vm: &mut Vm) {
         }
         // b_str2int: leading space skipped, optional sign, then digits
         // only — any trailing junk fails, and overflow wraps modulo 2^64.
-        // SAFETY: `v` is a string [live].
-        let s = unsafe { string_ref(v) };
+        let s = v.as_str().unwrap();
         let mut t = s.trim();
         let neg = t.starts_with('-');
         if neg || t.starts_with('+') { t = &t[1..]; }
@@ -79,9 +77,8 @@ pub(crate) fn open(vm: &mut Vm) {
             if msg.is_nil() {
                 return Err(VmError::RuntimeError("assertion failed!".into()));
             }
-            if msg.is_string() {
-                // SAFETY: `msg` is a string [live].
-                return Err(VmError::RuntimeError(unsafe { string_ref(msg) }.to_owned()));
+            if let Some(s) = msg.as_str() {
+                return Err(VmError::RuntimeError(s.to_owned()));
             }
             return Err(VmError::Thrown(msg));
         }
@@ -101,8 +98,7 @@ pub(crate) fn open(vm: &mut Vm) {
         if !msg.is_string() {
             return Err(VmError::Thrown(msg));
         }
-        // SAFETY: `msg` is a string [live].
-        let s = unsafe { string_ref(msg) }.to_owned();
+        let s = msg.as_str().unwrap().to_owned();
         // level 1 is prefixed by enrich_error_line from the innermost
         // frame; level 0 stays bare; level >= 2 attributes the error to an
         // outer frame here instead.
@@ -112,8 +108,7 @@ pub(crate) fn open(vm: &mut Vm) {
         if level >= 2 {
             let prefixed = match vm.frames.len().checked_sub(level as usize).and_then(|i| vm.frames.get(i)) {
                 Some(frame) => {
-                    // SAFETY: [proto] frames and callables point at live Protos.
-                    let proto = unsafe { &*frame.proto };
+                    let proto = frame.proto();
                     let line = proto.lines.get(frame.pc.saturating_sub(1)).copied().unwrap_or(0);
                     format!("{}:{}: {}", chunk_name(proto), line, s)
                 }
@@ -222,8 +217,7 @@ pub(crate) fn open(vm: &mut Vm) {
     vm.set_global_cfn("load", |vm, args| {
         let src = str_arg(args, 0, "load")?;
         let chunkname = match args.get(1) {
-            // SAFETY: `*v` is a string [live].
-            Some(v) if v.is_string() => Some(unsafe { string_ref(*v) }.to_owned()),
+            Some(v) if v.is_string() => Some(v.as_str().unwrap().to_owned()),
             _ => None,
         };
         let (block, parse_errs) = crate::parser::parse(src);
@@ -253,8 +247,7 @@ pub(crate) fn open(vm: &mut Vm) {
             // Stops at maxinteger instead of wrapping around to mininteger.
             let Some(next_i) = i.checked_add(1) else { return Ok(vec![Value::nil()]) };
             let key = vm.make_int(next_i);
-            // SAFETY: `tbl` is a table [live].
-            let t = unsafe { &*(tbl.as_table().unwrap() as *const Table) };
+            let t = tbl.table_ref().unwrap();
             let mut v = t.raw_get(key);
             // Like Lua 5.4's lua_geti: a missing element goes through __index.
             // Plain tables never leave the raw path.
@@ -281,8 +274,7 @@ pub(crate) fn open(vm: &mut Vm) {
             if !tbl.is_table() {
                 return Err(VmError::RuntimeError("next: expected table".into()));
             }
-            // SAFETY: `tbl` is a table [live].
-            let t = unsafe { &*(tbl.as_table().unwrap() as *const Table) };
+            let t = tbl.table_ref().unwrap();
             // Keys are stored normalized: an integral float names the same
             // slot as the integer, so next(t, 1.0) resumes after key 1.
             let key = match key.as_float() {
@@ -335,8 +327,7 @@ pub(crate) fn open(vm: &mut Vm) {
             if !t.is_table() {
                 return Err(VmError::RuntimeError("pairs: expected table".into()));
             }
-            // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
-            if unsafe { table_ref(t) }.metatable.is_some() {
+            if t.table_ref().unwrap().metatable.is_some() {
                 let mm = vm.get_mm(t, "__pairs");
                 if !mm.is_nil() {
                     let mut res = vm.call_value_isolated(mm, &[t])?;
@@ -350,9 +341,7 @@ pub(crate) fn open(vm: &mut Vm) {
 
     vm.set_global_cfn("unpack", |vm, args| {
         let t = args.first().copied().unwrap_or(Value::nil());
-        if !t.is_table() { return Err(VmError::RuntimeError("unpack: table expected".into())); }
-        // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
-        let table = unsafe { table_ref(t) };
+        let Some(table) = t.table_mut() else { return Err(VmError::RuntimeError("unpack: table expected".into())); };
         let n = table.length();
         let i = match args.get(1) { None => 1, Some(&v) => int_arg(v, "unpack")? };
         let j = match args.get(2) { None => n, Some(&v) => int_arg(v, "unpack")? };
@@ -366,8 +355,7 @@ pub(crate) fn open(vm: &mut Vm) {
     vm.set_global_cfn("select", |_, args| {
         let sel = args.first().copied().unwrap_or(Value::nil());
         let n = args.len() as i64 - 1;
-        // SAFETY: `sel` is a string [live].
-        if sel.is_string() && unsafe { string_ref(sel) } == "#" {
+        if sel.is_string() && sel.as_str().unwrap() == "#" {
             return Ok(vec![Value::int(n)]);
         }
         let i = sel.as_int().ok_or_else(|| VmError::RuntimeError("select: index expected".into()))?;
@@ -389,8 +377,7 @@ pub(crate) fn open(vm: &mut Vm) {
         if !mt.is_table() && !mt.is_nil() {
             return Err(VmError::RuntimeError("setmetatable: second arg must be a table or nil".into()));
         }
-        // SAFETY: `tbl` is a table [live]; no other reference to it is held [excl].
-        let t = unsafe { table_ref(tbl) };
+        let t = tbl.table_mut().unwrap();
         t.metatable = if mt.is_table() {
             Some(mt.as_table().unwrap().cast::<Table>())
         } else {
@@ -403,10 +390,9 @@ pub(crate) fn open(vm: &mut Vm) {
         // the table as a finalizer candidate for every cycle until it's
         // freed.
         if mt.is_table() && t.gc.fin_idx == u32::MAX {
-            // SAFETY: `mt` is a table [live].
-            let mt_ref = unsafe { &*(mt.as_table().unwrap() as *const Table) };
+            let mt_ref = mt.table_ref().unwrap();
             if mt_ref.get_str("__gc").is_some() {
-                vm.gc.add_fin_candidate(tbl.as_table().unwrap());
+                vm.gc.add_fin_candidate(tbl);
             }
         }
         Ok(vec![tbl])
@@ -420,8 +406,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let Some(&key) = args.get(1) else {
             return Err(VmError::RuntimeError("bad argument #2 to 'rawget' (value expected)".into()));
         };
-        // SAFETY: `tbl` is a table [live]; no other reference to it is held [excl].
-        Ok(vec![unsafe { table_ref(tbl) }.raw_get(key)])
+        Ok(vec![tbl.table_ref().unwrap().raw_get(key)])
     });
 
     vm.set_global_cfn("rawset", |vm, args| {
@@ -439,8 +424,7 @@ pub(crate) fn open(vm: &mut Vm) {
         if key.as_float().is_some_and(f64::is_nan) {
             return Err(VmError::RuntimeError("table index is NaN".into()));
         }
-        // SAFETY: `tbl` is a table [live]; no other reference to it is held [excl].
-        unsafe { table_ref(tbl) }.raw_set(key, val, &mut vm.gc);
+        tbl.table_mut().unwrap().raw_set(key, val, &mut vm.gc);
         Ok(vec![tbl])
     });
 
@@ -456,10 +440,8 @@ pub(crate) fn open(vm: &mut Vm) {
     #[expect(clippy::cast_possible_wrap, reason = "lengths and positions are bounded by MAX_ALLOC_LEN, so they fit in i64")]
     vm.set_global_cfn("rawlen", |vm, args| {
         let v = args.first().copied().unwrap_or(Value::nil());
-        // SAFETY: `v` is a table [live]; no other reference to it is held [excl].
-        if v.is_table() { return Ok(vec![vm.make_int(unsafe { table_ref(v) }.length())]); }
-        // SAFETY: `v` is a string [live].
-        if v.is_string() { return Ok(vec![vm.make_int(unsafe { string_ref(v) }.len() as i64)]); }
+        if v.is_table() { return Ok(vec![vm.make_int(v.table_ref().unwrap().length())]); }
+        if let Some(s) = v.as_str() { return Ok(vec![vm.make_int(s.len() as i64)]); }
         Err(VmError::RuntimeError("bad argument #1 to 'rawlen' (table or string expected)".into()))
     });
 
@@ -475,12 +457,8 @@ pub(crate) fn open(vm: &mut Vm) {
         if v.is_string() {
             return Ok(vec![vm.string_meta]);
         }
-        if !v.is_table() { return Ok(vec![Value::nil()]); }
-        // SAFETY: `v` is a table [live]; no other reference to it is held [excl].
-        let t = unsafe { table_ref(v) };
-        let Some(mt_ptr) = t.metatable else { return Ok(vec![Value::nil()]) };
-        // SAFETY: [live] a table's metatable is a live table.
-        let mt = unsafe { &*mt_ptr };
+        let Some(t) = v.table_ref() else { return Ok(vec![Value::nil()]) };
+        let (Some(mt_ptr), Some(mt)) = (t.metatable, t.meta()) else { return Ok(vec![Value::nil()]) };
         if let Some(guard) = mt.get_str("__metatable") {
             return Ok(vec![guard]);
         }
@@ -553,12 +531,13 @@ mod tests {
         use std::ffi::CString;
         let U = api::umbra_newstate();
         let name = CString::new("__debug_panic").unwrap();
-        // SAFETY: a live state from umbra_newstate; strings are CStrings (see module docs).
-        unsafe { api::umbra_getglobal(U, name.as_ptr()) };
-        // SAFETY: a live state from umbra_newstate; strings are CStrings (see module docs).
-        let rc = unsafe { api::umbra_pcall(U, 0, 0) };
+        // SAFETY: `U` stays open until umbra_close, and `name` outlives the calls.
+        let rc = unsafe {
+            api::umbra_getglobal(U, name.as_ptr());
+            let rc = api::umbra_pcall(U, 0, 0);
+            api::umbra_close(U);
+            rc
+        };
         assert_eq!(rc, 1);
-        // SAFETY: a live state from umbra_newstate; strings are CStrings (see module docs).
-        unsafe { api::umbra_close(U) };
     }
 }

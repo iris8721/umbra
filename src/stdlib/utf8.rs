@@ -130,8 +130,7 @@ pub(crate) fn open(vm: &mut Vm) {
         Ok(vec![iter_val, args.first().copied().unwrap_or(Value::nil()), Value::int(0)])
     });
     {
-        // SAFETY: `utf8_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
-        let ut = unsafe { &mut *utf8_table_ptr.cast::<Table>() };
+        let ut = Value::table(utf8_table_ptr).table_mut().unwrap();
         let k = vm.intern("char");      ut.raw_set(k, v_utf8_char, &mut vm.gc);
         let k = vm.intern("len");       ut.raw_set(k, v_utf8_len, &mut vm.gc);
         let k = vm.intern("codepoint"); ut.raw_set(k, v_utf8_codepoint, &mut vm.gc);

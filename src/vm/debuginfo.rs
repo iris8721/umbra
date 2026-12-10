@@ -154,8 +154,7 @@ pub(crate) fn build_traceback(frames: &[Frame]) -> String {
             if i == skip.end - 1 { out.push(format!("\t...\t(skipping {} levels)", skip.len())); }
             continue;
         }
-        // SAFETY: [proto] frames and callables point at live Protos.
-        let proto = unsafe { &*f.proto };
+        let proto = f.proto();
         let line = proto.lines.get(f.pc.saturating_sub(1)).copied().unwrap_or(0);
         let src = chunk_name(proto);
         if proto.is_main {
@@ -167,8 +166,7 @@ pub(crate) fn build_traceback(frames: &[Frame]) -> String {
         // the caller's call site doesn't name it.
         let named = if i == 0 || f.fresh { None } else {
             let caller = &frames[i - 1];
-            // SAFETY: [proto] frames and callables point at live Protos.
-            let cproto = unsafe { &*caller.proto };
+            let cproto = caller.proto();
             call_site_name(cproto, caller.pc.saturating_sub(1))
         };
         match named {
@@ -196,8 +194,7 @@ impl Vm {
                 self.last_traceback = Some(build_traceback(&self.frames));
                 if !has_position_prefix(msg)
                     && let Some(frame) = self.frames.last() {
-                        // SAFETY: [proto] frames and callables point at live Protos.
-                        let proto = unsafe { &*frame.proto };
+                        let proto = frame.proto();
                         let pc = frame.pc.saturating_sub(1);
                         if let Some(&line) = proto.lines.get(pc) {
                             return VmError::RuntimeError(

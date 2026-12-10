@@ -12,8 +12,7 @@ pub(crate) fn open(vm: &mut Vm) {
             if !t.is_table() {
                 return Err(VmError::RuntimeError("os.time: table expected".into()));
             }
-            // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
-            let tbl = unsafe { table_ref(t) };
+            let tbl = t.table_mut().unwrap();
             let mut get = |name: &str| tbl.raw_get(vm.intern(name));
             // Like Lua's getfield, each field must fit a C int (with headroom
             // for normalization), which also keeps the date arithmetic below
@@ -83,8 +82,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let mut fmt = match args.first() {
             None => "%c".to_owned(),
             Some(&v) if v.is_nil() => "%c".to_owned(),
-            // SAFETY: `v` is a string [live].
-            Some(&v) if v.is_string() => unsafe { string_ref(v) }.to_owned(),
+            Some(&v) if v.is_string() => v.as_str().unwrap().to_owned(),
             // luaL_optlstring coerces numbers to strings.
             Some(&v) if v.is_number() => coerce_to_concat_str(v),
             Some(_) => return Err(VmError::RuntimeError("os.date: string expected".into())),
@@ -100,8 +98,7 @@ pub(crate) fn open(vm: &mut Vm) {
         };
         if fmt == "*t" {
             let tv = vm.new_table();
-            // SAFETY: `tv` is a table [live]; no other reference to it is held [excl].
-            let t = unsafe { table_ref(tv) };
+            let t = tv.table_mut().unwrap();
             let (year, month, day, yday, wday) = civil_fields(secs);
             let sod = secs.rem_euclid(86400);
             let mut set = |k: &str, v: i64| {
@@ -123,8 +120,7 @@ pub(crate) fn open(vm: &mut Vm) {
         Ok(vec![vm.alloc_str(&format_civil_time(secs, &fmt)?)])
     });
     {
-        // SAFETY: `os_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
-        let ot = unsafe { &mut *os_table_ptr.cast::<Table>() };
+        let ot = Value::table(os_table_ptr).table_mut().unwrap();
         let k = vm.intern("time");   ot.raw_set(k, v_os_time, &mut vm.gc);
         let k = vm.intern("clock");  ot.raw_set(k, v_os_clock, &mut vm.gc);
         let k = vm.intern("getenv"); ot.raw_set(k, v_os_getenv, &mut vm.gc);

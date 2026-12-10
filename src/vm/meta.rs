@@ -5,32 +5,16 @@ use super::*;
 
 impl Vm {
     pub(crate) fn get_mm(&mut self, obj: Value, name: &str) -> Value {
-        if !obj.is_table() { return Value::nil(); }
-        // SAFETY: `obj` is a table [live].
-        let mt_ptr = unsafe { &*(obj.as_table().unwrap() as *const Table) }.metatable;
-        let Some(mt_ptr) = mt_ptr else { return Value::nil() };
+        let Some(mt) = obj.table_ref().and_then(Table::meta) else { return Value::nil() };
         let key = self.intern(name);
-        // SAFETY: [live] a table's metatable is a live table.
-        unsafe { (*mt_ptr).raw_get(key) }
+        mt.raw_get(key)
     }
 
     pub(crate) fn get_mm2(&mut self, a: Value, b: Value, name: &str) -> Value {
         let key = self.intern(name);
-        if a.is_table() {
-            // SAFETY: `a` is a table [live].
-            let mt_ptr = unsafe { &*(a.as_table().unwrap() as *const Table) }.metatable;
-            if let Some(mt) = mt_ptr {
-                // SAFETY: [live] a table's metatable is a live table.
-                let mm = unsafe { (*mt).raw_get(key) };
-                if !mm.is_nil() { return mm; }
-            }
-        }
-        if b.is_table() {
-            // SAFETY: `b` is a table [live].
-            let mt_ptr = unsafe { &*(b.as_table().unwrap() as *const Table) }.metatable;
-            if let Some(mt) = mt_ptr {
-                // SAFETY: [live] a table's metatable is a live table.
-                let mm = unsafe { (*mt).raw_get(key) };
+        for v in [a, b] {
+            if let Some(mt) = v.table_ref().and_then(Table::meta) {
+                let mm = mt.raw_get(key);
                 if !mm.is_nil() { return mm; }
             }
         }
@@ -45,15 +29,11 @@ impl Vm {
     pub(crate) fn index_miss(&mut self, tbl: Value, key: Value) -> VmResult<Value> {
         let mut current = tbl;
         for _ in 0..100 {
-            // SAFETY: `current` is a table [live].
-            let mt_ptr = unsafe { &*(current.as_table().unwrap() as *const Table) }.metatable;
-            let Some(mt_ptr) = mt_ptr else { return Ok(Value::nil()) };
-            // SAFETY: [live] a table's metatable is a live table.
-            let mm = unsafe { (*mt_ptr).raw_get(self.k_index) };
+            let Some(mt) = current.table_ref().unwrap().meta() else { return Ok(Value::nil()) };
+            let mm = mt.raw_get(self.k_index);
             if mm.is_nil() { return Ok(Value::nil()); }
-            if mm.is_table() {
-                // SAFETY: `mm` is a table [live].
-                let raw = unsafe { &*(mm.as_table().unwrap() as *const Table) }.raw_get(key);
+            if let Some(t) = mm.table_ref() {
+                let raw = t.raw_get(key);
                 if !raw.is_nil() { return Ok(raw); }
                 current = mm;
             } else {
@@ -68,27 +48,14 @@ impl Vm {
     pub(crate) fn table_newindex_chain(&mut self, tbl: Value, key: Value, val: Value) -> VmResult<()> {
         let mut current = tbl;
         for _ in 0..100 {
-            if !current.is_table() { break; }
-            let (existing, mt_ptr) = {
-                // SAFETY: `current` is a table [live].
-                let t = unsafe { &*(current.as_table().unwrap() as *const Table) };
-                (t.raw_get(key), t.metatable)
-            };
-            if !existing.is_nil() {
-                // SAFETY: `current` is a table [live]; no other reference to it is held [excl].
-                unsafe { table_ref(current) }.raw_set(key, val, &mut self.gc);
+            let Some(t) = current.table_ref() else { break };
+            if !t.raw_get(key).is_nil() {
+                current.table_mut().unwrap().raw_set(key, val, &mut self.gc);
                 return Ok(());
             }
-            let Some(mt_ptr) = mt_ptr else {
-                // SAFETY: `current` is a table [live]; no other reference to it is held [excl].
-                if !unsafe { table_ref(current) }.try_set(key, val, &mut self.gc) { return Err(bad_key_err(key)); }
-                return Ok(());
-            };
-            // SAFETY: [live] a table's metatable is a live table.
-            let mm = unsafe { (*mt_ptr).raw_get(self.k_newindex) };
+            let mm = t.meta().map_or(Value::nil(), |mt| mt.raw_get(self.k_newindex));
             if mm.is_nil() {
-                // SAFETY: `current` is a table [live]; no other reference to it is held [excl].
-                if !unsafe { table_ref(current) }.try_set(key, val, &mut self.gc) { return Err(bad_key_err(key)); }
+                if !current.table_mut().unwrap().try_set(key, val, &mut self.gc) { return Err(bad_key_err(key)); }
                 return Ok(());
             }
             if mm.is_table() {
@@ -109,10 +76,8 @@ impl Vm {
             // string identity is content-based everywhere else.
             let ltmp;
             let rtmp;
-            // SAFETY: `left` is a string [live].
-            let ls: &str = if left.is_string() { unsafe { string_ref(left) } } else { ltmp = coerce_num_str(left); &ltmp };
-            // SAFETY: `right` is a string [live].
-            let rs: &str = if right.is_string() { unsafe { string_ref(right) } } else { rtmp = coerce_num_str(right); &rtmp };
+            let ls: &str = match left.as_str() { Some(s) => s, None => { ltmp = coerce_num_str(left); &ltmp } };
+            let rs: &str = match right.as_str() { Some(s) => s, None => { rtmp = coerce_num_str(right); &rtmp } };
             let raw = self.gc.new_string_with(ls.len() + rs.len(), |d| {
                 d[..ls.len()].copy_from_slice(ls.as_bytes());
                 d[ls.len()..].copy_from_slice(rs.as_bytes());
@@ -180,15 +145,13 @@ impl Vm {
     // (the operands stay rooted in their registers meanwhile).
     pub(crate) fn interp_concat(&mut self, lo: usize, hi: usize) -> VmResult<Value> {
         let cap: usize = self.regs[lo..=hi].iter()
-            // SAFETY: `v` is a string value [live].
-            .map(|v| if v.is_string() { unsafe { (*(v.as_string().unwrap() as *const RtString)).len } } else { 8 })
+            .map(|v| v.obj::<RtString>().map_or(8, |s| s.len))
             .sum();
         let mut buf: Vec<u8> = Vec::with_capacity(cap + 1);
         for i in lo..=hi {
             let v = self.regs[i];
-            if v.is_string() {
-                // SAFETY: `v` is a string [live].
-                buf.extend_from_slice(unsafe { string_ref(v) }.as_bytes());
+            if let Some(s) = v.as_str() {
+                buf.extend_from_slice(s.as_bytes());
             } else if v.is_number() {
                 buf.extend_from_slice(coerce_num_str(v).as_bytes());
             } else {

@@ -9,8 +9,7 @@ pub(crate) fn open(vm: &mut Vm) {
     let v_io_write = vm.make_cfn_val(|vm, args| {
         let mut out = String::new();
         for &v in args {
-            // SAFETY: `v` is a string [live].
-            if v.is_string() { out.push_str(unsafe { string_ref(v) }); }
+            if let Some(s) = v.as_str() { out.push_str(s); }
             else if v.is_number() { let _ = write!(out, "{v}"); }
             else { return Err(VmError::RuntimeError("io.write: string or number expected".into())); }
         }
@@ -31,8 +30,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let path = str_arg(args, 0, "io.open")?.to_owned();
         let mode = match args.get(1) {
             None => "r".to_owned(),
-            // SAFETY: `v` is a string [live].
-            Some(&v) if v.is_string() => unsafe { string_ref(v) }.to_owned(),
+            Some(&v) if v.is_string() => v.as_str().unwrap().to_owned(),
             Some(_) => return Err(VmError::RuntimeError("io.open: string expected".into())),
         };
         let binary = mode.ends_with('b');
@@ -83,10 +81,8 @@ pub(crate) fn open(vm: &mut Vm) {
             use std::io::Write;
             let mut out: Vec<u8> = Vec::new();
             for &v in args.get(1..).unwrap_or(&[]) {
-                // SAFETY: `v` is a string [live].
-                if v.is_string() { out.extend_from_slice(unsafe { string_ref(v) }.as_bytes()); }
-                // SAFETY: `v` is a bytes value [live]; no other reference to it is held [excl].
-                else if v.is_bytes() { out.extend_from_slice(&unsafe { bytes_ref(v) }.data); }
+                if let Some(s) = v.as_str() { out.extend_from_slice(s.as_bytes()); }
+                else if let Some(b) = v.obj::<RtBytes>() { out.extend_from_slice(&b.data); }
                 else if v.is_number() { out.extend_from_slice(format!("{v}").as_bytes()); }
                 else { return Err(VmError::RuntimeError("file:write: string, bytes or number expected".into())); }
             }
@@ -121,8 +117,7 @@ pub(crate) fn open(vm: &mut Vm) {
             Ok(vec![iter_val])
         });
 
-        // SAFETY: `ft_ptr` is the table allocated above [live]; nothing else refers to it yet.
-        let ft = unsafe { &mut *ft_ptr.cast::<Table>() };
+        let ft = Value::table(ft_ptr).table_mut().unwrap();
         let k = vm.intern("read");  ft.raw_set(k, v_read, &mut vm.gc);
         let k = vm.intern("write"); ft.raw_set(k, v_write, &mut vm.gc);
         let k = vm.intern("close"); ft.raw_set(k, v_close, &mut vm.gc);
@@ -153,13 +148,11 @@ pub(crate) fn open(vm: &mut Vm) {
     let v_io_close = vm.make_cfn_val(|vm, args| {
         let h = args.first().copied().unwrap_or(Value::nil());
         if !h.is_table() { return Err(VmError::RuntimeError("io.close: file expected".into())); }
-        // SAFETY: `h` is a table [live]; no other reference to it is held [excl].
-        let close = unsafe { table_ref(h) }.raw_get(vm.intern("close"));
+        let close = h.table_ref().unwrap().raw_get(vm.intern("close"));
         vm.call_value_isolated(close, &[h])
     });
     {
-        // SAFETY: `io_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
-        let iot = unsafe { &mut *io_table_ptr.cast::<Table>() };
+        let iot = Value::table(io_table_ptr).table_mut().unwrap();
         let k = vm.intern("write"); iot.raw_set(k, v_io_write, &mut vm.gc);
         let k = vm.intern("read");  iot.raw_set(k, v_io_read, &mut vm.gc);
         let k = vm.intern("open");  iot.raw_set(k, v_io_open, &mut vm.gc);
@@ -279,9 +272,8 @@ fn read_file_format(vm: &mut Vm, file: &mut std::fs::File, fv: &Value, binary: b
         if buf.is_empty() { return Ok(Value::nil()); }
         return Ok(if binary { vm.alloc_bytes(buf.into_boxed_slice()) } else { vm.alloc_str(&String::from_utf8_lossy(&buf)) });
     }
-    let fmt = if fv.is_string() {
-        // SAFETY: `*fv` is a string [live].
-        unsafe { string_ref(*fv) }.trim_start_matches('*').to_owned()
+    let fmt = if let Some(s) = fv.as_str() {
+        s.trim_start_matches('*').to_owned()
     } else if fv.is_nil() {
         "l".to_owned()
     } else {
@@ -320,9 +312,8 @@ fn read_stdin_format(vm: &mut Vm, fv: &Value) -> VmResult<Value> {
         if buf.is_empty() && n > 0 { return Ok(Value::nil()); }
         return Ok(vm.alloc_str(&String::from_utf8_lossy(&buf)));
     }
-    let fmt = if fv.is_string() {
-        // SAFETY: `*fv` is a string [live].
-        unsafe { string_ref(*fv) }.trim_start_matches('*').to_owned()
+    let fmt = if let Some(s) = fv.as_str() {
+        s.trim_start_matches('*').to_owned()
     } else if fv.is_nil() {
         "l".to_owned()
     } else {

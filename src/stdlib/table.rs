@@ -7,9 +7,7 @@ pub(crate) fn open(vm: &mut Vm) {
 
     let v_tbl_insert = vm.make_cfn_val(|vm, args| {
         let t = args.first().copied().unwrap_or(Value::nil());
-        if !t.is_table() { return Err(VmError::RuntimeError("table.insert: table expected".into())); }
-        // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
-        let tbl = unsafe { table_ref(t) };
+        let Some(tbl) = t.table_mut() else { return Err(VmError::RuntimeError("table.insert: table expected".into())); };
         match args.len() {
             2 => {
                 let n = tbl.length() + 1;
@@ -33,9 +31,7 @@ pub(crate) fn open(vm: &mut Vm) {
     });
     let v_tbl_remove = vm.make_cfn_val(|vm, args| {
         let t = args.first().copied().unwrap_or(Value::nil());
-        if !t.is_table() { return Err(VmError::RuntimeError("table.remove: table expected".into())); }
-        // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
-        let tbl = unsafe { table_ref(t) };
+        let Some(tbl) = t.table_mut() else { return Err(VmError::RuntimeError("table.remove: table expected".into())); };
         let n = tbl.length();
         let pos = opt_int_arg(args, 1, "table.remove", n)?;
         // Lua's tremove: pos == n is always allowed; otherwise
@@ -56,14 +52,11 @@ pub(crate) fn open(vm: &mut Vm) {
     });
     let v_tbl_concat = vm.make_cfn_val(|vm, args| {
         let t = args.first().copied().unwrap_or(Value::nil());
-        if !t.is_table() { return Err(VmError::RuntimeError("table.concat: table expected".into())); }
-        // SAFETY: `t` is a table [live].
-        let tbl = unsafe { &*(t.as_table().unwrap() as *const Table) };
+        let Some(tbl) = t.table_ref() else { return Err(VmError::RuntimeError("table.concat: table expected".into())); };
         let sep = match args.get(1) {
             None => String::new(),
             Some(&v) if v.is_nil() => String::new(),
-            // SAFETY: `v` is a string [live].
-            Some(&v) if v.is_string() => unsafe { string_ref(v) }.to_owned(),
+            Some(&v) if v.is_string() => v.as_str().unwrap().to_owned(),
             Some(&v) if v.is_number() => coerce_to_concat_str(v),
             Some(_) => return Err(VmError::RuntimeError("table.concat: string expected".into())),
         };
@@ -76,8 +69,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let mut parts: Vec<String> = Vec::new();
         for k in i..=j {
             let v = tbl.raw_get(vm.make_int(k));
-            // SAFETY: `v` is a string [live].
-            let s = if v.is_string() { unsafe { string_ref(v) }.to_owned() }
+            let s = if let Some(s) = v.as_str() { s.to_owned() }
                     else if v.is_number() { coerce_to_concat_str(v) }
                     else { return Err(VmError::RuntimeError("table.concat: invalid value (not string or number)".into())); };
             parts.push(s);
@@ -100,8 +92,7 @@ pub(crate) fn open(vm: &mut Vm) {
     #[expect(clippy::cast_possible_wrap, reason = "lengths and positions are bounded by MAX_ALLOC_LEN, so they fit in i64")]
     let v_tbl_pack = vm.make_cfn_val(|vm, args| {
         let tv = vm.new_table();
-        // SAFETY: `tv` is a table [live]; no other reference to it is held [excl].
-        let tbl = unsafe { table_ref(tv) };
+        let tbl = tv.table_mut().unwrap();
         for (i, &v) in args.iter().enumerate() {
             tbl.raw_set(vm.make_int(i as i64 + 1), v, &mut vm.gc);
         }
@@ -111,9 +102,7 @@ pub(crate) fn open(vm: &mut Vm) {
     });
     let v_tbl_unpack = vm.make_cfn_val(|vm, args| {
         let t = args.first().copied().unwrap_or(Value::nil());
-        if !t.is_table() { return Err(VmError::RuntimeError("table.unpack: table expected".into())); }
-        // SAFETY: `t` is a table [live].
-        let tbl = unsafe { &*(t.as_table().unwrap() as *const Table) };
+        let Some(tbl) = t.table_ref() else { return Err(VmError::RuntimeError("table.unpack: table expected".into())); };
         let n = tbl.length();
         let i = opt_int_arg(args, 1, "table.unpack", 1)?;
         let j = opt_int_arg(args, 2, "table.unpack", n)?;
@@ -140,11 +129,9 @@ pub(crate) fn open(vm: &mut Vm) {
                 return Err(VmError::RuntimeError("table.move: too many elements to move".into()));
             }
             let vals: Vec<Value> = (f..=e)
-                // SAFETY: `a1` is a table argument (checked above) [live].
-                .map(|k| unsafe { (*(a1.as_table().unwrap() as *const Table)).raw_get(vm.make_int(k)) })
+                .map(|k| a1.table_ref().unwrap().raw_get(vm.make_int(k)))
                 .collect();
-            // SAFETY: `a2` is a table [live]; no other reference to it is held [excl].
-            let dst = unsafe { table_ref(a2) };
+            let dst = a2.table_mut().unwrap();
             for (idx, v) in vals.into_iter().enumerate() {
                 let key = vm.make_int(t + idx as i64);
                 dst.raw_set(key, v, &mut vm.gc);
@@ -154,8 +141,7 @@ pub(crate) fn open(vm: &mut Vm) {
     });
 
     {
-        // SAFETY: `tbl_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
-        let tt = unsafe { &mut *tbl_table_ptr.cast::<Table>() };
+        let tt = Value::table(tbl_table_ptr).table_mut().unwrap();
         let k = vm.intern("insert"); tt.raw_set(k, v_tbl_insert, &mut vm.gc);
         let k = vm.intern("remove"); tt.raw_set(k, v_tbl_remove, &mut vm.gc);
         let k = vm.intern("concat"); tt.raw_set(k, v_tbl_concat, &mut vm.gc);
@@ -173,14 +159,12 @@ fn invalid_order() -> VmError {
 }
 
 fn sort_table(vm: &mut Vm, t: Value, comp: Option<Value>) -> VmResult<()> {
-    // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
-    let mut arr = unsafe { table_ref(t) }.array.clone();
+    let mut arr = t.table_ref().unwrap().array.clone();
     let n = arr.len();
     if n < 2 { return Ok(()); }
     if comp.is_none() && native_sort(&mut arr) {
         // Same elements, only reordered: nothing to root or barrier.
-        // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
-        unsafe { table_ref(t) }.array = arr;
+        t.table_mut().unwrap().array = arr;
         return Ok(());
     }
     let root_base = vm.host_stack.len();
@@ -220,8 +204,7 @@ fn sort_table(vm: &mut Vm, t: Value, comp: Option<Value>) -> VmResult<()> {
         (_, Some(e)) => Err(e),
         (Err(_), None) => Err(invalid_order()),
         (Ok(()), None) => {
-            // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
-            let tbl = unsafe { table_ref(t) };
+            let tbl = t.table_mut().unwrap();
             if tbl.array.len() != n {
                 Err(VmError::RuntimeError("table.sort: array modified during sort".into()))
             } else {
@@ -248,8 +231,7 @@ fn native_sort(arr: &mut [Value]) -> bool {
     } else if arr.iter().all(|v| v.is_number() && !v.as_float().is_some_and(f64::is_nan)) {
         arr.sort_unstable_by(|a, b| num_cmp(*a, *b).unwrap());
     } else if arr.iter().all(|v| v.is_string()) {
-        // SAFETY: `*a` is a string [live].
-        arr.sort_unstable_by(|a, b| unsafe { string_ref(*a).cmp(string_ref(*b)) });
+        arr.sort_unstable_by(|a, b| a.as_str().unwrap().cmp(b.as_str().unwrap()));
     } else {
         return false;
     }

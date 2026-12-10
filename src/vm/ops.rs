@@ -4,8 +4,7 @@
 use super::*;
 
 pub(crate) fn coerce_to_concat_str(v: Value) -> String {
-    // SAFETY: `v` is a string [live].
-    if v.is_string() { unsafe { string_ref(v) }.to_owned() }
+    if let Some(s) = v.as_str() { s.to_owned() }
     else { coerce_num_str(v) }
 }
 
@@ -18,11 +17,8 @@ pub(crate) fn coerce_num_str(v: Value) -> String {
 
 // Stringification without metamethods.
 pub(crate) fn plain_tostring(v: Value) -> String {
-    // SAFETY: `v` is a string [live].
-    if v.is_string() { return unsafe { string_ref(v) }.to_owned(); }
-    if v.is_bytes() {
-        // SAFETY: `v` is a bytes value [live].
-        let b = unsafe { &*(v.as_bytes_ptr().unwrap() as *const RtBytes) };
+    if let Some(s) = v.as_str() { return s.to_owned(); }
+    if let Some(b) = v.obj::<RtBytes>() {
         return format!("bytes({})", b.len);
     }
     format!("{v}")
@@ -37,8 +33,7 @@ impl Vm {
             let mm = self.get_mm(v, "__tostring");
             if !mm.is_nil() {
                 let sv = self.call_value1(mm, &[v])?;
-                // SAFETY: `sv` is a string [live].
-                if sv.is_string() { return Ok(unsafe { string_ref(sv) }.to_owned()); }
+                if let Some(s) = sv.as_str() { return Ok(s.to_owned()); }
                 if sv.is_number() { return Ok(format!("{sv}")); }
                 return Err(VmError::RuntimeError("'__tostring' must return a string".into()));
             }
@@ -105,9 +100,8 @@ pub(crate) fn str_to_number(s: &str) -> Option<Num> {
 }
 
 pub(crate) fn values_equal(a: Value, b: Value) -> bool {
-    if a.is_string() && b.is_string() {
-        // SAFETY: `a` is a string [live].
-        return unsafe { string_ref(a) } == unsafe { string_ref(b) };
+    if let (Some(x), Some(y)) = (a.as_str(), b.as_str()) {
+        return x == y;
     }
     a == b
 }
@@ -127,9 +121,8 @@ pub(crate) fn num_cmp(a: Value, b: Value) -> Option<std::cmp::Ordering> {
 pub(crate) fn value_lt(a: Value, b: Value) -> VmResult<bool> {
     if let Some(ord) = num_cmp(a, b) { return Ok(ord.is_lt()); }
     if a.is_number() && b.is_number() { return Ok(false); } // NaN
-    if a.is_string() && b.is_string() {
-        // SAFETY: `a` is a string [live].
-        return Ok(unsafe { string_ref(a) } < unsafe { string_ref(b) });
+    if let (Some(x), Some(y)) = (a.as_str(), b.as_str()) {
+        return Ok(x < y);
     }
     Err(VmError::Compare(a, b))
 }
@@ -137,9 +130,8 @@ pub(crate) fn value_lt(a: Value, b: Value) -> VmResult<bool> {
 pub(crate) fn value_le(a: Value, b: Value) -> VmResult<bool> {
     if let Some(ord) = num_cmp(a, b) { return Ok(ord.is_le()); }
     if a.is_number() && b.is_number() { return Ok(false); } // NaN
-    if a.is_string() && b.is_string() {
-        // SAFETY: `a` is a string [live].
-        return Ok(unsafe { string_ref(a) } <= unsafe { string_ref(b) });
+    if let (Some(x), Some(y)) = (a.as_str(), b.as_str()) {
+        return Ok(x <= y);
     }
     Err(VmError::Compare(a, b))
 }
