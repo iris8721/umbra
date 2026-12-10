@@ -1,8 +1,8 @@
 """Check that every threaded-dispatch handler hands off by tail call.
 
-Usage: python tools/asm_check.py [umbra.exe]
+Usage: python tools/asm_check.py [run.exe]
 
-Without an argument, builds the release binary with line tables into
+Without an argument, builds the release `run` example with line tables into
 target/asm-check (CARGO_PROFILE_RELEASE_DEBUG=line-tables-only: debug info
 does not change code generation, it only names the handlers, which are
 internal symbols a plain release PDB lacks) and checks that. With one, the
@@ -26,25 +26,33 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CDB = os.environ.get("CDB", r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe")
 # A jump or call target that is a handler or the re-entry trampoline itself
 # (not a branch inside one: those print as name+0xNN).
-DISPATCH = re.compile(r"umbra!umbra::vm::(t_\w+|th_reenter) \(")
+# The module name is the executable's base name (cdb's `module!symbol`).
+DISPATCH = None
 INSN = re.compile(r"^[0-9a-f`]+ [0-9a-f]+\s+(\w+)\s*(.*)$")
 # uf block label; it follows direct jumps into other functions, whose
 # blocks must not count toward the handler.
-BLOCK = re.compile(r"^umbra!(\S+?)(\+0x[0-9a-f]+)?:$")
+BLOCK = None
+
+
+def set_module(mod):
+    global DISPATCH, BLOCK, MOD
+    MOD = mod
+    DISPATCH = re.compile(re.escape(mod) + r"!umbra::vm::(t_\w+|th_reenter) \(")
+    BLOCK = re.compile("^" + re.escape(mod) + r"!(\S+?)(\+0x[0-9a-f]+)?:$")
 
 
 def build():
     env = dict(os.environ, CARGO_PROFILE_RELEASE_DEBUG="line-tables-only")
     target = os.path.join(ROOT, "target", "asm-check")
-    subprocess.run(["cargo", "build", "--release", "--bin", "umbra", "--target-dir", target],
+    subprocess.run(["cargo", "build", "--release", "--example", "run", "--target-dir", target],
                    cwd=ROOT, env=env, check=True)
-    return os.path.join(target, "release", "umbra.exe")
+    return os.path.join(target, "release", "examples", "run.exe")
 
 
 def cdb(exe, commands):
     # A command file: the handler list overflows a -c command line.
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
-        f.write("ld umbra\n" + "\n".join(commands) + "\nq\n")
+        f.write(f"ld {MOD}\n" + "\n".join(commands) + "\nq\n")
         script = f.name
     try:
         out = subprocess.run([CDB, "-z", exe, "-y", os.path.dirname(exe), "-cf", script],
@@ -56,11 +64,12 @@ def cdb(exe, commands):
 
 def main():
     exe = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else build()
-    listing = cdb(exe, ["x umbra!umbra::vm::t_*"])
-    handlers = sorted(set(re.findall(r"umbra!umbra::vm::(t_\w+)\b", listing)))
+    set_module(os.path.splitext(os.path.basename(exe))[0])
+    listing = cdb(exe, [f"x {MOD}!umbra::vm::t_*"])
+    handlers = sorted(set(re.findall(re.escape(MOD) + r"!umbra::vm::(t_\w+)\b", listing)))
     if not handlers:
         sys.exit(f"no handlers found in {exe}: not a threaded build, or no PDB with line tables next to it")
-    out = cdb(exe, [c for h in handlers for c in (f".echo HANDLER {h}", f"uf umbra!umbra::vm::{h}")])
+    out = cdb(exe, [c for h in handlers for c in (f".echo HANDLER {h}", f"uf {MOD}!umbra::vm::{h}")])
 
     stats = {}
     cur = None

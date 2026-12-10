@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Wall-clock benchmark: umbra vs PUC Lua 5.4, best of N runs per script.
 # Usage: bench/run.sh [umbra-binary] [runs] [bench-name...]
-#   UMBRA defaults to target/release/umbra, LUA to `lua` on PATH.
+#   UMBRA defaults to target/release/examples/run (cargo build --release --example run), LUA to `lua` on PATH.
 set -euo pipefail
 cd "$(dirname "$0")"
-umbra=${1:-../target/release/umbra}
+umbra=${1:-../target/release/examples/run}
 runs=${2:-5}
 shift $(( $# < 2 ? $# : 2 ))
 lua=${LUA:-lua}
