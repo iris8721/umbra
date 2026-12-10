@@ -958,10 +958,7 @@ pub fn run_sandboxed(src: &str, steps: u64, max_objects: usize) -> RunResult {
 /// Panic sites of open, already-reported bugs (see tests/prop_regressions.rs):
 /// the hook lets these unwind to [`guard`] so fuzzing can go on past them.
 /// Remove an entry once its bug is fixed.
-pub const KNOWN_PANICS: &[&str] = &[
-    // lex_error_inside_table_in_ternary_branch_does_not_panic
-    "parser.rs:613:",
-];
+pub const KNOWN_PANICS: &[&str] = &[];
 
 /// Runs a fuzz case, swallowing only the panics listed in [`KNOWN_PANICS`]
 /// (every other panic aborts in the hook before unwinding gets here).

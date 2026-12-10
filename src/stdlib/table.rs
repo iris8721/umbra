@@ -34,18 +34,20 @@ pub(crate) fn open(vm: &mut Vm) {
         let tbl = unsafe { table_ref(t) };
         let n = tbl.length();
         let pos = opt_int_arg(args, 1, "table.remove", n)?;
-        // Lua: pos == n removes the last element unconditionally; any
-        // other position must satisfy 1 <= pos <= n+1.
-        if pos != n && (pos < 1 || pos > n + 1) {
+        // Lua's tremove: pos == n is always allowed; otherwise
+        // 1 <= pos <= n+1. Elements after pos shift down and t[last] is
+        // cleared (only that slot: entries past the border stay).
+        if pos != n && (pos as u64).wrapping_sub(1) > n as u64 {
             return Err(VmError::RuntimeError("table.remove: position out of bounds".into()));
         }
-        if pos < 1 || pos > n { return Ok(vec![Value::nil()]); }
-        let removed = tbl.raw_get(Value::int(pos));
-        for i in pos..n {
-            let next = tbl.raw_get(Value::int(i + 1));
-            tbl.raw_set(Value::int(i), next);
+        let removed = tbl.raw_get(make_int_via_current_vm(pos));
+        let mut pos = pos;
+        while pos < n {
+            let next = tbl.raw_get(make_int_via_current_vm(pos + 1));
+            tbl.raw_set(make_int_via_current_vm(pos), next);
+            pos += 1;
         }
-        tbl.array.truncate((n - 1) as usize);
+        tbl.raw_set(make_int_via_current_vm(pos), Value::nil());
         Ok(vec![removed])
     });
     let v_tbl_concat = vm.make_cfn_val(|args| {

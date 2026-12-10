@@ -37,6 +37,9 @@ pub enum Expr {
     // delta is always +1/-1 (from ++ / --); prefix distinguishes ++i (yields
     // the new value) from i++ (yields the old value) — full C-style semantics.
     IncrDecr { target: Box<Expr>, delta: i64, prefix: bool, line: u32 },
+    // A parenthesized call or `...`: truncated to exactly one value. Only
+    // these are wrapped; other parenthesized expressions are already single.
+    Paren(Box<Expr>),
 }
 
 impl Expr {
@@ -54,6 +57,7 @@ impl Expr {
             Expr::Table(t) => t.line,
             Expr::Ternary { line, .. } => *line,
             Expr::IncrDecr { line, .. } => *line,
+            Expr::Paren(e) => e.line(),
         }
     }
 }

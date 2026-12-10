@@ -47,9 +47,13 @@ pub struct Parser<'src> {
     errors: Vec<ParseError>,
     switch_counter: u32,
     // Recursion budget shared by expressions and blocks; also charged per
-    // iteration of the Pratt/suffix loops so flat chains like `a+b+…+b` or
-    // `a.b.c…` can't grow the AST deeper than the compiler can walk.
+    // iteration of the suffix loop so `a.b.c…` can't grow the AST deeper
+    // than the compiler can walk.
     depth: u32,
+    // Binary-operator links on the current path. The compiler walks
+    // left-associative chains (`a+b+…+b`) with a loop, so they don't use
+    // `depth`, but the AST still nests along them (and drops recursively).
+    chain: u32,
     // Number of enclosing `?:` then-branches currently being parsed. While
     // nonzero, a `:` followed by `ident args` is ambiguous (method call vs
     // ternary separator) and resolved by speculative parse.
@@ -61,6 +65,9 @@ pub struct Parser<'src> {
 // a stack overflow in the parser, the compiler's recursive walks, or AST
 // drop — even on a 2 MiB thread stack.
 pub(crate) const MAX_DEPTH: u32 = 100;
+// Lua has no limit on operator chains; this one only keeps the AST's
+// recursive drop well inside a 2 MiB stack.
+const MAX_CHAIN: u32 = 2000;
 
 impl<'src> Parser<'src> {
     pub fn new(src: &'src str) -> PResult<Self> {
@@ -72,7 +79,7 @@ impl<'src> Parser<'src> {
     fn at(src: &'src str, depth: u32, line: u32) -> PResult<Self> {
         let mut lexer = Lexer::at_line(src, line);
         let current = lexer.next_token()?;
-        Ok(Self { lexer, current, lookahead: None, lookahead2: None, errors: Vec::new(), switch_counter: 0, depth, ternary_depth: 0 })
+        Ok(Self { lexer, current, lookahead: None, lookahead2: None, errors: Vec::new(), switch_counter: 0, depth, chain: 0, ternary_depth: 0 })
     }
 
     fn nest(&mut self) -> PResult<u32> {
@@ -608,9 +615,12 @@ impl<'src> Parser<'src> {
         if self.check(&TokenKind::Question) {
             let line = self.line();
             self.advance()?;
-            self.ternary_depth += 1;
+            // Restored to the saved value, not decremented: a nested parse
+            // that errors out may have left it reset to 0.
+            let td = self.ternary_depth;
+            self.ternary_depth = td + 1;
             let then_e = self.parse_expr();
-            self.ternary_depth -= 1;
+            self.ternary_depth = td;
             let then_e = then_e?;
             self.expect(&TokenKind::Colon, "':'")?;
             let else_e = self.parse_expr()?; // right-associative: a ? b : c ? d : e
@@ -623,8 +633,10 @@ impl<'src> Parser<'src> {
 
     fn parse_pratt(&mut self, min_bp: u8) -> PResult<Expr> {
         let saved = self.nest()?;
+        let chain = self.chain;
         let r = self.parse_pratt_inner(min_bp);
         self.depth = saved;
+        self.chain = chain;
         r
     }
 
@@ -647,7 +659,10 @@ impl<'src> Parser<'src> {
             let line = self.line();
             let Some((op, lbp, rbp)) = self.binary_op() else { break };
             if lbp < min_bp { break; }
-            self.nest()?;
+            if self.chain >= MAX_CHAIN {
+                return Err(ParseError::Expected { what: "a shorter operator chain", line });
+            }
+            self.chain += 1;
             self.advance()?;
             let rhs = self.parse_pratt(rbp)?;
             if op == Binop::Concat {
@@ -884,7 +899,11 @@ impl<'src> Parser<'src> {
                 self.ternary_depth = td;
                 let e = e?;
                 self.expect(&TokenKind::RParen, "')'")?;
-                Ok(e)
+                // `(f())` and `(...)` yield exactly one value.
+                Ok(match e {
+                    Expr::Call(_) | Expr::MethodCall(_) | Expr::Vararg(_) => Expr::Paren(Box::new(e)),
+                    e => e,
+                })
             }
             _ => Err(ParseError::Unexpected {
                 tok: self.peek().to_string(),
@@ -927,19 +946,22 @@ impl<'src> Parser<'src> {
         let line = self.line();
         self.expect(&TokenKind::LBrace, "'{'")?;
         let td = std::mem::replace(&mut self.ternary_depth, 0);
+        let fields = self.parse_table_fields();
+        self.ternary_depth = td;
+        let fields = fields?;
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(TableConstructor { fields, line })
+    }
+
+    fn parse_table_fields(&mut self) -> PResult<Vec<TableField>> {
         let mut fields = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            match self.parse_table_field() {
-                Ok(f) => fields.push(f),
-                Err(e) => { self.ternary_depth = td; return Err(e); }
-            }
+            fields.push(self.parse_table_field()?);
             if !self.eat(&TokenKind::Comma)? && !self.eat(&TokenKind::Semicolon)? {
                 break;
             }
         }
-        self.ternary_depth = td;
-        self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(TableConstructor { fields, line })
+        Ok(fields)
     }
 
     fn parse_table_field(&mut self) -> PResult<TableField> {

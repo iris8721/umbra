@@ -63,7 +63,8 @@ pub(crate) fn open(vm: &mut Vm) {
     });
 
     vm.set_global_cfn("type", |args| {
-        let v = args.first().copied().unwrap_or(Value::nil());
+        let v = args.first().copied().ok_or_else(||
+            VmError::RuntimeError("bad argument #1 to 'type' (value expected)".into()))?;
         // Lua semantics: integers and floats are both "number";
         // math.type distinguishes them.
         let name = if v.is_number() { "number" } else { v.type_name() };
@@ -408,7 +409,8 @@ pub(crate) fn open(vm: &mut Vm) {
 
     vm.set_global_cfn("setmetatable", |args| {
         let tbl = args.first().copied().unwrap_or(Value::nil());
-        let mt  = args.get(1).copied().unwrap_or(Value::nil());
+        let mt  = args.get(1).copied().ok_or_else(||
+            VmError::RuntimeError("bad argument #2 to 'setmetatable' (nil or table expected)".into()))?;
         if !tbl.is_table() {
             return Err(VmError::RuntimeError("setmetatable: first arg must be a table".into()));
         }
@@ -440,28 +442,48 @@ pub(crate) fn open(vm: &mut Vm) {
 
     vm.set_global_cfn("rawget", |args| {
         let tbl = args.first().copied().unwrap_or(Value::nil());
-        let key = args.get(1).copied().unwrap_or(Value::nil());
         if !tbl.is_table() {
             return Err(VmError::RuntimeError("rawget: expected table".into()));
         }
+        let Some(&key) = args.get(1) else {
+            return Err(VmError::RuntimeError("bad argument #2 to 'rawget' (value expected)".into()));
+        };
         Ok(vec![unsafe { table_ref(tbl) }.raw_get(key)])
     });
 
     vm.set_global_cfn("rawset", |args| {
         let tbl = args.first().copied().unwrap_or(Value::nil());
-        let key = args.get(1).copied().unwrap_or(Value::nil());
-        let val = args.get(2).copied().unwrap_or(Value::nil());
         if !tbl.is_table() {
             return Err(VmError::RuntimeError("rawset: expected table".into()));
+        }
+        let (Some(&key), Some(&val)) = (args.get(1), args.get(2)) else {
+            return Err(VmError::RuntimeError(format!(
+                "bad argument #{} to 'rawset' (value expected)", args.len().max(1) + 1)));
+        };
+        if key.is_nil() {
+            return Err(VmError::RuntimeError("table index is nil".into()));
+        }
+        if key.as_float().is_some_and(f64::is_nan) {
+            return Err(VmError::RuntimeError("table index is NaN".into()));
         }
         unsafe { table_ref(tbl) }.raw_set(key, val);
         Ok(vec![tbl])
     });
 
     vm.set_global_cfn("rawequal", |args| {
-        let a = args.first().copied().unwrap_or(Value::nil());
-        let b = args.get(1).copied().unwrap_or(Value::nil());
+        let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+            return Err(VmError::RuntimeError(format!(
+                "bad argument #{} to 'rawequal' (value expected)", args.len() + 1)));
+        };
         Ok(vec![Value::bool(values_equal(a, b))])
+    });
+
+    // Length without __len: tables use the border, strings their byte count.
+    vm.set_global_cfn("rawlen", |args| {
+        let v = args.first().copied().unwrap_or(Value::nil());
+        if v.is_table() { return Ok(vec![make_int_via_current_vm(unsafe { table_ref(v) }.length())]); }
+        if v.is_string() { return Ok(vec![make_int_via_current_vm(unsafe { string_ref(v) }.len() as i64)]); }
+        Err(VmError::RuntimeError("bad argument #1 to 'rawlen' (table or string expected)".into()))
     });
 
     vm.set_global_cfn("yield", |args| {

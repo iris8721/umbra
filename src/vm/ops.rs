@@ -70,7 +70,8 @@ pub(crate) fn int_val(v: Value) -> VmResult<i64> {
 // (leading/trailing whitespace allowed, hex ints wrap, 'inf'/'nan' rejected
 // like l_str2d's 'n' check). Returns None on any trailing junk.
 pub(crate) fn str_to_number(s: &str) -> Option<Value> {
-    let s = s.trim();
+    // C isspace only (Lua's lisspace), not Unicode White_Space.
+    let s = s.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'));
     let (neg, body) = match s.strip_prefix('-') { Some(r) => (true, r), None => (false, s) };
     let body = body.strip_prefix('+').unwrap_or(body);
     if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {

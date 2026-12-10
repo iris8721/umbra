@@ -10,7 +10,12 @@ pub(crate) fn open(vm: &mut Vm) {
     let v_str_sub = vm.make_cfn_val(|args| {
         let s = str_arg(args, 0, "string.sub")?;
         let len = s.len();
-        let i = opt_int_arg(args, 1, "string.sub", 1)?;
+        // The start index is required (luaL_checkinteger), the end optional.
+        let i = match args.get(1) {
+            Some(&v) => int_arg(v, "string.sub")?,
+            None => return Err(VmError::RuntimeError(
+                "bad argument #2 to 'sub' (number expected, got no value)".into())),
+        };
         let j = opt_int_arg(args, 2, "string.sub", -1)?;
         let start = lua_str_start(len, i);
         let end   = lua_str_end(len, j);
@@ -22,6 +27,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let n = int_arg(args.get(1).copied().unwrap_or(Value::nil()), "string.rep")?;
         let sep = match args.get(2) {
             None => String::new(),
+            Some(&v) if v.is_nil() => String::new(),
             Some(&v) if v.is_string() => unsafe { string_ref(v) }.to_owned(),
             Some(&v) if v.is_number() => coerce_to_concat_str(v),
             Some(_) => return Err(VmError::RuntimeError("string.rep: string expected".into())),
@@ -87,7 +93,7 @@ pub(crate) fn open(vm: &mut Vm) {
     let v_str_find = vm.make_cfn_val(|args| {
         let s = str_arg(args, 0, "string.find")?;
         let pat = str_arg(args, 1, "string.find")?;
-        let init = match args.get(2) { None => 1, Some(&v) => int_arg(v, "string.find")? };
+        let init = opt_int_arg(args, 2, "string.find", 1)?;
         let plain = args.get(3).map(|&v| v.is_truthy()).unwrap_or(false);
         // Lua: init past len+1 finds nothing (even an empty pattern).
         if init > s.len() as i64 + 1 { return Ok(vec![Value::nil()]); }
@@ -118,7 +124,7 @@ pub(crate) fn open(vm: &mut Vm) {
     let v_str_match = vm.make_cfn_val(|args| {
         let s = str_arg(args, 0, "string.match")?;
         let pat = str_arg(args, 1, "string.match")?;
-        let init = match args.get(2) { None => 1, Some(&v) => int_arg(v, "string.match")? };
+        let init = opt_int_arg(args, 2, "string.match", 1)?;
         if init > s.len() as i64 + 1 { return Ok(vec![Value::nil()]); }
         let start = lua_str_start(s.len(), init);
         match pattern::find_from(s.as_bytes(), pat.as_bytes(), start) {
@@ -136,7 +142,7 @@ pub(crate) fn open(vm: &mut Vm) {
     let v_str_gmatch = vm.make_cfn_val(|args| {
         let s = str_arg(args, 0, "string.gmatch")?.to_owned();
         let pat = str_arg(args, 1, "string.gmatch")?.to_owned();
-        let init = match args.get(2) { None => 1, Some(&v) => int_arg(v, "string.gmatch")? };
+        let init = opt_int_arg(args, 2, "string.gmatch", 1)?;
         let pos = Cell::new(if init > s.len() as i64 + 1 { usize::MAX }
                             else { lua_str_start(s.len(), init) });
         let iter_val = CURRENT_VM.with(|c| {
@@ -169,7 +175,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let s = str_arg(args, 0, "string.gsub")?;
         let pat = str_arg(args, 1, "string.gsub")?;
         let repl = args.get(2).copied().unwrap_or(Value::nil());
-        let max_n = match args.get(3) { None => i64::MAX, Some(&v) => int_arg(v, "string.gsub")? };
+        let max_n = opt_int_arg(args, 3, "string.gsub", i64::MAX)?;
         let sb = s.as_bytes();
         let mut out: Vec<u8> = Vec::new();
         let mut pos = 0usize;
@@ -232,7 +238,7 @@ pub(crate) fn open(vm: &mut Vm) {
             Some(&v) if v.is_bytes() => &unsafe { bytes_ref(v) }.data,
             _ => return Err(VmError::RuntimeError("string.unpack: bytes or string expected".into())),
         };
-        let init = match args.get(2) { None => 1, Some(&v) => int_arg(v, "string.unpack")? };
+        let init = opt_int_arg(args, 2, "string.unpack", 1)?;
         let (vals, end_pos) = pack::unpack(fmt, data, init).map_err(VmError::RuntimeError)?;
         let mut out: Vec<Value> = vals.into_iter().map(|pv| match pv {
             pack::PackValue::Int(n) => make_int_via_current_vm(n),

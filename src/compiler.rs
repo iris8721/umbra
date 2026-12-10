@@ -131,7 +131,17 @@ fn scan_expr(expr: &Expr, in_closure: bool, depth: u32, out: &mut std::collectio
         Expr::Index { table, key, .. } => { scan_expr(table, in_closure, depth + 1, out, overflow); scan_expr(key, in_closure, depth + 1, out, overflow); }
         Expr::Field { table, .. } => scan_expr(table, in_closure, depth + 1, out, overflow),
         Expr::Unop { operand, .. } => scan_expr(operand, in_closure, depth + 1, out, overflow),
-        Expr::Binop { lhs, rhs, .. } => { scan_expr(lhs, in_closure, depth + 1, out, overflow); scan_expr(rhs, in_closure, depth + 1, out, overflow); }
+        // Looped over the left spine: chains are flat in the source (see
+        // Compiler::compile_arith_chain).
+        Expr::Binop { .. } => {
+            let mut e = expr;
+            while let Expr::Binop { lhs, rhs, .. } = e {
+                scan_expr(rhs, in_closure, depth + 1, out, overflow);
+                e = lhs;
+            }
+            scan_expr(e, in_closure, depth + 1, out, overflow);
+        }
+        Expr::Paren(e) => scan_expr(e, in_closure, depth + 1, out, overflow),
         Expr::Concat { parts, .. } | Expr::Interp { parts, .. } => for e in parts { scan_expr(e, in_closure, depth + 1, out, overflow); },
         Expr::Call(c) => scan_call(c, in_closure, depth + 1, out, overflow),
         Expr::MethodCall(m) => scan_methodcall(m, in_closure, depth + 1, out, overflow),
@@ -1520,7 +1530,15 @@ impl FnComp {
             Expr::Index { table, key, .. } => Self::has_incdec(table, d) || Self::has_incdec(key, d),
             Expr::Field { table, .. } => Self::has_incdec(table, d),
             Expr::Unop { operand, .. } => Self::has_incdec(operand, d),
-            Expr::Binop { lhs, rhs, .. } => Self::has_incdec(lhs, d) || Self::has_incdec(rhs, d),
+            Expr::Binop { .. } => {
+                let mut e = e;
+                while let Expr::Binop { lhs, rhs, .. } = e {
+                    if Self::has_incdec(rhs, d) { return true; }
+                    e = lhs;
+                }
+                Self::has_incdec(e, d)
+            }
+            Expr::Paren(e) => Self::has_incdec(e, d),
             Expr::Concat { parts, .. } | Expr::Interp { parts, .. } => parts.iter().any(|p| Self::has_incdec(p, d)),
             Expr::Call(c) => Self::has_incdec(&c.callee, d) || args(&c.args),
             Expr::MethodCall(m) => Self::has_incdec(&m.receiver, d) || args(&m.args),
@@ -1620,6 +1638,8 @@ impl FnComp {
                 Ok(Expr2::reg(dst, *line))
             }
             Expr::Binop { op, lhs, rhs, line } => self.compile_binop(*op, lhs, rhs, *line),
+            // Calls and `...` compiled as a plain expression yield one value.
+            Expr::Paren(e) => self.compile_expr(e),
             Expr::Concat { parts, line } | Expr::Interp { parts, line } => {
                 let op = if matches!(expr, Expr::Interp { .. }) { Op::Interp } else { Op::Concat };
                 self.line = *line;
@@ -1809,23 +1829,11 @@ impl FnComp {
             return self.compile_logical(op, lhs, rhs, line);
         }
 
-        let temp_base = self.free_reg;
-
-        // `x + k` / `x - k` with a small literal: one immediate op, no RK
-        // constant. The literal rhs still compiles (depth check parity) but
-        // materializes nothing.
-        if matches!(op, Binop::Add | Binop::Sub)
-            && Self::lit_i8(rhs).is_some() && !Self::is_lit(lhs)
-        {
-            let le = self.compile_expr(lhs)?;
-            let lreg = self.to_reg(le, None)?;
-            self.compile_expr(rhs)?;
-            self.free_reg = temp_base;
-            let dst = self.alloc_reg()?;
-            let vm_op = if op == Binop::Add { Op::AddI } else { Op::SubI };
-            self.emit(enc_abc(vm_op, dst, lreg, Self::lit_i8(rhs).unwrap() as u8));
-            return Ok(Expr2::reg(dst, line));
+        if Self::is_arith(op) {
+            return self.compile_arith_chain(op, lhs, rhs, line);
         }
+
+        let temp_base = self.free_reg;
 
         let invert = matches!(op, Binop::Ne);
         if self.emit_cmp_imm(op, lhs, rhs, !invert as u8)?.is_some() {
@@ -1842,35 +1850,82 @@ impl FnComp {
         self.free_reg = temp_base;
         let dst = self.alloc_reg()?;
 
-        let vm_op = match op {
+        match op {
             Binop::Eq  => {
                 self.emit(enc_abc(Op::Eq, 1, lrk as u8, rrk as u8));
-                return self.emit_bool_from_cmp(dst, line);
+                self.emit_bool_from_cmp(dst, line)
             }
             Binop::Ne  => {
                 self.emit(enc_abc(Op::Eq, 0, lrk as u8, rrk as u8));
-                return self.emit_bool_from_cmp(dst, line);
+                self.emit_bool_from_cmp(dst, line)
             }
             Binop::Lt  => {
                 self.emit(enc_abc(Op::Lt, 1, lrk as u8, rrk as u8));
-                return self.emit_bool_from_cmp(dst, line);
+                self.emit_bool_from_cmp(dst, line)
             }
             Binop::Le  => {
                 self.emit(enc_abc(Op::Le, 1, lrk as u8, rrk as u8));
-                return self.emit_bool_from_cmp(dst, line);
+                self.emit_bool_from_cmp(dst, line)
             }
             Binop::Gt  => {
                 self.emit(enc_abc(Op::Lt, 1, rrk as u8, lrk as u8));
-                return self.emit_bool_from_cmp(dst, line);
+                self.emit_bool_from_cmp(dst, line)
             }
             Binop::Ge  => {
                 self.emit(enc_abc(Op::Le, 1, rrk as u8, lrk as u8));
-                return self.emit_bool_from_cmp(dst, line);
+                self.emit_bool_from_cmp(dst, line)
             }
-            _ => Self::arith_op(op),
-        };
-        self.emit(enc_abc(vm_op, dst, lrk as u8, rrk as u8));
-        Ok(Expr2::reg(dst, line))
+            _ => unreachable!("not a comparison: {op:?}"),
+        }
+    }
+
+    fn is_arith(op: Binop) -> bool {
+        !matches!(op, Binop::And | Binop::Or | Binop::Concat
+            | Binop::Eq | Binop::Ne | Binop::Lt | Binop::Le | Binop::Gt | Binop::Ge)
+    }
+
+    // Left-associative chains (`a + b - c`, `a and b or c`) nest down the
+    // left operand. They're compiled by a loop over that spine, so a long
+    // chain costs neither native stack nor nesting depth (Lua accepts them).
+    // Every link starts with the same free register, as the recursive form
+    // would.
+    fn compile_arith_chain(&mut self, op: Binop, lhs: &Expr, rhs: &Expr, line: u32) -> CResult<Expr2> {
+        let mut spine = vec![(op, lhs, rhs, line)];
+        let mut leaf = lhs;
+        while let Expr::Binop { op, lhs, rhs, line } = leaf {
+            if !Self::is_arith(*op) { break; }
+            spine.push((*op, lhs, rhs, *line));
+            leaf = lhs;
+        }
+        let temp_base = self.free_reg;
+        let mut acc = self.compile_expr(leaf)?;
+        for &(op, lhs, rhs, line) in spine.iter().rev() {
+            // `x + k` / `x - k` with a small literal: one immediate op, no RK
+            // constant. The literal rhs still compiles (depth check parity)
+            // but materializes nothing.
+            let imm = if matches!(op, Binop::Add | Binop::Sub) && !Self::is_lit(lhs) {
+                Self::lit_i8(rhs)
+            } else { None };
+            let dst = if let Some(k) = imm {
+                let lreg = self.to_reg(acc, None)?;
+                self.compile_expr(rhs)?;
+                self.free_reg = temp_base;
+                let dst = self.alloc_reg()?;
+                let vm_op = if op == Binop::Add { Op::AddI } else { Op::SubI };
+                self.emit(enc_abc(vm_op, dst, lreg, k as u8));
+                dst
+            } else {
+                let lrk = self.to_rk(acc)?;
+                let re = self.compile_expr(rhs)?;
+                let rrk = self.to_rk(re)?;
+                self.free_reg = temp_base;
+                let dst = self.alloc_reg()?;
+                self.emit(enc_abc(Self::arith_op(op), dst, lrk as u8, rrk as u8));
+                dst
+            };
+            acc = Expr2::reg(dst, line);
+        }
+        Ok(acc)
     }
 
     // The comparison opcode's A=1 makes it skip the following JMP when the
@@ -1885,23 +1940,33 @@ impl FnComp {
     }
 
     fn compile_logical(&mut self, op: Binop, lhs: &Expr, rhs: &Expr, line: u32) -> CResult<Expr2> {
+        // Looped over the left spine like compile_arith_chain.
+        let mut spine = vec![(op, rhs, line)];
+        let mut leaf = lhs;
+        while let Expr::Binop { op: op @ (Binop::And | Binop::Or), lhs, rhs, line } = leaf {
+            spine.push((*op, rhs, *line));
+            leaf = lhs;
+        }
         let base = self.free_reg;
-        let le = self.compile_expr(lhs)?;
-        let lr = self.to_reg(le, Some(base))?;
-        if self.free_reg <= lr { self.free_reg = lr + 1; }
+        let mut le = self.compile_expr(leaf)?;
+        for &(op, rhs, line) in spine.iter().rev() {
+            let lr = self.to_reg(le, Some(base))?;
+            if self.free_reg <= lr { self.free_reg = lr + 1; }
 
-        let want_c: u8 = if op == Binop::Or { 1 } else { 0 };
-        self.emit(enc_abc(Op::TestSet, base, lr, want_c));
-        let skip = self.proto.emit_jump(line);
-        self.free_reg_to(base);
+            let want_c: u8 = if op == Binop::Or { 1 } else { 0 };
+            self.emit(enc_abc(Op::TestSet, base, lr, want_c));
+            let skip = self.proto.emit_jump(line);
+            self.free_reg_to(base);
 
-        let re = self.compile_expr(rhs)?;
-        let rr = self.to_reg(re, Some(base))?;
-        if rr != base { self.emit_move(base, rr); }
+            let re = self.compile_expr(rhs)?;
+            let rr = self.to_reg(re, Some(base))?;
+            if rr != base { self.emit_move(base, rr); }
 
-        self.patch_here(skip)?;
-        self.free_reg = base + 1;
-        Ok(Expr2::reg(base, line))
+            self.patch_here(skip)?;
+            self.free_reg = base + 1;
+            le = Expr2::reg(base, line);
+        }
+        Ok(le)
     }
 
     fn compile_table(&mut self, tc: &TableConstructor) -> CResult<Expr2> {

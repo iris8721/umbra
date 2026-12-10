@@ -273,8 +273,10 @@ pub(crate) fn string_format(fmt: &str, args: &[Value]) -> VmResult<Vec<Value>> {
             'f' => {
                 let f = fmt_num(v)?;
                 check_flags("-+#0 ", true)?;
-                let mut body = format!("{:.*}", prec.unwrap_or(6), f.abs());
-                if alt && !body.contains('.') { body.push('.'); }
+                // Rust prints NaN as "NaN"; C (and every other path here) "nan".
+                let mut body = if f.is_nan() { "nan".to_owned() }
+                               else { format!("{:.*}", prec.unwrap_or(6), f.abs()) };
+                if alt && f.is_finite() && !body.contains('.') { body.push('.'); }
                 pad_str(float_body(f, body), width, left, zero && f.is_finite())
             }
             'e' | 'E' => {

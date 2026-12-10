@@ -56,16 +56,6 @@ fn num_arg(v: Value, who: &str) -> VmResult<f64> {
     }
     Err(VmError::RuntimeError(format!("{who}: number expected, got {}", v.type_name())))
 }
-// Same coercion as num_arg but keeps the Value (int stays int) — for
-// comparisons that must not go through f64, like math.max/min.
-fn num_value_arg(v: Value, who: &str) -> VmResult<Value> {
-    if v.is_number() { return Ok(v); }
-    if v.is_string() {
-        if let Some(nv) = str_to_number(unsafe { string_ref(v) }) { return Ok(nv); }
-    }
-    Err(VmError::RuntimeError(format!("{who}: number expected, got {}", v.type_name())))
-}
-
 fn str_arg<'a>(args: &'a [Value], idx: usize, fn_name: &'static str) -> VmResult<&'a str> {
     match args.get(idx) {
         Some(v) if v.is_string() => Ok(unsafe { string_ref(*v) }),

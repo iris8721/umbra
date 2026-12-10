@@ -29,27 +29,25 @@ pub(crate) fn open(vm: &mut Vm) {
         let f = num_arg(args.first().copied().unwrap_or(Value::nil()), "math.sqrt")?;
         Ok(vec![Value::float(f.sqrt())])
     });
+    // Lua 5.4 compares the arguments with `<` (lua_compare), no number
+    // check beyond requiring one argument; the winner is the original value.
     let v_math_max = vm.make_cfn_val(|args| {
-        if args.is_empty() { return Err(VmError::RuntimeError("math.max: at least one arg required".into())); }
-        num_value_arg(args[0], "math.max")?;
-        // The winner is the original argument, like Lua's lua_pushvalue —
-        // a numeric string stays a string.
-        let mut best = args[0];
+        let Some(&first) = args.first() else {
+            return Err(VmError::RuntimeError("math.max: number expected, got no value".into()));
+        };
+        let mut best = first;
         for &v in &args[1..] {
-            let bv = num_value_arg(best, "math.max")?;
-            let vv = num_value_arg(v, "math.max")?;
-            if num_cmp(bv, vv).is_some_and(|o| o.is_lt()) { best = v; }
+            if value_lt(best, v)? { best = v; }
         }
         Ok(vec![best])
     });
     let v_math_min = vm.make_cfn_val(|args| {
-        if args.is_empty() { return Err(VmError::RuntimeError("math.min: at least one arg required".into())); }
-        num_value_arg(args[0], "math.min")?;
-        let mut best = args[0];
+        let Some(&first) = args.first() else {
+            return Err(VmError::RuntimeError("math.min: number expected, got no value".into()));
+        };
+        let mut best = first;
         for &v in &args[1..] {
-            let bv = num_value_arg(best, "math.min")?;
-            let vv = num_value_arg(v, "math.min")?;
-            if num_cmp(bv, vv).is_some_and(|o| o.is_gt()) { best = v; }
+            if value_lt(v, best)? { best = v; }
         }
         Ok(vec![best])
     });
@@ -81,7 +79,8 @@ pub(crate) fn open(vm: &mut Vm) {
         Ok(vec![float_to_int_or_float(f.trunc()), Value::float(f.fract())])
     });
     let v_math_type = vm.make_cfn_val(|args| {
-        let v = args.first().copied().unwrap_or(Value::nil());
+        let v = args.first().copied().ok_or_else(||
+            VmError::RuntimeError("math.type: bad argument #1 (value expected)".into()))?;
         if v.is_int_like() { return Ok(vec![alloc_string_val("integer")]); }
         if v.is_float() { return Ok(vec![alloc_string_val("float")]); }
         Ok(vec![Value::nil()])

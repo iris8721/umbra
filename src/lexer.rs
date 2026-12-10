@@ -457,11 +457,14 @@ impl<'src> Lexer<'src> {
             if is_float {
                 return parse_hex_float(&s).map(TokenKind::Float).map_err(|_| LexError::BadNumber(line));
             }
-            // Hex literals wrap modulo 2^64 like Lua's, so 0xFFFFFFFFFFFFFFFF
-            // is -1 rather than a malformed-number error.
-            return u64::from_str_radix(&s[2..], 16)
-                .map(|v| TokenKind::Int(v as i64))
-                .map_err(|_| LexError::BadNumber(line));
+            // Hex literals wrap modulo 2^64 like Lua's (any digit count), so
+            // 0xFFFFFFFFFFFFFFFF is -1 and 0x10000000000000000 is 0.
+            let digits = &s.as_bytes()[2..];
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
+                return Err(LexError::BadNumber(line));
+            }
+            let v = digits.iter().fold(0u64, |n, &b| (n << 4) | hex_digit(b).unwrap() as u64);
+            return Ok(TokenKind::Int(v as i64));
         }
         let mut is_float = first == b'.';
         while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) { self.advance(); }
