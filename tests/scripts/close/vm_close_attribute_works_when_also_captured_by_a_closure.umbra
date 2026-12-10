@@ -1,6 +1,3 @@
-@ Regression: a <close> local that's also captured as an upvalue
-@ holds a box (see Local::boxed), but emit_closes used to look up
-@ "close" directly on the box itself instead of unboxing first.
 let r <close> = { tag = "A", close = fn(self) { print("closed") } }
 let peek = fn() { return r.tag }
 print(peek())

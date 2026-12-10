@@ -40,8 +40,6 @@ fn too_many_registers_is_a_compile_error() {
 
 #[test]
 fn too_many_locals_is_compile_error_not_panic() {
-    // Regression: 256+ names in one declaration overflowed the u8
-    // register field and panicked instead of erroring.
     let names: Vec<String> = (1..=256).map(|i| format!("v{i}")).collect();
     let src = format!("let {} = 1", names.join(","));
     assert!(run_err(&src).contains("too many registers"));
@@ -53,8 +51,6 @@ fn too_many_locals_is_compile_error_not_panic() {
 
 #[test]
 fn oversized_table_constructor_is_compile_error() {
-    // Regression: SetList's batch operand is a u8; >255 batches of 50
-    // wrapped it to 0 and the VM panicked on (c - 1) * 50.
     let items: Vec<String> = (1..=12800).map(|i| i.to_string()).collect();
     let src = format!("let t = {{{}}}", items.join(","));
     assert!(run_err(&src).contains("table constructor too large"));
@@ -62,8 +58,6 @@ fn oversized_table_constructor_is_compile_error() {
 
 #[test]
 fn jump_past_sbx_range_is_compile_error() {
-    // Regression: an if-body longer than the signed 16-bit jump range
-    // silently truncated the offset and executed the block anyway.
     let body = "  x = x + 1\n".repeat(33000);
     let src = format!("var x = 0\nif x == 1 {{\n{body}}}\nprint(x)");
     assert!(run_err(&src).contains("jump out of range"));

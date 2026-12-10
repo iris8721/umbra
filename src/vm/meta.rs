@@ -22,8 +22,7 @@ impl Vm {
     }
 
     // __index resolution for a table whose own raw lookup of `key` already
-    // missed (the dispatch loop has done that probe; repeating it here was a
-    // measurable share of method-call cost).
+    // missed in the dispatch loop, so the probe isn't repeated.
     #[cold]
     #[inline(never)]
     pub(crate) fn index_miss(&mut self, tbl: Value, key: Value) -> VmResult<Value> {

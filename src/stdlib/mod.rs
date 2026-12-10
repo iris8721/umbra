@@ -20,9 +20,7 @@ pub(crate) mod table;
 pub(crate) mod utf8;
 
 // Strict integer argument for stdlib calls, matching Lua's luaL_checkinteger:
-// integral floats and numeric strings convert, anything else is an error
-// (int_from_val silently truncated non-integral floats and defaulted
-// non-numbers to 0).
+// integral floats and numeric strings convert, anything else is an error.
 fn int_arg(v: Value, who: &str) -> VmResult<i64> {
     let v = if let Some(s) = v.as_str() {
         match str_to_number(s) {

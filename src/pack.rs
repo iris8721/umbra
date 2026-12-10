@@ -453,10 +453,8 @@ mod prop_tests {
         (fmt, args)
     }
 
-    // Independent model of the packed layout: expected bytes for every item,
-    // with alignment padding computed from Lua's rules.
-    // None when the format must be rejected (an alignment that is not a
-    // power of two).
+    // Independent model of the packed layout with Lua's alignment rules;
+    // None when the format must be rejected (non-power-of-two alignment).
     fn model(items: &[Item]) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let mut little = true;

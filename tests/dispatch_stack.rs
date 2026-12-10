@@ -1,16 +1,10 @@
-// Guard for the threaded interpreter (src/vm/threaded.rs): every handler
-// must reach the next one through a sibling call (`jmp`). One that compiles
-// to a `call` instead leaves a native frame behind for each instruction it
-// runs, until the chain returns to run_inner, which only happens on a
-// fallback to the match loop or a GC/budget checkpoint. HOT runs 200k
-// iterations through the fast paths of every handler family (and the
-// out-of-line bodies that resume by tail call) without allocating or
-// falling back, so a lost tail call overflows the small stack. Its locals
-// avoid names nested functions use: those get boxed, and every NewCell
-// allocates. COLD covers the allocating and fallback paths, whose frequent
-// returns would hide a lost tail call; tools/asm_check.py checks those
-// handlers' machine code instead. Builds without threaded dispatch run both
-// scripts through the match loop.
+// Every threaded handler must reach the next through a sibling call; a lost
+// tail call leaves a native frame per instruction. HOT loops through every
+// handler family's fast path without allocating or falling back (its locals
+// avoid names nested functions capture, since NewCell allocates), so a lost
+// tail call overflows the small stack. COLD covers the allocating and
+// fallback paths, whose returns would hide one; tools/asm_check.py checks
+// those handlers' machine code instead.
 
 mod common;
 

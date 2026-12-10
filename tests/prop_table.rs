@@ -136,7 +136,6 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
     for (step, op) in ops.iter().enumerate() {
         match op {
             Op::Set(k, v) => {
-                // Open bug (nil_key_store_is_an_error): t[nil] = v is silently ignored.
                 if *k == K::Nil { continue; }
                 let r = h.call(SET, std::slice::from_ref(k), *v);
                 match norm(k) {

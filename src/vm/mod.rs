@@ -58,14 +58,12 @@ pub(crate) use error::*;
 pub(crate) use object::*;
 pub(crate) use ops::*;
 
-// Process-wide VM identities: per-Proto caches are tagged with the id of
-// the VM that filled them. An address would be reused by a later VM
-// allocated in the same place and hand it the dead VM's heap pointers.
+// Process-wide VM identities tagging per-Proto caches: an address could be
+// reused by a later VM and hand it the dead VM's heap pointers.
 static NEXT_VM_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 // Caps any single allocation a script can request (string.rep/format, table
-// range ops) — an allocator failure on an oversized request aborts the
-// process unconditionally and can't be caught, unlike a normal panic.
+// range ops): allocator failure aborts the process and can't be caught.
 pub(crate) const MAX_ALLOC_LEN: usize = 64 * 1024 * 1024;
 
 // Receives each `print` line and `io.write` chunk instead of stdout.
@@ -80,10 +78,9 @@ pub struct Frame {
     pub upvals_len: usize,
     pub varargs: Box<[Value]>,
     pub top: usize,
-    // The callee value, rooted for the GC. Normal calls leave it nil — the
-    // caller's register window already roots the function — but a tail call
-    // overwrites that window with the new arguments, so the reused frame
-    // must hold the closure itself or its upvalues could be collected.
+    // The callee value, rooted for the GC. Nil for normal calls (the caller's
+    // window roots the function); a tail call overwrites that window, so the
+    // reused frame must hold the closure itself.
     pub callable: Value,
     // Set when a tail call reused this frame: the traceback prints
     // "(...tail calls...)" for the frames it replaced.
@@ -131,9 +128,8 @@ pub struct Vm {
     pub bytes_lib: Value,
     // Unique id (never reused, unlike the VM's address) keying per-Proto caches.
     pub(crate) id: usize,
-    // Natives created while the stdlib is being opened are pinned (rooted
-    // for the VM's lifetime): stdlib functions may hold each other in Rust
-    // captures, which the collector can't see.
+    // Natives created while the stdlib opens are pinned: stdlib functions may
+    // hold each other in Rust captures, which the collector can't see.
     pub(crate) pin_natives: bool,
     pub(crate) pinned: Vec<Value>,
     // Coroutines currently resumed (innermost last): status running or
@@ -144,25 +140,20 @@ pub struct Vm {
     // Values the embedding host holds on its API stack; rooted like registers.
     pub host_stack: Vec<Value>,
     pub(crate) print_hook: Option<PrintHook>,
-    // Set after a caught panic; further execution is refused rather than risk
-    // UB from continuing on possibly-inconsistent GC/register/frame state.
+    // Set after a caught panic; further execution is refused.
     pub poisoned: bool,
     // Captured when an error is first enriched (frames still intact), so
     // debug.traceback can report it later even after the stack has unwound.
     pub last_traceback: Option<String>,
-    // Host-set instruction budget for bounding a runaway script; 0 = unlimited.
-    // Not script-settable — only the embedder (via the C API) controls this.
+    // Host-set step budget; 0 = unlimited.
     pub step_limit: u64,
     pub step_count: u64,
     pub loaded_modules: FxMap<String, Value>,
-    // Frame stacks parked by run_isolated while a nested isolated call
-    // (metamethod, pcall target, __gc) runs; their varargs must stay
-    // reachable to the collector.
+    // Frame stacks parked by run_isolated during a nested isolated call;
+    // their varargs stay rooted.
     pub(crate) saved_frames: Vec<Vec<Frame>>,
     // Registers marked to-be-closed by Op::Tbc, innermost last: (absolute
-    // register index, boxed flag). Op::TbcPop drops the newest mark on a
-    // normal scope exit; unwind_closes drains the rest when an error
-    // discards frames. Kept off Frame so the hot call path stays small.
+    // register index, boxed flag). Kept off Frame so the call path stays small.
     pub(crate) tbc: Vec<(usize, bool)>,
     pub(crate) coroutine_depth: usize,
     // "__index"/"__newindex", interned once (rooted in const_strings) so the
@@ -170,13 +161,11 @@ pub struct Vm {
     pub(crate) k_index: Value,
     pub(crate) k_newindex: Value,
     // Frame depth at which a Return ends run_inner (call_fresh); 0 = run
-    // until the frame stack empties. fresh_nres is the returning call's
-    // result count.
+    // until the frame stack empties.
     pub(crate) fresh_floor: usize,
     pub(crate) fresh_nres: usize,
-    // What getmetatable reports for strings: `{ __index = string }`. Strings
-    // index the library directly (the VM special-cases their method lookup);
-    // this table exists only to be returned, and is rooted here.
+    // What getmetatable reports for strings: `{ __index = string }`, rooted
+    // here (the VM special-cases string method lookup).
     pub(crate) string_meta: Value,
     // Index into host_stack where the running C function's arguments begin
     // (Lua-style frame base for the C API's stack indices).
@@ -186,8 +175,7 @@ pub struct Vm {
     // Modules whose chunk is currently running: a require that finds its
     // own name here is a cycle.
     pub(crate) require_loading: Vec<String>,
-    // math.random's splitmix64 state; per VM so scripts in different VMs
-    // (or a reseed in one) never affect each other's sequences.
+    // math.random's splitmix64 state, per VM.
     pub(crate) rng_state: u64,
     // An error raised inside the threaded handler chain, which returns
     // only a status code (see threaded.rs).
@@ -310,29 +298,19 @@ impl Vm {
         }
     }
 
-    // resume() swaps a coroutine's regs into self.regs for its run, so the live
-    // state at any moment is split between self.regs and every other coroutine's
-    // parked regs — missing the latter frees values a suspended coroutine still holds.
-    //
-    // Registers are rooted up to the deepest frame's extent; frame.top can
-    // reach past base + max_regs after a multi-value call or `...` spill,
-    // and those results are still live until the next instruction consumes
-    // them. Everything above that extent is dead and is cleared here (like
-    // Lua clearing the unused part of a thread's stack): a stale register
-    // that isn't scanned may point at an object this cycle frees, and a
-    // later, deeper frame layout (an isolated call's scratch gap, a parked
-    // coroutine stack, which is traced whole) would then hand the collector
-    // a dangling pointer.
+    // Live registers are split between self.regs and every parked coroutine
+    // stack. self.regs is rooted up to the deepest frame's extent (frame.top
+    // can pass base + max_regs after a multi-value call) and cleared above it:
+    // a stale unscanned register would later hand the collector a dangling
+    // pointer.
     pub(crate) fn gc_roots(&mut self) -> Vec<Value> {
         let reg_top = self.frames.iter().map(|f| {
             (f.base + f.proto().max_regs as usize).max(f.top)
         }).max().unwrap_or(0).min(self.regs.len());
         self.regs[reg_top..].fill(Value::nil());
         let mut roots: Vec<Value> = self.regs[..reg_top].to_vec();
-        // Varargs are copied out of the register window into the frame, so
-        // they need their own scan — nothing else references them. The
-        // callable is rooted for tail calls, which overwrite the caller's
-        // register window (and with it the only other reference).
+        // Varargs are copied out of the register window, so nothing else roots
+        // them; the callable is rooted for tail calls (see Frame).
         for f in self.frames.iter().chain(self.saved_frames.iter().flatten()) {
             roots.extend(f.varargs.iter().copied());
             roots.push(f.callable);
@@ -388,11 +366,9 @@ impl Vm {
         }
     }
 
-    // Runs the __gc callbacks the last completed cycle queued. A collection
-    // triggered from inside a finalizer (or any nested collect while
-    // finalizers are draining) must not drain the queue itself: that would
-    // recurse on the Rust stack without bound. The outermost caller drains
-    // iteratively instead.
+    // Runs the __gc callbacks the last completed cycle queued. A nested
+    // collect while finalizers drain leaves the queue to the outermost
+    // caller, which drains iteratively instead of recursing.
     pub(crate) fn run_pending_finalizers(&mut self) {
         if !self.gc.running_finalizers.is_empty() { return; }
         let batch = std::mem::take(&mut self.gc.pending_finalizers);
@@ -418,10 +394,9 @@ impl Vm {
         self.gc_full_cycle();
     }
 
-    // Chunks run in an isolated frame, so a host calling back into the VM
-    // from inside a registered function can't collide with the running
-    // script. The Proto is owned here for the VM's lifetime so raw closure
-    // pointers into it stay valid after the caller's source/AST is gone.
+    // Chunks run in an isolated frame, so a host calling back in from a
+    // registered function can't collide with the running script. The Proto
+    // is owned for the VM's lifetime, since closures point into it.
     pub(crate) fn exec_owned(&mut self, proto: Proto) -> VmResult<Vec<Value>> {
         let boxed = Box::new(proto);
         let ptr: *const Proto = &*boxed;
@@ -473,10 +448,9 @@ impl Vm {
         self.make_native_closure(Vec::new(), move |vm, _, args| f(vm, args))
     }
 
-    // A native closure: `f(vm, upvals, args)`. Values the function needs to
-    // keep belong in `upvals` (traced by the collector), never in `f`'s own
-    // captures. The result is collectable like any other function, so it
-    // must be stored somewhere reachable before the next collection.
+    // A native closure: `f(vm, upvals, args)`. Values it keeps belong in
+    // `upvals` (traced), never in `f`'s captures. Store the result somewhere
+    // reachable before the next collection.
     pub(crate) fn make_native_closure(&mut self, upvals: Vec<Value>, f: impl Fn(&mut Vm, &[Value], &[Value]) -> VmResult<Vec<Value>> + 'static) -> Value {
         let ptr = self.gc.new_obj(NativeFn {
             gc: crate::gc::GcHeader::new(crate::gc::GcKind::Native),
@@ -518,11 +492,9 @@ impl Vm {
     }
 }
 
-// The dispatch loop is textually part of this module rather than a child
-// module: rustc splits codegen units along module lines, and run_inner's
-// machine code depends on sharing one with the Vm core it calls into (GC
-// checkpoints, make_int). As a separate module
-// the for-loop, call and table benchmarks ran 5-30% slower.
+// The dispatch loop is textually part of this module so it shares a codegen
+// unit with the Vm core it calls into (GC checkpoints, make_int); as a
+// separate module the loop benchmarks ran 5-30% slower.
 include!("interp.rs");
 // Tail-call threaded dispatch over the same instruction set; the match
 // loop stays as its fallback for everything off the fast paths.

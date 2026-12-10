@@ -1,5 +1,3 @@
-@ The exact case flagged during implementation: with @ as the comment
-@ token, -- unambiguously means decrement, not "start of comment".
 var i = 5
 i--
 print(i)

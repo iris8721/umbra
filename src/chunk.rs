@@ -88,15 +88,12 @@ pub enum Op {
     TbcPop,
 
     // Immediate forms: C is a signed 8-bit integer literal, not an RK
-    // operand. The metamethod fallback still sees the literal as a regular
-    // int value, so behavior matches the generic op exactly.
+    // operand; metamethods see it as a regular int.
     AddI,
     SubI,
 
     // Compare-and-jump with an 8-bit immediate: A is the jump sense, B the
-    // register, C the literal. GtI/GeI compare imm against R[B] (the
-    // operands of the source-level `x > k` / `k < x` are already swapped by
-    // the compiler, matching how Gt/Ge reuse Lt/Le).
+    // register, C the literal. GtI/GeI compare imm against R[B].
     LtI,
     LeI,
     GtI,
@@ -200,10 +197,7 @@ pub struct UpvalDesc {
 }
 
 // Debug info for naming locals in error messages and tracebacks: the
-// register a local occupies and the half-open pc range [start_pc, end_pc)
-// over which that register holds it. `boxed` marks locals captured by a
-// nested closure — their register holds a 1-element cell, so the value
-// itself lives behind a GetTable with key 1.
+// register a local occupies over the half-open pc range [start_pc, end_pc).
 #[derive(Debug, Clone)]
 pub struct LocVar {
     pub name: String,
@@ -232,9 +226,8 @@ pub struct Proto {
     pub locvars: Vec<LocVar>,
     pub lines: Vec<u32>,
     // Per-const GetGlobal cache, parallel to `consts`: (owner VM, globals
-    // generation, cached value bits). Filled lazily by the VM; a globals
-    // write bumps the generation and invalidates every entry. Sized to
-    // consts.len() at compile time; empty for hand-built protos.
+    // generation, cached value bits). A globals write bumps the generation,
+    // invalidating every entry. Empty for hand-built protos.
     pub global_cache: Vec<Cell<(usize, u64, u64)>>,
     // Two hash-slot hints per instruction (GetField/SetField/SelfOp inline
     // caches; SelfOp's second is for the metatable's __index table). Sized

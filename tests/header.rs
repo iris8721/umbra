@@ -128,7 +128,7 @@ typedef enum {
         ("umbra_gc_livecount", "size_t umbra_gc_livecount(const umbra_State *U);"),
     ];
 
-    // Blank lines group the decls the way the old hand-written header did.
+    // Blank lines group related declarations.
     const BREAK_BEFORE: &[&str] = &[
         "umbra_gettop", "umbra_pushnil", "umbra_type", "umbra_tonumber",
         "umbra_getglobal", "umbra_dostring", "umbra_register", "umbra_gc_collect",

@@ -119,8 +119,8 @@ pub(crate) fn open(vm: &mut Vm) {
         Err(VmError::RuntimeError(s))
     });
 
-    // Test-only hook to exercise the panic-catching path in call_value_isolated
-    // without needing a real bug; never registered in a non-test build.
+    // Test-only hook for the panic-catching path in call_value_isolated;
+    // never registered outside tests.
     #[cfg(test)]
     vm.set_global_cfn("__debug_panic", |_, _| {
         panic!("__debug_panic: deliberate test panic");
@@ -282,14 +282,10 @@ pub(crate) fn open(vm: &mut Vm) {
                     vm.make_int(f as i64),
                 _ => key,
             };
-            // Resume by position instead of rescanning: an int key inside
-            // the array part continues at that index (even if the slot was
-            // cleared since: Lua allows clearing fields mid-traversal);
-            // anything else is in the hash, so the array part is done and
-            // the scan continues after the key's slot. A deleted hash key
-            // is found through its tombstone; a never-present key resumes
-            // where it would have sat, which is strictly more useful than
-            // Lua's "invalid key" error.
+            // Resume by position instead of rescanning: an int key inside the
+            // array part continues at that index (cleared slots included),
+            // anything else after the key's hash slot, found through its
+            // tombstone if deleted or where it would sit if never present.
             let mut ai = 0usize;
             let mut hi = 0usize;
             if !key.is_nil() {
@@ -526,8 +522,8 @@ mod tests {
 
     #[test]
     fn api_pcall_catches_panic_in_native_function_directly() {
-        // Exercises api.rs's own call_value()/umbra_pcall catch_unwind, independent
-        // of vm.rs's — this path never goes through call_value_isolated at all.
+        // Exercises api.rs's own catch_unwind, which never goes through
+        // call_value_isolated.
         use std::ffi::CString;
         let U = api::umbra_newstate();
         let name = CString::new("__debug_panic").unwrap();

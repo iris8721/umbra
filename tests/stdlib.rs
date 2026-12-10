@@ -1,6 +1,3 @@
-// Regression tests for standard-library bugs: each script used to crash,
-// hang, corrupt memory or return a wrong result.
-
 mod common;
 
 fn run(src: &str) -> Vec<String> {

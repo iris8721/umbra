@@ -148,7 +148,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-// Inverse of civil_from_days (Howard Hinnant's days_from_civil).
 // Inverse of civil_from_days (Howard Hinnant's days_from_civil). Out-of-range
 // months/days normalize like mktime: month 13 rolls into the next year, day 0
 // is the last day of the previous month.
@@ -174,11 +173,9 @@ fn civil_fields(epoch_secs: i64) -> (i64, u32, u32, u32, u32) {
     (year, month, day, yday, wday)
 }
 
-// strftime over the proleptic Gregorian calendar in UTC (Umbra has no
-// timezone database; os.date's '!' prefix is accepted but changes nothing).
-// Specifiers follow Lua's C99 list, including the E/O modifier characters
-// which are no-ops in the C locale. Unknown specifiers are an error, like
-// Lua's checkoption.
+// strftime over the proleptic Gregorian calendar in UTC (no timezone
+// database; '!' changes nothing). Specifiers follow Lua's C99 list; E/O
+// modifiers are no-ops in the C locale, unknown specifiers an error.
 pub(crate) fn format_civil_time(epoch_secs: i64, fmt: &str) -> Result<String, VmError> {
     const WDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June",

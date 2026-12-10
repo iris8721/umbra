@@ -57,11 +57,9 @@ pub(crate) fn fx_str_hash_bytes(b: &[u8]) -> u64 {
 // long strings by concatenation never pays for hashing them.
 const EAGER_HASH_LEN: usize = 40;
 
-// One allocation per string: the header is followed inline by `len` bytes
-// of valid UTF-8 and a NUL. The NUL makes as_c_ptr() safe to hand to a C
-// host expecting a NUL-terminated string. `hash` is the FxHash of the
-// bytes (0 until first needed for long strings), so table-key hashing is
-// O(1) after the first use.
+// One allocation per string: the header, `len` bytes of UTF-8 and a NUL, so
+// as_c_ptr() is a valid C string. `hash` (0 until needed for long strings)
+// makes table-key hashing O(1) after the first use.
 #[repr(C)] // gc must stay first: the GC reads the header through the object pointer.
 pub struct RtString {
     pub gc: crate::gc::GcHeader,
@@ -109,9 +107,7 @@ pub(crate) fn string_alloc_size(len: usize) -> usize {
 }
 
 // Builds an unregistered string of `len` bytes in `pool` (null: the global
-// allocator), with `fill` writing the payload — callers that assemble a
-// string (concat, rep, interpolation) write straight into it. The caller
-// guarantees the bytes are valid UTF-8.
+// allocator), `fill` writing the payload, which the caller keeps valid UTF-8.
 pub(crate) fn new_string_in(pool: *mut crate::pool::Pool, len: usize, fill: impl FnOnce(&mut [u8])) -> *mut u8 {
     let p = crate::pool::alloc_in(pool, string_alloc_size(len));
     // SAFETY: `p` is a fresh block of string_alloc_size(len) bytes; the payload follows the header.
@@ -140,9 +136,8 @@ pub struct RtBytes {
     pub data: Box<[u8]>,
 }
 
-// Heap cell for a local captured by a closure: the local's register and
-// every capturing closure's upvalue slot hold the same cell, so writes from
-// any of them are shared.
+// Heap cell for a captured local, shared by its register and every
+// capturing closure's upvalue slot.
 #[repr(C)] // gc must stay first: the GC reads the header through the object pointer.
 pub struct UpCell {
     pub gc: crate::gc::GcHeader,
@@ -165,10 +160,9 @@ pub struct Table {
     pub metatable: Option<*mut Table>,
 }
 
-// Str carries the interned string's pointer, not an owned String: lookups
-// hash the precomputed RtString::hash and compare contents only on a probe
-// hit, so a string-keyed raw_get no longer allocates or rehashes bytes.
-// Keys keep their strings alive via propagate_table marking.
+// Str carries the interned string's pointer: lookups hash the precomputed
+// RtString::hash and compare contents only on a probe hit. Keys keep their
+// strings alive via propagate_table marking.
 #[derive(Debug, Clone)]
 pub enum TableKey {
     Int(i64),
@@ -257,11 +251,9 @@ pub struct KeyMap {
 
 pub(crate) type Slot = (u64, TableKey, Value);
 
-// The slot array, allocated from the owning VM's pool (null: the global
-// allocator — the globals table and tables built outside a VM), or inline:
-// a small presized table's slots live in the same pool block as the Table
-// itself (see Gc::new_table_sized), are freed with it, and are simply
-// abandoned if the map outgrows them. Derefs to a slice of all `cap` slots.
+// The slot array, from the owning VM's pool (null: the global allocator),
+// or inline in the Table's own pool block (see Gc::new_table_sized), freed
+// with it and abandoned if the map outgrows it. Derefs to all `cap` slots.
 pub(crate) struct SlotBuf {
     ptr: *mut Slot,
     cap: usize,
@@ -400,9 +392,8 @@ impl KeyMap {
         }
     }
 
-    // The hinted slot alone, no probe: its index when it holds string key
-    // `k`. (The threaded handlers stop here so their fast paths make no
-    // calls; the probe continues in a separate cold function.)
+    // The hinted slot alone, no probe, so the threaded fast paths make no
+    // calls: its index when it holds string key `k`.
     #[inline(always)]
     fn str_at_hint(&self, k: *mut u8, hint: &Cell<u32>) -> Option<usize> {
         let i = hint.get() as usize;
@@ -429,9 +420,8 @@ impl KeyMap {
         }
     }
 
-    // Inline-cache lookup for a string key: try the slot this instruction
-    // hit last time (same key pointer), else probe and remember the slot.
-    // Hints are only ever hints — a stale one just costs the full probe.
+    // Inline-cache lookup for a string key: try the slot this instruction hit
+    // last time, else probe and remember the slot. A stale hint costs a probe.
     #[inline(always)]
     #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub fn get_str_hinted(&self, k: *mut u8, hint: &Cell<u32>) -> Option<Value> {
@@ -452,11 +442,9 @@ impl KeyMap {
         if s.0 > 1 { hint.set(idx as u32); Some(&mut s.2) } else { None }
     }
 
-    // Slot index where the probe for `k` stops: the key's own slot on a hit,
-    // the tombstone it left if it was removed, or the first empty slot on a
-    // miss. next() uses it to resume iteration without rescanning the whole
-    // map; stopping at the tombstone is what lets a traversal continue past
-    // a field cleared under it.
+    // Slot index where the probe for `k` stops: its own slot on a hit, the
+    // tombstone it left if removed, or the first empty slot on a miss. next()
+    // resumes from it, which lets a traversal continue past a cleared field.
     #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub(crate) fn probe_slot(&self, k: &TableKey) -> Option<usize> {
         if self.slots.is_empty() { return None; }
@@ -536,9 +524,8 @@ impl KeyMap {
         }
     }
 
-    // Store of a non-nil value under a string key with an inline-cache
-    // hint: overwrite the hinted slot when it holds the key, else one
-    // insert probe (which also finds an existing key) and remember its slot.
+    // Store of a non-nil value under a string key with an inline-cache hint:
+    // overwrite the hinted slot when it holds the key, else insert and remember.
     #[inline(always)]
     #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub(crate) fn set_str_hinted(&mut self, k: *mut u8, v: Value, hint: &Cell<u32>) {
@@ -560,10 +547,8 @@ impl KeyMap {
             if slot.0 > 1 {
                 if let TableKey::Str(p) = slot.1 && p == k { slot.2 = v; return true; }
             } else if slot.0 == 0 && fits {
-                // A fresh table filled like the last one this instruction
-                // saw: an empty hinted slot that is the key's home slot
-                // means the key is absent and lands right there. (Only with
-                // the key's hash cached: computing it is a call.)
+                // An empty hinted slot that is the key's home slot means the
+                // key is absent (a fresh table filled like the last one).
                 let Some(sh) = key_str(k).cached_hash() else { return false };
                 let h = Self::mix(sh);
                 if (h as usize >> 2) & (cap - 1) == i {
@@ -667,10 +652,9 @@ impl Table {
     // a script-level store must report as "table index is nil/NaN".
     #[inline(always)]
     pub fn try_set(&mut self, key: Value, val: Value, gc: &mut Gc) -> bool {
-        // Incremental-GC write barrier: a black table has already been
-        // scanned this cycle, so storing a white key/value into it would
-        // leave a live object for the sweep to free. One predictable branch
-        // when idle — registered objects are white between cycles.
+        // Incremental-GC write barrier: a white key/value stored into a black
+        // (already scanned) table must be marked. One predictable branch when
+        // idle, since registered objects are white between cycles.
         if self.gc.color == GcColor::Black && (val.maybe_gc() || key.maybe_gc()) {
             gc.barrier_store(key, val);
         }
@@ -705,10 +689,8 @@ impl Table {
             } else {
                 self.array[idx] = val;
             }
-            // Integer keys stored past the end (an out-of-order fill) move
-            // into the array once its last slot is filled, so `#t` stays a
-            // border and every array-range key lives in the array. Plain
-            // appends to a table without a hash part skip this.
+            // Integer keys stored past the end move into the array once its
+            // last slot is filled, so `#t` stays a border.
             if self.hash.len > 0 && idx + 1 == self.array.len() && !val.is_nil() {
                 loop {
                     let k = TableKey::Int(self.array.len() as i64 + 1);
@@ -797,9 +779,8 @@ heap_obj! {
 }
 
 // Typed views of the object a value points at; None for values of another
-// kind. The references are valid while the value stays reachable and are
-// used transiently (see "Heap access" in crate::vm): their lifetime is not
-// tied to anything, since a Value is a plain bit pattern.
+// kind. The unbounded references are used transiently (see "Heap access" in
+// crate::vm).
 impl Value {
     #[inline(always)]
     pub(crate) fn obj<'a, T: HeapObj>(self) -> Option<&'a T> {

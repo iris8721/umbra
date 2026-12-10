@@ -66,10 +66,8 @@ pub struct Parser<'src> {
     ternary_depth: u32,
 }
 
-// Lua 5.4 stops at ~200 C-stack levels; our recursive-descent frames are
-// fatter, so 100 keeps deeply nested sources a clean parse error instead of
-// a stack overflow in the parser, the compiler's recursive walks, or AST
-// drop — even on a 2 MiB thread stack.
+// Nesting limit, below Lua's ~200 C levels since these frames are fatter;
+// see DESIGN.md ("Recursion limits").
 pub(crate) const MAX_DEPTH: u32 = 100;
 // Lua has no limit on operator chains; this one only keeps the AST's
 // recursive drop well inside a 2 MiB stack.
@@ -292,11 +290,9 @@ impl<'src> Parser<'src> {
                 let body = self.parse_braced_block()?;
                 Ok(Stmt::Do { body })
             }
-            // A statement can't start with a table constructor (a bare table
-            // is never a statement), so a leading '{' is rejected outright
-            // rather than guessed at; nested blocks are spelled `do { ... }`.
-            // The braces are still parsed as a block so recovery resumes
-            // after them.
+            // A bare table is never a statement, so a leading '{' is rejected
+            // (nested blocks are `do { ... }`); the braces still parse as a
+            // block so recovery resumes after them.
             TokenKind::LBrace => {
                 self.record(ParseError::Expected {
                     what: "statement ('{' cannot start a statement; use 'do { ... }' for a nested block)",
@@ -472,9 +468,7 @@ impl<'src> Parser<'src> {
         self.advance()?;
         let name = self.parse_funcname()?;
         let mut body = self.parse_funcbody()?;
-        // fn Table:method(...) implicitly receives the receiver as `self`,
-        // matching how obj:method(...) call sites already pass it as the
-        // first argument.
+        // fn Table:method(...) receives the receiver as an implicit `self`.
         if name.method.is_some() {
             body.params.insert(0, "self".to_string());
         }
@@ -744,11 +738,9 @@ impl<'src> Parser<'src> {
         }
     }
 
-    // Builds "a${expr}b" into Expr::Interp["a", expr, "b"]: every part is
-    // stringified with tostring semantics (so "${true}", "${none}" and
-    // __tostring work), compiled to Op::Interp. Each ${...} is parsed as its
-    // own isolated expression whose lexer starts at the snippet's real
-    // line; errors also name the snippet's column.
+    // Builds "a${expr}b" into Expr::Interp["a", expr, "b"], each part
+    // stringified with tostring semantics. Each ${...} is parsed in isolation
+    // from the snippet's real line; errors also name its column.
     fn build_interp_expr(&mut self, parts: Vec<InterpPart>, line: u32) -> PResult<Expr> {
         let mut out = Vec::new();
         for part in parts {

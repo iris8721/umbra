@@ -1,6 +1,3 @@
-@ The actual parser bug found while implementing this: a bare expression
-@ statement is normally only valid at the tail of a block (implicit
-@ return); ++/-- needed the same Stmt-wrapping treatment as Call/MethodCall.
 var i = 0
 i++
 i++

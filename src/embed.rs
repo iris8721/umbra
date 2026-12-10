@@ -170,11 +170,9 @@ fn to_scripts(vm: &Vm, vals: Vec<Value>) -> Vec<ScriptValue> {
     vals.into_iter().map(|v| to_script(vm, v)).collect()
 }
 
-// Strings are interned like the C API's umbra_pushstring, so equal host
-// strings are one object: a key the host cleared mid-traversal is then found
-// by next() through its tombstone, which compares by identity. A
-// fresh string is unrooted: callers store or root the result before the VM
-// can run a collection.
+// Strings are interned like umbra_pushstring's, so a key the host cleared
+// mid-traversal is still found by next() through its tombstone (an identity
+// compare). The fresh string is unrooted until the caller stores or roots it.
 fn from_script(vm: &mut Vm, v: &ScriptValue) -> Result<Value, Error> {
     Ok(match v {
         ScriptValue::Nil => Value::nil(),

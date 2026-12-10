@@ -12,8 +12,7 @@ use umbra::api;
 
 #[test]
 fn api_step_limit_bounds_a_runaway_script() {
-    // A real infinite loop: if the budget check were broken, this test
-    // would hang the whole test binary rather than fail cleanly.
+    // An infinite loop: only the step budget ends it.
     use std::ffi::CString;
     let U = api::umbra_newstate();
     api!(umbra_set_step_limit(U, 1000));
@@ -36,13 +35,11 @@ fn api_step_limit_zero_means_unlimited() {
 
 #[test]
 fn api_max_objects_bounds_unbounded_allocation() {
-    // A real infinite allocation loop: if the ceiling check were broken,
-    // this would hang/exhaust memory rather than fail cleanly.
+    // An unbounded allocation loop: only the ceiling ends it.
     use std::ffi::CString;
     let U = api::umbra_newstate();
     api!(umbra_set_max_objects(U, 500));
-    // Each new table is kept reachable via `arr`, so these are genuinely
-    // live, not garbage the collector could just reclaim each cycle.
+    // Kept reachable via `arr`, so every table is live.
     let src = CString::new(
         "let arr = {}
             var i = 0
@@ -103,8 +100,7 @@ fn api_dostring_and_pcall() {
 
 #[test]
 fn api_tostring_is_nul_terminated_for_c_hosts() {
-    // Read via CStr::from_ptr (tostring), exactly how a real C host would,
-    // rather than through any length umbra already knows internally.
+    // Read via CStr::from_ptr (tostring), as a C host would.
     use std::ffi::CString;
 
     let U = api::umbra_newstate();

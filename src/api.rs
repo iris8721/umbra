@@ -10,11 +10,9 @@ use crate::vm::{Vm, VmError, VmResult};
 use crate::value::Value;
 
 /// An interpreter state for the C API (`umbra_State` in umbra.h).
-// The host's value stack and C-call frame base live on the Vm
-// (vm.host_stack, vm.api_base) so the collector sees the stack as a root.
-// Transparent over the Vm: a registered C function receives a state pointer
-// derived from the `&mut Vm` its native wrapper was handed, so re-entering
-// the API from it reborrows that borrow instead of aliasing it.
+// The value stack and C-call frame base live on the Vm, so the collector
+// roots them. Transparent over the Vm: a C function's state pointer
+// reborrows its native wrapper's `&mut Vm` instead of aliasing it.
 #[repr(transparent)]
 pub struct UmbraState {
     vm: Vm,
@@ -117,10 +115,7 @@ impl UmbraState {
     }
 }
 
-// The state behind an API function's `U` argument. Every API function
-// requires `U` to be a live state from umbra_newstate (or the one a
-// registered C function receives), used from one thread at a time, so the
-// reference is valid for the call.
+// The state behind an API function's `U` argument (contract: module docs).
 macro_rules! state {
     (mut $U:ident) => {
         // SAFETY: the API function's contract, as above.
@@ -336,10 +331,8 @@ pub unsafe extern "C" fn umbra_toboolean(U: *const UmbraState, idx: c_int) -> c_
     c_int::from(state!(U).get(idx).is_truthy())
 }
 
-// Safety: the returned pointer aliases the interned string's heap allocation
-// and stays valid while the value is on the API stack (or otherwise reachable).
-// RtString's trailing NUL makes this safe as a C string, modulo the usual
-// caveat that an embedded NUL in the Umbra string itself would truncate it.
+// The pointer aliases the interned string (NUL-terminated) and stays valid
+// while the value is reachable; an embedded NUL truncates it.
 /// Value at idx as a C string, or NULL if it isn't a string.
 ///
 /// # Safety
@@ -536,9 +529,8 @@ pub unsafe extern "C" fn umbra_gc_livecount(U: *const UmbraState) -> usize {
 
 /// Register f as a global callable; f gets a fresh frame with args at 1..n
 /// and returns the number of results pushed (negative = error).
-// The wrapper gives f its own frame: args are pushed above api_base, and
-// whatever f leaves on the stack beyond its declared results is discarded.
-// A returned count larger than what f actually pushed is clamped to the frame.
+// f gets its own frame above api_base; anything it leaves beyond its
+// declared results is discarded, and an overlarge count is clamped.
 ///
 /// # Safety
 /// `U` must be a live state from umbra_newstate (or the one a registered C function receives), used from one thread at a time.

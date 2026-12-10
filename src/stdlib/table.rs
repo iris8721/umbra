@@ -76,12 +76,9 @@ pub(crate) fn open(vm: &mut Vm) {
         }
         Ok(vec![vm.alloc_str(&parts.join(&sep))])
     });
-    // Sorts a working copy of the array part. The copy is mirrored onto the
-    // VM's host stack so every element stays rooted while the comparator runs
-    // (it may clear the table and trigger collections), and the write-back
-    // goes through the GC barrier. A comparator that breaks the ordering
-    // contract makes the std sort panic; that is caught and reported as a
-    // script error.
+    // Sorts a working copy of the array part, mirrored onto the host stack so
+    // every element stays rooted while the comparator runs; the write-back
+    // takes the barrier. A std sort panic on a bad comparator becomes a script error.
     let v_tbl_sort = vm.make_cfn_val(|vm, args| {
         let t = args.first().copied().unwrap_or(Value::nil());
         if !t.is_table() { return Err(VmError::RuntimeError("table.sort: table expected".into())); }

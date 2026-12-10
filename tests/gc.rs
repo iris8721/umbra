@@ -15,11 +15,8 @@ use umbra::{Umbra, api};
 
 #[test]
 fn gc_auto_triggers_inside_a_call_free_tight_loop() {
-    // The GC/step-limit checks live in run_inner's fast (inner) dispatch
-    // loop, which handles simple instructions (arithmetic, table ops, Jmp)
-    // without ever returning to the outer loop unless a threshold is hit —
-    // a pure allocation loop with no function calls must still trigger
-    // automatic collection, not just calls/coroutine-resume boundaries.
+    // A pure allocation loop with no calls must still trigger automatic
+    // collection.
     use std::ffi::CString;
     let U = api::umbra_newstate();
     let src = CString::new(
@@ -65,9 +62,8 @@ fn gc_tracks_and_frees_stdlib_computed_strings() {
     let U = api::umbra_newstate();
     let src = CString::new(r#"x = ("hello"):upper()"#).unwrap();
 
-    // Warm-up: interns any string constants ("hello", method-name lookup key)
-    // so the cache-hit path doesn't add to livecount on the next identical call —
-    // isolating what's left is purely the upper() result's own allocation.
+    // Warm-up interns the string constants, so the measured call allocates
+    // only upper()'s result.
     assert_eq!(api!(umbra_dostring(U, src.as_ptr())), 0);
     let before = api!(umbra_gc_livecount(U));
     assert_eq!(api!(umbra_dostring(U, src.as_ptr())), 0);
@@ -225,9 +221,8 @@ fn gc_dead_coroutines_release_their_registers() {
 
 #[test]
 fn gc_temporaries_in_call_arguments_are_roots() {
-    // Argument registers beyond the last alloc_reg'd slot were not
-    // counted in max_regs, so a collection between LoadK and Call could
-    // free a string that was about to be passed.
+    // Argument registers must count toward max_regs, or a collection between
+    // LoadK and Call frees a string about to be passed.
     let mut vm = Umbra::new();
     vm.set_gc_threshold(1);
     vm.eval(r#"fn f(a, b, c, d, e) { return a .. b .. c .. d .. e }
@@ -289,12 +284,10 @@ print(n)").unwrap();
 fn gc_finalizers_queued_during_a_drain_run_on_later_collects() {
     let (mut vm, log) = logging_vm();
     vm.set_gc_threshold(4);
-    // Each finalizer drops four more finalizable tables into a weak-key
-    // table and allocates past the threshold, forcing nested collections
-    // mid-drain. Those collections must not recurse into the finalizer
-    // drain; the queued finalizers run on subsequent collects instead.
-    // (mt/wt are globals: a `let mt = {__gc = ...}` local is not in scope
-    // inside its own initializer, so the closure would see global `mt`.)
+    // Each finalizer queues more finalizable tables and allocates past the
+    // threshold, forcing nested collections mid-drain; those must not recurse
+    // into the drain. (mt/wt are globals: a local isn't in scope inside its
+    // own initializer.)
     vm.eval(r#"depth = 0
 made = 0
 wt = setmetatable({}, { __mode = "k" })

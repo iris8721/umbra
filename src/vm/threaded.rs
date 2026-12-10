@@ -1,30 +1,8 @@
 // Tail-call threaded dispatch. Included into vm/mod.rs when build.rs sets
-// cfg(umbra_threaded): optimized x86_64 builds.
-//
-// Every opcode has a handler with one signature, ending in
-// `return THANDLERS[next op](..)`, which LLVM compiles to a sibling call —
-// an indirect `jmp` — so each instruction dispatches straight to the next
-// one's handler with the interpreter state (vm, ip, register window,
-// instruction, proto) in argument registers. Handlers implement the match
-// loop's fast paths only. Anything else stores the pc in the frame and
-// returns a status to run_inner, which runs that one instruction through
-// the match loop (run_loop::<true>) and re-enters the handlers; the op
-// bodies the match loop itself keeps out of line (op_concat, op_call_other,
-// ...) are called directly instead, followed by the same checkpoint work.
-//
-// What keeps the chain from growing the native stack (tests/dispatch_stack.rs
-// catches a regression; tools/asm_check.py checks the machine code):
-// - sysv64 rather than the Win64 Rust ABI: six integer argument registers,
-//   so five arguments still allow a sibling call. "-unwind", because plain
-//   sysv64 wraps every call that may unwind in an abort landing pad, which
-//   forces a frame on the fast path; panics must reach the embedding API.
-// - Handlers never pass the address of one of their own locals to a call
-//   (a by-reference key, a Result returned through memory): an escaping
-//   alloca stops LLVM from marking the dispatch call `tail`. Out-of-line
-//   helpers take and return scalars; errors are parked in vm.th_err.
-// - Any call in a handler costs it a prologue, so hot handlers make none:
-//   work that must call out continues in a separate handler-shaped
-//   function (mostly #[cold]) reached by a direct tail call.
+// cfg(umbra_threaded): optimized x86_64 builds. Handlers cover the match
+// loop's fast paths and hand everything else back to run_inner; the rules
+// that keep the chain off the native stack are in DESIGN.md ("Threaded
+// dispatch by tail call").
 
 macro_rules! th {
     ($(#[$m:meta])* fn $name:ident($vm:ident, $ip:ident, $base:ident, $i:ident, $proto:ident) $body:block) => {
@@ -231,10 +209,8 @@ unsafe fn tconst(vm: &Vm, proto: *const Proto, idx: usize) -> Option<Value> {
     }
 }
 
-// A field op's key — GetField/SetField/SelfOp keys are always constant
-// strings — and the executing instruction's first field-cache slot
-// (SelfOp's second is the next one). None until this VM has interned the
-// key, or for a hand-built proto without caches.
+// A field op's constant-string key and the instruction's first field-cache
+// slot (SelfOp's second is the next one); None until this VM interned the key.
 /// # Safety
 /// `proto` must be a live proto, `ip` point just past a field instruction
 /// in its code and `k` be that instruction's constant index.
@@ -597,8 +573,7 @@ th! { fn t_setfield(vm, ip, base, i, proto) {
     let vv = trk!(vm, ip, base, proto, ic(i));
     if let Some(t) = tv.table_mut() && !vv.is_nil() {
         // Constant keys are rooted: only the value may need a barrier.
-        // Overwrite of the field in the hinted slot (with or without a
-        // metatable: __newindex never sees present keys).
+        // __newindex never sees present keys, metatable or not.
         if (t.gc.color != GcColor::Black || !vv.maybe_gc())
             && let Some((ks, h)) = tfield(vm, proto, ip, ib(i))
             && let Some(slot) = t.hash.get_str_at_hint_mut(ks, h)
@@ -609,10 +584,9 @@ th! { fn t_setfield(vm, ip, base, i, proto) {
     }
     tslow!(t_setfield_add, vm, ip, base, i, proto)
 } }
-// Past the hinted overwrite: a new key into a metatable-less table (a
-// constructor filling a fresh table lands in the hinted slot), or one
-// probe; with a metatable, only an existing field. Not cold: the
-// constructor case is hot.
+// Past the hinted overwrite: a new key into a metatable-less table, or one
+// probe; with a metatable, only an existing field. Not cold: constructors
+// filling fresh tables come here.
 th! { #[inline(never)] fn t_setfield_add(vm, ip, base, i, proto) {
     let tv = treg!(base, ia(i));
     let vv = trk!(vm, ip, base, proto, ic(i));
@@ -1075,9 +1049,8 @@ static THANDLERS: [Th; 256] = {
 };
 
 impl Vm {
-    // The handler chain runs until it bails, checkpoints, finishes or
-    // errors; a bail or checkpoint runs one instruction through the match
-    // loop and re-enters the chain.
+    // A bail or checkpoint runs one instruction through the match loop and
+    // re-enters the chain.
     pub fn run_inner(&mut self) -> VmResult<()> {
         self.run_head()?;
         loop {

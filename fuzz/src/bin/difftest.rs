@@ -176,7 +176,7 @@ fn main() {
     let jobs: usize = get("--jobs").map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |s| s.parse().unwrap());
     let do_reduce = !args.iter().any(|a| a == "--no-reduce");
     let mut cfg = Config::differential();
-    // Also generate the constructs that hit open bugs (see Config::avoid_known).
+    // Also generate the known divergences (see Config::avoid_known).
     cfg.avoid_known = !args.iter().any(|a| a == "--with-known");
     let cfg = cfg;
 

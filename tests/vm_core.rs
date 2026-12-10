@@ -1,7 +1,3 @@
-// Regression tests for VM-core fixes: call protocol, recursion limits, table
-// keys, NaN, bitwise metamethods, GC safety of natives/coroutines, <close>
-// on return, string interpolation, coroutine status.
-
 mod common;
 
 use umbra::Umbra;
@@ -26,7 +22,7 @@ fn run_vm(src: &'static str, check: impl FnOnce(&mut Umbra) + Send + 'static) {
     })
 }
 
-// ---- 1. missing arguments ------------------------------------------------
+// ---- missing arguments ---------------------------------------------------
 
 #[test]
 fn missing_arguments_are_none_not_stale_registers() {
@@ -52,7 +48,7 @@ print(coroutine.resume(co))
                      "true\tnil\tnil", "true\tnil\tnil"]);
 }
 
-// ---- 2. recursion limits -------------------------------------------------
+// ---- recursion limits ----------------------------------------------------
 
 #[test]
 fn deep_recursion_and_reentry_are_catchable() {
@@ -94,7 +90,7 @@ print("alive", pcall(fn(n) { return n * 2 }, 21))
     assert_eq!(out[1], "alive\ttrue\t42");
 }
 
-// ---- 3. __call tail calls --------------------------------------------------
+// ---- __call tail calls ---------------------------------------------------
 
 #[test]
 fn call_metamethod_tail_call_reuses_the_frame() {
@@ -111,7 +107,7 @@ print(via(300000))
     assert_eq!(out, ["1000000", "6", "300000"]);
 }
 
-// ---- 4. float keys ----------------------------------------------------------
+// ---- float keys ----------------------------------------------------------
 
 #[test]
 fn integral_float_keys_are_integer_keys() {
@@ -137,7 +133,7 @@ print(w[2^53], w[1 << 53])
     assert_eq!(out, ["10\t20\t10", "99\t3\t99", "pairs\t3", "float\tintsecond\t1\t1", "big\tbig"]);
 }
 
-// ---- 5. many arguments --------------------------------------------------------
+// ---- many arguments ------------------------------------------------------
 
 #[test]
 fn calls_pass_more_than_255_arguments() {
@@ -159,7 +155,7 @@ print(tail(), select('#', table.unpack(T, 1, 1000)), #{table.unpack(T, 1, 1000)}
     assert_eq!(out, ["300\t300\t300\t300\t300", "1000\t1000\t1000\t1000\t1000", "1\t2", "1000\t1000\t1000"]);
 }
 
-// ---- 6. bitwise and other metamethods -------------------------------------
+// ---- bitwise and other metamethods ---------------------------------------
 
 #[test]
 fn bitwise_and_arith_metamethods_dispatch() {
@@ -186,7 +182,7 @@ print(pcall(fn() { return {} & 1 }))
     assert!(out[4].starts_with("false") && out[4].contains("bitwise operation on a table value"), "{}", out[4]);
 }
 
-// ---- 7. NaN -------------------------------------------------------------------
+// ---- NaN -----------------------------------------------------------------
 
 #[test]
 fn nan_is_a_real_float() {
@@ -210,7 +206,7 @@ print(n, nan + 1 != nan + 1, math.max(1, 2))
     assert_eq!(out[5], "0\ttrue\t2");
 }
 
-// ---- 8. GC memory safety ----------------------------------------------------
+// ---- GC memory safety ----------------------------------------------------
 
 #[test]
 fn host_pcall_roots_arguments_of_native_callee() {
@@ -293,7 +289,7 @@ F = fn(x) { return x * 2 + 1 }
     });
 }
 
-// ---- 9. natives and coroutines are collectable -------------------------------
+// ---- natives and coroutines are collectable ------------------------------
 
 #[test]
 fn unreachable_suspended_coroutines_are_freed() {
@@ -338,7 +334,7 @@ fn spawn() {
     });
 }
 
-// ---- 10. <close> on return, interpolation ----------------------------------
+// ---- <close> on return, interpolation ------------------------------------
 
 #[test]
 fn return_call_with_close_returns_every_value_then_closes() {
@@ -384,7 +380,7 @@ print(pcall(fn() { return "${setmetatable({}, {__tostring = fn() { error("ts", 0
     assert_eq!(out, ["v=true false nil OBJ 1.5 9.2233720368548e+18 7", "OBJ\tax1yb", "false\tts"]);
 }
 
-// ---- 12. coroutine status ----------------------------------------------------
+// ---- coroutine status ----------------------------------------------------
 
 #[test]
 fn resumer_coroutine_status_is_normal() {

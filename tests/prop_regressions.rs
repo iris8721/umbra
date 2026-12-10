@@ -1,8 +1,4 @@
-//! Regression tests for bugs found by the property tests, the fuzzers and
-//! the Lua differential tester (see fuzz/README in the main README's Tests
-//! section). Expected values are Lua 5.4's. Tests for bugs whose fix lives
-//! in a file outside the fuzzing harness are `#[ignore]`d until fixed; run
-//! them with `cargo test --test prop_regressions -- --include-ignored`.
+//! Lua 5.4 conformance edge cases; expected values are Lua 5.4's.
 
 mod common;
 
@@ -133,8 +129,8 @@ print(n)",
 
 #[test]
 fn length_is_a_border_after_out_of_order_fill() {
-    // Keys past the array's end used to stay in the hash part forever, so
-    // #t stopped at the array and table.insert overwrote t[2].
+    // Keys past the array's end move into it once it reaches them, so #t is
+    // a border and table.insert appends.
     assert_output(
         "let t = {}
 for i = 5, 1, -1 { t[i] = i }
@@ -188,7 +184,6 @@ print(left)",
 
 #[test]
 fn lex_error_inside_table_in_ternary_branch_does_not_panic() {
-    // Found by the `compile` fuzzer.
     for src in ["x = a ? {1, \"unterminated", "x = a ? {1; 0x} : 2", "x = a ? {[1] = 2, \"\\q\"} : b"] {
         assert!(matches!(umbra::check(src), Err(umbra::Error::Syntax(_))), "{src}");
     }
@@ -196,7 +191,6 @@ fn lex_error_inside_table_in_ternary_branch_does_not_panic() {
 
 #[test]
 fn float_step_makes_the_loop_float() {
-    // Found by the differential tester.
     assert_output(
         "for i = 1, 2, 0.5 { print(i, math.type(i)) }",
         &["1.0\tfloat", "1.5\tfloat", "2.0\tfloat"],
@@ -205,7 +199,6 @@ fn float_step_makes_the_loop_float() {
 
 #[test]
 fn integer_loop_with_infinite_limit_stops_at_the_integer_range() {
-    // Found by the differential tester.
     assert_output(
         "var n = 0
 for i = math.maxinteger - 1, math.huge { n = n + 1 if n > 5 { break } }
@@ -222,7 +215,6 @@ print(n)",
 
 #[test]
 fn string_sub_and_find_optional_arguments() {
-    // Found by the differential tester.
     let out = capture(
         "print(pcall(string.sub, \"abc\"))
 print(pcall(string.sub, \"abc\", none, 2))
@@ -234,7 +226,6 @@ print(pcall(string.find, \"abc\", \"b\", none))",
 
 #[test]
 fn missing_required_arguments_are_errors() {
-    // Found by the differential tester (math.type of a call returning nothing).
     for call in ["type()", "math.type()", "rawequal(1)", "setmetatable({})"] {
         let out = capture(&format!("print(pcall(fn() {{ return {call} }}))"));
         assert!(out[0].starts_with("false"), "{call}: {out:?}");
@@ -243,7 +234,6 @@ fn missing_required_arguments_are_errors() {
 
 #[test]
 fn math_max_compares_like_less_than() {
-    // Found by the differential tester.
     let out = capture(
         "print(pcall(math.max, 3, \"12\"))
 print(math.max(\"a\", \"b\"), math.min(\"a\", \"b\"))",
@@ -267,8 +257,7 @@ print(next(t))",
 
 #[test]
 fn long_left_associative_chains_do_not_use_nesting_depth() {
-    // Lua accepts arbitrarily long chains; 300 terms used to hit the
-    // 100-level nesting limit.
+    // Lua accepts arbitrarily long chains; they don't count as nesting.
     for (op, want) in [("+", "300"), (" - ", "-298"), (" and ", "1"), (" or ", "1")] {
         let src = format!("let a = 1\nprint(a{})", format!("{op}a").repeat(299));
         assert_output(&src, &[want]);

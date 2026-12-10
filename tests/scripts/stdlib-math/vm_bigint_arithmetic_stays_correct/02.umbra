@@ -1,2 +1,2 @@
-@ wrapping_mul overflow past i64::MAX wraps to i64::MIN, same convention Add/Sub already use.
+@ Multiplication overflow past i64::MAX wraps to i64::MIN.
 print(4611686018427387904 * 2)

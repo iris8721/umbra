@@ -36,7 +36,7 @@ pub enum GcPhase { Pause, Propagate, Atomic, Sweep }
 #[inline(always)]
 fn is_white(c: GcColor) -> bool { matches!(c, GcColor::WhiteA | GcColor::WhiteB) }
 
-// Every heap object starts with this header (the structs in vm.rs are
+// Every heap object starts with this header (the object structs are
 // repr(C) with `gc` first, so the object pointer IS the header pointer).
 // Marking reads color/kind through the value pointer itself — no side-table
 // lookup — and the sweep walks the intrusive `next` list.
@@ -58,9 +58,7 @@ pub struct GcHeader {
 
 impl GcHeader {
     // Black until registered: an object allocated without a Vm is never
-    // linked into the list, and Black keeps is_white_value/mark_value
-    // treating it as live — the same "not tracked, not collectable" the old
-    // map gave.
+    // linked into the list, and Black keeps the marker treating it as live.
     pub fn new(kind: GcKind) -> Self {
         GcHeader { color: GcColor::Black, kind, finalized: false, extra: 0, fin_idx: u32::MAX, next: std::ptr::null_mut() }
     }
@@ -81,9 +79,8 @@ pub struct Gc {
     count:       usize,
     gray_list:   Vec<usize>,
     // Allocations since the last cycle started; a cycle is due once this
-    // reaches threshold or 2x the live count at the end of the previous
-    // cycle (Lua's default 200% pause). 1.5x measured slower on
-    // allocation-heavy loops for a modest peak-heap saving.
+    // reaches threshold or 2x the live count the previous cycle left (Lua's
+    // default 200% pause).
     alloc_count: usize,
     live_after_collect: usize,
     // Same pacing in bytes: a few huge allocations (multi-KB strings, wide
@@ -111,11 +108,8 @@ pub struct Gc {
     // live_bytes_after_collect when the sweep finishes.
     live_bytes:  usize,
     // Weak tables marked this cycle, with the (weak keys, weak values) mode
-    // they were traversed under; their entry cleanup is deferred to the
-    // atomic step (Lua's grayagain) since liveness isn't final until then.
-    // The mode is snapshotted at traversal: __mode can change before the
-    // atomic step, and cleaning under the new mode would keep entries that
-    // were never marked.
+    // snapshotted at traversal. Cleanup waits for the atomic step, when
+    // liveness is final; a __mode changed since must not keep unmarked entries.
     weak_tables: Vec<(usize, bool, bool)>,
     // Coroutines traversed during propagation. Their stacks change without
     // a write barrier (resume swaps registers in and out), so the atomic
@@ -144,14 +138,11 @@ pub struct Gc {
     max_step_work: usize,
     cycle_work: usize,
     last_cycle_work: usize,
-    // Step count at which the dispatch loop's next checkpoint must return
-    // to its head: 0 once a GC step is due (set by allocation or a step),
-    // else the host's step budget (u64::MAX when unlimited). The loop head
-    // re-derives it, so a checkpoint is one increment and one compare.
+    // Step count at which the next checkpoint returns to the loop head: 0 once
+    // a GC step is due, else the host's step budget (u64::MAX: unlimited).
     pub check_at: u64,
-    // This VM's allocator for GC objects (see pool.rs). Boxed and held as a
-    // raw pointer so its address is stable while the VM moves: tables keep
-    // it for their slot arrays.
+    // This VM's allocator (see pool.rs), boxed so its address stays stable
+    // while the VM moves: tables keep it for their slot arrays.
     pool: *mut crate::pool::Pool,
 }
 
@@ -228,10 +219,8 @@ impl Gc {
         self.new_table_sized(0, 0)
     }
 
-    // A table presized for `narr` array items and `nhash` keys (the
-    // constructor's field counts), so filling it never regrows. A small
-    // hash part (up to INLINE_SLOTS slots) lives inline after the Table in
-    // the same pool block: one allocation, one free, one cache region.
+    // A table presized for the constructor's `narr` items and `nhash` keys.
+    // A small hash part (up to INLINE_SLOTS) lives inline in the same block.
     #[inline(always)]
     #[expect(clippy::cast_possible_truncation, reason = "cap is at most INLINE_SLOTS on this path (checked above)")]
     pub(crate) fn new_table_sized(&mut self, narr: usize, nhash: usize) -> *mut u8 {
@@ -280,9 +269,8 @@ impl Gc {
         self.new_string_with(bytes.len(), |d| d.copy_from_slice(bytes))
     }
 
-    // The allocation functions already filled in the header's kind; this
-    // links the object into the heap list, whitens it for the current cycle,
-    // and accounts for it. Only pool-allocated objects may be registered:
+    // Links an allocated object into the heap list, whitens it for the
+    // current cycle and accounts for it. Only pool-allocated objects qualify:
     // the sweep frees them back to the pool.
     #[inline(always)]
     pub(crate) fn register(&mut self, ptr: *mut u8) {
@@ -373,17 +361,14 @@ impl Gc {
 
     fn start_cycle(&mut self, roots: Vec<Value>) {
         debug_assert_eq!(self.phase, GcPhase::Pause);
-        // Empty between cycles (the barrier only marks while a cycle is
-        // marking); cleared defensively.
+        // Empty between cycles; cleared defensively.
         self.gray_list.clear();
         self.weak_tables.clear();
         self.grayagain.clear();
         self.cycle_work = 0;
         self.phase = GcPhase::Propagate;
-        // The trigger counts allocations since the last cycle STARTED, not
-        // since it ended: resetting here keeps the inter-cycle gap at the
-        // same 2x-live the stop-the-world collector had, instead of adding
-        // a full gap on top of whatever the in-flight cycle already spanned.
+        // The trigger counts allocations since the last cycle started, so the
+        // in-flight cycle's span doesn't add to the inter-cycle gap.
         self.alloc_count = 0;
         self.alloc_bytes = 0;
         for v in roots { self.mark_value(v); }
@@ -421,11 +406,9 @@ impl Gc {
         self.mark_ephemerons();
 
         // Unreachable tables with a __gc metatable are resurrected for one
-        // more cycle: marking the table reaches its metatable and the
-        // finalizer through normal propagation, so __gc(table) can run after
-        // this sweep. An object is finalized at most once. Must happen here,
-        // before the sweep starts freeing — resurrecting an object whose
-        // children were already freed would mark through dangling pointers.
+        // more cycle so __gc can run after this sweep (at most once per
+        // object). This must precede the sweep, or resurrection would mark
+        // through freed children.
         {
             let mut resurrected = false;
             for i in 0..self.fin_cands.len() {
@@ -488,14 +471,10 @@ impl Gc {
     }
 
     // Free dead_white objects until the budget is spent; survivors flip to
-    // cur_white so the next cycle needs no reset pass. Always examines at
-    // least one object. The cursor is the last kept object, so a freed head
-    // just moves head forward and prepended newborns are visited in stride.
+    // cur_white. The cursor is the last kept object, so prepended newborns
+    // are visited in stride.
     fn sweep_step(&mut self, budget: usize) -> usize {
         let mut done = 0usize;
-        // The cursor lives in a local for the batch (written back below);
-        // each object's size is computed once for both the work budget and
-        // the survivors' live-byte total.
         let mut prev = self.sweep_prev;
         let dead = self.dead_white;
         let white = self.cur_white;
@@ -660,16 +639,11 @@ impl Gc {
         object_bytes(ptr, h.kind)
     }
 
-    // Forward write barrier: storing a white value where the collector may
-    // already have scanned past it (a black table, a closure's upvalue
-    // array, the globals table) marks the value now instead of letting the
-    // sweep free a live object. Cheap when idle: callers gate this behind a
-    // single color check, and it early-outs unless a cycle is
-    // actually marking. During the sweep it does nothing: every value a
-    // program can store then is live (a survivor or a newborn of the
-    // current white), and marking would leave objects gray/black past the
-    // sweep cursor — never traversed next cycle, so their children could
-    // be freed under them.
+    // Forward write barrier: a white value stored where the collector may
+    // already have scanned (a black table, a closure's upvalues, the globals)
+    // is marked now. Callers gate it behind one color check. During the sweep
+    // it does nothing: every storable value is then live, and marking would
+    // leave objects black past the sweep cursor.
     #[inline(always)]
     fn marking(&self) -> bool {
         matches!(self.phase, GcPhase::Propagate | GcPhase::Atomic)
@@ -682,10 +656,8 @@ impl Gc {
         }
     }
 
-    // Slow path for Table::raw_set's barrier: the table is known black, so
-    // both the stored value and a heap-allocated key need marking. Keys
-    // matter too — a white string key in a black table would dangle after
-    // the sweep just like a white value would.
+    // Slow path for Table::raw_set's barrier: the table is black, so the value
+    // and a heap key both need marking (a white key would dangle too).
     #[cold]
     #[inline(never)]
     pub(crate) fn barrier_store(&mut self, key: Value, val: Value) {
@@ -695,9 +667,7 @@ impl Gc {
     }
 
     // A table that just got a metatable with __gc becomes a finalizer
-    // candidate for every future cycle until it's freed. Like Lua, __gc is
-    // only noticed when the metatable is attached — adding the field to an
-    // already-installed metatable doesn't make the table finalizable.
+    // candidate until freed. Like Lua, __gc is only noticed at attach time.
     #[expect(clippy::cast_possible_truncation, reason = "the finalizer candidate list is bounded by the object count limit, below u32::MAX")]
     pub(crate) fn add_fin_candidate(&mut self, t: Value) {
         let h = &mut t.table_mut().unwrap().gc;
@@ -823,10 +793,8 @@ fn table_block_size(inline: u8) -> usize {
     std::mem::size_of::<crate::vm::Table>() + inline as usize * std::mem::size_of::<crate::vm::Slot>()
 }
 
-// Heap bytes an object holds, for the byte-paced collection trigger: the
-// owned buffers (string payload, table array + hash slots, closure upvalue
-// vec) plus the struct itself. Capacities, not lengths — the pacing question
-// is how much memory is outstanding, not how full each buffer is.
+// Heap bytes an object holds, for the byte-paced trigger: owned buffers by
+// capacity, not length, plus the struct itself.
 fn object_bytes(ptr: usize, kind: GcKind) -> usize {
     use crate::vm::{Coroutine, GcBigInt, LuaClosure, NativeFn, RtBytes, RtString, UpCell};
     let p = ptr as *mut u8;

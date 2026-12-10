@@ -26,10 +26,8 @@ impl Vm {
         }
     }
 
-    // First-touch path for a string constant; interned constants are rooted
-    // for the VM's lifetime (const_strings): a borrowed Proto (exec) can
-    // outlive a collection, and a collected-then-reused address would
-    // resurrect the cache pointing at an unrelated string.
+    // First-touch path for a string constant. Interned constants stay rooted
+    // (const_strings): a reused address would make the cache point elsewhere.
     #[cold]
     pub(crate) fn intern_const_str(&mut self, sc: &StrConst) -> Value {
         let v = self.intern(&sc.s);
@@ -89,22 +87,15 @@ impl Vm {
             if ONE && stepped { return Ok(false); }
             let mut frame = self.top_frame();
             let mut proto = frame.proto();
-            // The pc lives in a local; it is stored to frame.pc at every
-            // fetch (store-only, never reloaded) so error naming, tracebacks
-            // and yields always see the current instruction, and before any
-            // checkpoint re-enters 'outer.
+            // The pc lives in a local, stored to frame.pc at every fetch so
+            // error naming, tracebacks and yields see the current instruction.
             let mut pc = frame.pc;
-            // Cached pointer to this frame's register window (regs + base):
-            // self.regs only moves on resize, and every path that can resize
-            // refreshes it before continuing. One pointer instead of a
-            // base index plus the regs pointer keeps the dispatch loop's
-            // live state small enough to stay in registers.
+            // Cached pointer to this frame's register window; every path that
+            // can resize self.regs refreshes it before continuing.
             let mut rb = self.regs.as_mut_ptr().wrapping_add(frame.base);
 
-            // Register and constant indices come from the compiler's own
-            // bytecode (register allocation is bounded by max_regs, which
-            // push_frame sizes the window for), so indexing is unchecked —
-            // the bounds checks were a measurable slice of dispatch cost.
+            // Indexing is unchecked: the bounds checks were a measurable slice
+            // of dispatch cost.
             macro_rules! R {
                 // SAFETY: register operands are below the proto's max_regs,
                 // and push_frame sized `regs` to hold base + max_regs.
@@ -125,10 +116,8 @@ impl Vm {
                     rb = self.regs.as_mut_ptr().wrapping_add(frame.base);
                 }
             }
-            // Out-of-line result of a metamethod or other call that may
-            // move the registers or swap frames: the destination index is
-            // taken while `frame` is still valid, the store goes through
-            // self.regs, and the loop re-enters 'outer to refresh.
+            // Result of a call that may move the registers or swap frames:
+            // store through self.regs, then re-enter 'outer to refresh.
             macro_rules! store_slow {
                 ($dst:expr, $e:expr) => {{
                     let at = frame.base + $dst;
@@ -137,12 +126,8 @@ impl Vm {
                     continue 'outer;
                 }}
             }
-            // GC/budget checkpoint. Only needed where a loop can spin
-            // (backward jumps, calls, returns) or a GC object was just
-            // created — checking every instruction was pure dispatch cost.
-            // The host's step budget counts these checkpoints, not
-            // individual instructions: every unbounded loop or recursion
-            // passes through one, so a runaway script still stops.
+            // GC/budget checkpoint, only where a loop can spin (backward jumps,
+            // calls, returns) or a GC object was just created; see DESIGN.md.
             macro_rules! ck {
                 () => {
                     self.step_count += 1;
@@ -162,17 +147,14 @@ impl Vm {
                     } else if bv.is_float() && cv.is_float() {
                         R!($dst) = Value::float($float_op(f64::from_bits(bv.raw_bits()), f64::from_bits(cv.raw_bits())));
                     } else {
-                        // Mixed int/float, boxed ints, metamethods and
-                        // errors: out of line, re-entering 'outer since a
-                        // metamethod can move the registers.
+                        // Everything else goes out of line (a metamethod can
+                        // move the registers).
                         store_slow!($dst, self.arith_slow(bv, cv, $int_op, $float_op, $mm_name, proto, pc - 1, $b, $c)?);
                     }
                 }}
             }
-            // Bitwise ops: integers (inline or boxed) take the fast path;
-            // integral floats, metamethods and errors go out of line, and
-            // since a metamethod can move the registers, that path stores
-            // through self.regs and re-enters 'outer.
+            // Bitwise ops: integers take the fast path; integral floats,
+            // metamethods and errors go out of line and re-enter 'outer.
             macro_rules! bit_op {
                 ($dst:expr, $bv:expr, $cv:expr, $rb:expr, $rc:expr, $op:expr, $mm_name:expr) => {{
                     let bv = $bv;
@@ -185,17 +167,13 @@ impl Vm {
                     }
                 }}
             }
-            // The instruction at `pc`, unchecked: every compiled Proto ends in
-            // Return and jump targets stay inside the code, so `pc` never
-            // runs past it.
             macro_rules! code_at {
-                // SAFETY: the compiler keeps `pc` inside the code (see above).
+                // SAFETY: every Proto ends in Return and jump targets stay inside
+                // the code, so `pc` never runs past it.
                 ($pc:expr) => { unsafe { *proto.code.get_unchecked($pc) } }
             }
             // The compiler always emits a Jmp right after a conditional op;
-            // consume it inline so a compare+branch costs one dispatch.
-            // A backward target is a loop edge, so it checkpoints like a
-            // real Jmp.
+            // consume it inline. A backward target checkpoints like a real Jmp.
             macro_rules! fused_jmp {
                 ($taken:expr) => {{
                     let j = code_at!(pc);
@@ -232,10 +210,8 @@ impl Vm {
                     let kv = $kv;
                     let vv = $vv;
                     if let Some(t) = tv.table_mut() {
-                        // Overwrite of an existing string-keyed field in a
-                        // table with a metatable: one probe, no __newindex
-                        // check (present keys skip it). Plain tables go
-                        // straight to raw_set, itself a single probe.
+                        // Overwrite of an existing string-keyed field: one probe,
+                        // and present keys skip the __newindex check.
                         let slot = if t.metatable.is_some() && kv.is_string() && !vv.is_nil() {
                             t.hash.get_mut(&TableKey::Str(kv.as_string().unwrap()))
                         } else { None };
@@ -272,8 +248,6 @@ impl Vm {
                 let bx  = move || ibx(instr);
                 let sbx = move || isbx(instr);
 
-                // Op is #[repr(u8)] with contiguous variants 0..=Op::LAST and the
-                // compiler only emits valid opcodes, so decode unchecked.
                 debug_assert!(iop(instr) <= Op::LAST as u8);
                 // SAFETY: Op is #[repr(u8)] with contiguous variants 0..=Op::LAST,
                 // and the compiler emits only valid opcodes.
@@ -292,10 +266,8 @@ impl Vm {
 
                     Op::Add  => arith_op!(a(), b(), c(), |x: i64, y: i64| -> VmResult<i64> { Ok(x.wrapping_add(y)) }, |x: f64, y: f64| x + y, "__add"),
                     Op::Sub  => arith_op!(a(), b(), c(), |x: i64, y: i64| -> VmResult<i64> { Ok(x.wrapping_sub(y)) }, |x: f64, y: f64| x - y, "__sub"),
-                    // Immediate arith: C is a signed literal, not an RK
-                    // operand — the int fast path skips the const resolve.
-                    // The metamethod/error path behaves exactly like the
-                    // generic op with the literal as the second operand.
+                    // Immediate arith: C is a signed literal, not an RK operand.
+                    // The metamethod path sees the literal as the second operand.
                     Op::AddI => {
                         let bv = R!(b());
                         let k = ici(instr);
@@ -385,9 +357,7 @@ impl Vm {
                         continue 'outer;
                     }
                     // String interpolation: R[A] = tostring(R[B]) .. ... ..
-                    // tostring(R[C]), Lua tostring semantics per operand
-                    // (strings as-is, numbers formatted, __tostring honored,
-                    // none/booleans by name), built in one buffer.
+                    // tostring(R[C]) with Lua tostring semantics, in one buffer.
                     Op::Interp => {
                         let base = frame.base;
                         store_slow!(a(), self.interp_concat(base + b(), base + c())?);
@@ -446,10 +416,8 @@ impl Vm {
                     }
 
                     // Immediate compares: R[B] against a signed literal (C).
-                    // GtI/GeI evaluate `imm < R[B]` / `imm <= R[B]` — the
-                    // compiler already swapped the source operands, so the
-                    // metamethod path sees the same argument order the
-                    // generic Lt/Le would.
+                    // GtI/GeI evaluate `imm < R[B]` / `imm <= R[B]`, so the
+                    // metamethod path sees the generic Lt/Le argument order.
                     Op::LtI => {
                         let bv = R!(b());
                         let k = ici(instr);
@@ -513,10 +481,8 @@ impl Vm {
                     Op::EqI => {
                         let bv = R!(b());
                         let k = ici(instr);
-                        // An integer literal never takes __eq (both sides
-                        // must be tables or userdata); inline ints are
-                        // canonical, so only a float can equal it with
-                        // different bits.
+                        // An integer literal never takes __eq, and inline ints
+                        // are canonical: only a float can equal it with other bits.
                         let eq = bv.raw_bits() == Value::int(k).raw_bits()
                             || (bv.is_float() && f64::from_bits(bv.raw_bits()) == k as f64);
                         fused_jmp!(eq == (a() != 0));
@@ -663,9 +629,8 @@ impl Vm {
                         let nv = if b() == 0 { frame.top.saturating_sub(base + a()) } else { b() - 1 };
                         let expected = frame.expected_results;
                         self.frames.pop();
-                        // The frame was pushed at (call site A) + 1, so results land
-                        // back on the calling instruction's A register. Source and
-                        // destination overlap (dst < src), so move in place.
+                        // Results land back on the call's A register (frame base
+                        // - 1); the ranges overlap with dst < src, so move in place.
                         self.place_results_from(base - 1, base + a(), nv, expected);
                         refresh!();
                         ck!();
@@ -674,11 +639,8 @@ impl Vm {
 
                     Op::ForPrep => {
                         // Integer loop (inline-int start and step, numeric
-                        // limit): precompute the iteration count like Lua
-                        // 5.4's forprep. R[A+1] then holds the remaining
-                        // count (for_count_val) and R[A] the current index;
-                        // the body is entered directly with R[A+3] = start,
-                        // or skipped past the ForLoop when the range is empty.
+                        // limit): precompute the iteration count like Lua 5.4's
+                        // forprep. R[A+1] holds the remaining count, R[A] the index.
                         let (iv, sv) = (R!(a()), R!(a() + 2));
                         if iv.is_int() && sv.is_int() && sv.as_int() != Some(0) && R!(a() + 1).is_number() {
                             match for_prep_count(iv.as_int().unwrap(), R!(a() + 1), sv.as_int().unwrap()) {
@@ -763,11 +725,9 @@ impl Vm {
                     Op::SetUpval => {
                         if let Some(slot) = frame.upval(b()) {
                             let v = R!(a());
-                            // Write barrier: the owning closure may already be
-                            // black this cycle. upvals_ptr borrows the closure's
-                            // Vec, so the owner isn't reachable from here —
-                            // mark the value unconditionally when a cycle is
-                            // live (over-marking only costs retention).
+                            // Write barrier: the owning closure may be black, and
+                            // it isn't reachable from here, so mark the value
+                            // whenever a cycle is live (over-marking only retains).
                             if v.maybe_gc() { self.gc.barrier_val(v); }
                             *slot = v;
                         }
@@ -778,11 +738,8 @@ impl Vm {
                         continue 'outer;
                     }
 
-                    // A captured local's register holds its cell from the
-                    // declaration on (NewCell); a register that somehow
-                    // doesn't is read and written as a plain value rather
-                    // than dereferenced. Upvalue slots are bounds-checked
-                    // like GetUpval's.
+                    // A captured local's register holds its cell from NewCell on;
+                    // a register that doesn't is used as a plain value.
                     Op::NewCell => {
                         let v = R!(a());
                         let ptr = self.gc.new_obj(UpCell { gc: crate::gc::GcHeader::new(crate::gc::GcKind::Cell), v });
@@ -834,17 +791,15 @@ impl Vm {
             && let Some(f) = self.frames.last_mut() { f.top = at + nr; }
     }
 
-    // Same contract as place_results, but the results already sit in the
-    // register window at `src..src+nr` (a returning frame's values), so they
-    // move in place instead of round-tripping through a Vec.
+    // place_results for results already in the register window at
+    // `src..src+nr`: they move in place instead of through a Vec.
     #[inline(always)]
     pub(crate) fn place_results_from(&mut self, at: usize, src: usize, nr: usize, expected: u8) {
         let fill = if expected == 255 { nr } else { expected as usize };
         if at + fill > self.regs.len() { self.regs.resize(at + fill + 64, Value::nil()); }
         let n = nr.min(fill);
-        // dst < src always (results land one slot below the callee's base),
-        // so a forward copy is safe; a plain loop beats memmove's call
-        // overhead for the 0-2 results most returns carry.
+        // dst < src, so a forward copy is safe; a plain loop beats memmove's
+        // call for the usual 0-2 results.
         if src != at {
             for i in 0..n { self.regs[at + i] = self.regs[src + i]; }
         }
@@ -855,11 +810,8 @@ impl Vm {
 }
 
 // Out-of-line instruction bodies: everything but the fast paths. The
-// dispatch loop calls these and re-enters 'outer, which re-derives its
-// cached frame state, so none of that state is live across the call —
-// the smaller the loop's own code, the more of its state LLVM keeps in
-// registers. Each reads the executing frame from self.frames (frame.pc is
-// already past the instruction).
+// dispatch loop re-enters 'outer after each, so none of its cached state is
+// live across the call and the loop's own code stays small.
 impl Vm {
     #[inline(always)]
     fn top_frame(&mut self) -> &'static mut Frame {
@@ -1000,10 +952,8 @@ impl Vm {
             return Ok(());
         }
         if fn_val.is_table() {
-            // __call: the handler takes the function slot and the table
-            // becomes its first argument, so the handler runs as an
-            // ordinary frame (a script handler's own `return self(...)` is
-            // a real tail call, no Rust recursion).
+            // __call: the handler takes the function slot and the table becomes
+            // its first argument, so the handler runs as an ordinary frame.
             let Some(n) = self.unwrap_call_mm(func, nargs)? else {
                 return Err(VmError::RuntimeError(format!("attempt to call a table value{}",
                     varinfo(proto, pc - 1, a))));
@@ -1024,11 +974,9 @@ impl Vm {
             fn_val.type_name(), varinfo(proto, pc - 1, a))))
     }
 
-    // `return f(...)`: the callee takes over this frame — args move down to
-    // base, pc/proto/upvals swap, and the original caller's expected_results
-    // stays in force. The compiler only emits it when no <close> mark is
-    // pending in this frame, so nothing here needs unwinding. Ok(true):
-    // run_inner must return (a native tail call ended a call_fresh run).
+    // `return f(...)`: the callee takes over this frame and the original
+    // caller's expected_results stays in force. Never emitted with a <close>
+    // mark pending. Ok(true): a native tail call ended a call_fresh run.
     #[inline(never)]
     fn op_tailcall(&mut self, instr: u32) -> VmResult<bool> {
         let frame = self.top_frame();
@@ -1123,12 +1071,9 @@ impl Vm {
         Ok(false)
     }
 
-    // ForPrep past the inline-int fast path, Lua 5.4 rules: integer start
-    // and step make an integer loop whose remaining count (a wrapping u64,
-    // possibly boxed) sits in R[A+1]; anything else is a float loop with
-    // all three values converted. Like Lua, the float entry test is
-    // `not (limit < init)`, so a NaN limit still runs the body once. Sets
-    // frame.pc to the body or past the loop.
+    // ForPrep past the inline-int fast path, Lua 5.4 rules: an integer loop
+    // keeps its remaining count (a wrapping u64) in R[A+1]; a float loop
+    // converts all three values and, like Lua, runs once for a NaN limit.
     #[inline(never)]
     #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "operands decode from compiler-validated bytecode: counts fit in u8 and jumps stay in the code")]
     fn op_forprep(&mut self, instr: u32) -> VmResult<()> {

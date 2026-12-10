@@ -37,10 +37,8 @@ pub const CANON_NAN: u64 = 0x7FF0_0000_0000_0001;
 const QUIET_NAN: u64 = 0x7FF8_0000_0000_0000;
 
 // The tag is 4 bits: the sign bit (63) sits above the low 3 bits at 50..48.
-// Sign-set tags (8..15) are the original kinds; sign-clear tags (0..7) are
-// positive-NaN-space kinds: Bytes, and Cell — the heap cell holding a local
-// captured by a closure. A cell only ever sits in the captured local's
-// register or a closure's upvalue list, never in a script-visible value.
+// Sign-clear tags (0..7) hold Bytes and Cell, the heap cell of a captured
+// local, which never appears in a script-visible value.
 const TAG_BYTES:     u64 = 0;
 const TAG_CELL:      u64 = 1;
 const TAG_INT:       u64 = 8;
@@ -53,7 +51,7 @@ const TAG_CLOSURE:   u64 = 14;
 const TAG_BIGINT:    u64 = 15;
 
 // The 48-bit payload can't hold every i64: values outside this range are
-// heap-boxed as a plain `Box<i64>` (see Value::bigint) instead of truncated.
+// heap-boxed (see Vm::make_int) instead of truncated.
 pub const INLINE_INT_MIN: i64 = -(1i64 << 47);
 pub const INLINE_INT_MAX: i64 = (1i64 << 47) - 1;
 
@@ -76,9 +74,8 @@ impl Value {
     }
 
     /// Inline integer: only valid for INLINE_INT_MIN..=INLINE_INT_MAX (the
-    /// 48-bit payload). Crate-internal on purpose: an arbitrary i64 must go
-    /// through Vm::make_int (or make_int_via_current_vm), which heap-boxes
-    /// values outside the inline range instead of truncating them.
+    /// 48-bit payload). An arbitrary i64 goes through Vm::make_int, which
+    /// heap-boxes values outside the inline range.
     #[inline(always)]
     pub(crate) fn int(n: i64) -> Self {
         debug_assert!((INLINE_INT_MIN..=INLINE_INT_MAX).contains(&n), "Value::int({n}) out of inline range");
@@ -179,9 +176,8 @@ impl Value {
     pub fn is_int(self)       -> bool { self.hi16() == Self::hi(TAG_INT) }
     #[inline(always)]
     pub fn is_bigint(self)    -> bool { self.hi16() == Self::hi(TAG_BIGINT) }
-    /// True for either integer representation — almost always what callers
-    /// outside this module actually want ("is this logically an integer"),
-    /// as opposed to is_int() which only means "uses the fast inline form".
+    /// True for either integer representation; is_int() only means the
+    /// inline form.
     #[inline(always)]
     pub fn is_int_like(self)  -> bool { self.is_int() || self.is_bigint() }
     #[inline(always)]

@@ -1,9 +1,3 @@
-@ Regression: box_in_place used to run param-by-param in the same
-@ loop that reserves param registers, so boxing param i's scratch
-@ register aliased param i+1's not-yet-reserved (but already
-@ populated by the calling convention) register, corrupting it
-@ before it was ever read.
-
 fn make(name, steps) {
     return fn() {
         for i = 1, steps {

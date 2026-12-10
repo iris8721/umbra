@@ -1,14 +1,7 @@
 //! Per-VM size-class allocator for GC objects and the buffers they own
-//! (inline string bytes, table hash slots). Every VM owns one (Gc::pool);
-//! nothing here is process-wide, so an embedding host keeps its own global
-//! allocator for everything else.
-//!
-//! Blocks up to 512 bytes come from 16-byte-granular classes, 513 B..64 KB
-//! from power-of-two classes; both are carved out of 256 KB chunks and
-//! recycled through per-class intrusive free lists. Larger blocks go to the
-//! global allocator. Freed blocks are reused for later allocations of the
-//! same class; chunks are returned when the VM is dropped. A VM is
-//! single-threaded, so no locking.
+//! (inline string bytes, table hash slots); see DESIGN.md ("A per-VM pool
+//! allocator"). Blocks up to 64 KB come from per-class free lists carved out
+//! of 256 KB chunks; larger ones go to the global allocator.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 

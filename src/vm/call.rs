@@ -2,29 +2,23 @@
 
 use super::*;
 
-// Script call depth limit per frame stack (LUAI_MAXSTACK-like: frames and
-// registers live on the heap, so this bounds memory, not the Rust stack).
-// Frames parked below an isolated call share the register stack, which is
-// capped at MAX_STACK_SLOTS, so nesting can't multiply the total.
+// Script call depth limit (LUAI_MAXSTACK-like: frames live on the heap, so
+// this bounds memory, not the Rust stack); see DESIGN.md ("Recursion limits").
 pub(crate) const MAX_FRAMES: usize = 200_000;
 // Register-stack ceiling in slots (Lua's LUAI_MAXSTACK).
 pub(crate) const MAX_STACK_SLOTS: usize = 1_000_000;
-// Nested Rust-level re-entries (isolated calls: metamethods, pcall,
-// tostring, require, sort comparators, __gc, coroutine resumes), like Lua's
-// LUAI_MAXCCALLS. Each level costs real Rust stack (see README: embedding).
+// Nested Rust-level re-entries (isolated calls, coroutine resumes), like
+// Lua's LUAI_MAXCCALLS: each level costs real native stack.
 pub(crate) const MAX_C_DEPTH: u32 = 200;
 // `__call` chains (a __call that is itself a table with __call) longer than
 // this are treated as a loop.
 const MAX_CALL_CHAIN: usize = 100;
 
 impl Vm {
-    // Runs close() on every to-be-closed register of the frames an error is
-    // about to discard: innermost frame first, innermost local first, each
-    // call receiving the pending error as its second argument (Lua 5.4's
-    // __close(value, err)). A close that fails replaces the pending error and
-    // unwinding continues with the new one. Marks below `floor` belong to
-    // frames that survive the unwind (parked by run_isolated) and are left
-    // alone. Call while self.frames/self.regs still hold the dying stack.
+    // Runs close() on the to-be-closed registers of the frames an error is
+    // about to discard, innermost first, passing the pending error (Lua 5.4's
+    // __close(value, err)); a failing close replaces it. Marks below `floor`
+    // belong to parked frames that survive the unwind.
     pub(crate) fn unwind_closes(&mut self, err: VmError, floor: usize) -> VmError {
         if self.poisoned { self.tbc.truncate(floor); return err; }
         let mut err = err;
@@ -54,8 +48,7 @@ impl Vm {
     }
 
     // `close(v, err)` for the to-be-closed value in `reg` (behind its box
-    // when `boxed`). none/false values have nothing to close and are
-    // skipped, as in Lua; the `close` method is looked up like v.close.
+    // when `boxed`); none/false are skipped, as in Lua.
     pub(crate) fn close_one(&mut self, reg: usize, boxed: bool, err_val: Value) -> VmResult<()> {
         let mut v = self.regs[reg];
         if boxed && let Some(c) = v.obj::<UpCell>() { v = c.v; }
@@ -72,11 +65,9 @@ impl Vm {
         self.call_value_isolated(close, &[v, err_val]).map(|_| ())
     }
 
-    // Return with C pending <close> marks: the results (R[start..start+nv])
-    // are saved and rooted first — the close calls run in scratch space that
-    // may overlap results sitting above max_regs — then the newest `n` marks
-    // are closed with a none error (an error propagates normally and the
-    // remaining marks unwind), and the saved values are written back.
+    // Return with C pending <close> marks: the results are saved and rooted
+    // first, since close scratch space may overlap results above max_regs,
+    // then the newest `n` marks close with a none error.
     #[cold]
     #[inline(never)]
     pub(crate) fn return_closes(&mut self, start: usize, nv: usize, n: usize) -> VmResult<()> {
@@ -94,13 +85,10 @@ impl Vm {
         result
     }
 
-    // First register above every live frame; scratch space for calls that
-    // must not clobber the running function's registers. Bases strictly
-    // increase up the stack and no frame spans more than 255 registers, so
-    // the scan stops once a base sits that far below the running maximum —
-    // O(1) instead of O(depth) for deep stacks. The innermost frame's top
-    // also counts: multiple results may sit above its max_regs until the
-    // next instruction consumes them.
+    // First register above every live frame: scratch for calls that must not
+    // clobber running registers. Bases increase and no frame spans more than
+    // 255 registers, so the scan stops early. The innermost frame's top counts
+    // too: multiple results may sit above its max_regs.
     pub(crate) fn scratch_base(&self) -> usize {
         let Some(last) = self.frames.last() else { return 0 };
         let mut top = last.top;
@@ -138,9 +126,8 @@ impl Vm {
             return Err(VmError::RuntimeError("VM is poisoned by a previous internal error".into()));
         }
         self.enter_c()?;
-        // The frame stores raw pointers into the closure's upvalue vector, not
-        // the closure itself, and callers (e.g. umbra_pcall) may hold fn_val
-        // nowhere the collector can see — root it for the duration of the call.
+        // The frame points into the closure's upvalues, not at the closure,
+        // and callers may hold fn_val nowhere the collector sees: root it.
         self.host_stack.push(fn_val);
         let result = self.call_value_isolated_inner(fn_val, args);
         self.host_stack.pop();
@@ -160,9 +147,8 @@ impl Vm {
             };
         }
         if fn_val.is_table() {
-            // Op::Call honors __call on tables; pcall/metamethod dispatch must
-            // too. The handler gets the table as an extra first argument; a
-            // handler that is itself a table repeats the step.
+            // __call on tables, like Op::Call: the table becomes an extra
+            // first argument, repeated while the handler is itself a table.
             let mut f = fn_val;
             let mut call_args = Vec::with_capacity(args.len() + 1);
             call_args.extend_from_slice(args);
@@ -193,10 +179,9 @@ impl Vm {
         }
     }
 
-    // The scratch base must be computed before frames are saved, since saving
-    // swaps `self.frames` out to empty. A yield can't cross this boundary: the
-    // isolated frames are discarded on return, so there'd be nothing to resume.
-    // Callers account for the C-call depth (enter_c).
+    // The scratch base is computed before frames are saved (saving empties
+    // `self.frames`). A yield can't cross this boundary: the isolated frames
+    // are discarded on return. Callers account for the C-call depth.
     pub(crate) fn run_isolated(&mut self, proto: *const Proto, upvals_ptr: *mut Value, upvals_len: usize, args: &[Value]) -> VmResult<Vec<Value>> {
         let base = self.scratch_base();
         // Marks below the floor belong to the parked frames; only the
@@ -215,9 +200,8 @@ impl Vm {
         let run_result = match run_result {
             Ok(()) => Ok(()),
             Err(e) => {
-                // The isolated frames are about to be dropped: run their
-                // pending <close> locals first, while self.frames/self.regs
-                // still hold them.
+                // Run the dropped frames' pending <close> locals while they
+                // are still in place.
                 let e = if matches!(e, VmError::Yield(_)) && self.coroutine_depth > 0 {
                     VmError::RuntimeError("attempt to yield across a C-call boundary".into())
                 } else { e };
@@ -237,13 +221,9 @@ impl Vm {
         r
     }
 
-    // Calls a script function as a fresh frame on top of the live stack and
-    // runs it to its Return (Lua's luaD_callnoyield): no frame-stack swap,
-    // no result Vec. The results land at regs[slot..slot + fresh_nres],
-    // where `slot` (the returned index) is the callee slot under the frame.
-    // The caller must keep the function rooted and must have a frame on the
-    // stack (callers fall back to call_value_isolated otherwise). Like an
-    // isolated call, a yield can't cross it.
+    // Calls a script function as a fresh frame on the live stack and runs it
+    // to its Return (Lua's luaD_callnoyield); results land at the returned
+    // callee slot. The caller keeps the function rooted; a yield can't cross it.
     #[inline(never)]
     pub(crate) fn call_fresh(&mut self, cp: &CallableProto, args: &[Value]) -> VmResult<usize> {
         if self.poisoned {
@@ -278,11 +258,9 @@ impl Vm {
         }
     }
 
-    // Metamethods, __index/__newindex functions, pcall targets and gsub
-    // callbacks: a script function runs as a fresh frame on the live stack
-    // (call_fresh) while it is rooted on the host stack; natives, __call
-    // tables, or calls with no running frame take the isolated path.
-    // call_value1 keeps only the first result.
+    // A script function runs as a fresh frame on the live stack (call_fresh)
+    // while rooted on the host stack; natives, __call tables, or calls with no
+    // running frame take the isolated path. call_value1 keeps the first result.
     #[inline(never)]
     pub(crate) fn call_value1(&mut self, f: Value, args: &[Value]) -> VmResult<Value> {
         if !self.frames.is_empty() && let Some(cp) = get_proto_callable(f) {
@@ -337,7 +315,7 @@ impl Vm {
         } else {
             Box::new([])
         };
-        // Manual push: Vec::push_mut's grow path never inlines and dominated
+        // Manual push: Vec::push's grow path never inlines.
         let f = Frame { proto, pc: 0, base, expected_results: expected, upvals_ptr, upvals_len, varargs, top: base, callable: Value::nil(), tail: false, fresh: false };
         if self.frames.len() == self.frames.capacity() {
             self.frames.reserve(8);
@@ -351,11 +329,9 @@ impl Vm {
         Ok(())
     }
 
-    // `R[func](args...)` where R[func] is a table: Lua's __call protocol.
-    // The table moves into the first argument slot (args shift up one) and
-    // its __call handler takes the function slot, repeating while the
-    // handler is itself a table. Returns the new argument count, or None
-    // when a table in the chain has no __call.
+    // `R[func](args...)` where R[func] is a table: Lua's __call protocol, the
+    // table becoming the first argument, repeated while the handler is itself
+    // a table. Returns the new argument count, None when one lacks __call.
     #[cold]
     #[inline(never)]
     pub(crate) fn unwrap_call_mm(&mut self, func: usize, nargs: usize) -> VmResult<Option<usize>> {
@@ -381,11 +357,9 @@ impl Vm {
     }
 }
 
-// A host/stdlib function as a GC object. `upvals` are values the function
-// keeps (like Lua C-closure upvalues): traced by the collector and handed
-// to `f` on every call, so a native closure never hides a Value from the
-// GC inside its Rust captures. Rust-only state (files, cursors) may still be
-// captured by `f`; it's dropped when the object is collected.
+// A host/stdlib function as a GC object. `upvals` (like Lua C-closure
+// upvalues) are traced and handed to `f` on every call, so Values never hide
+// in Rust captures; Rust-only state captured by `f` drops with the object.
 #[repr(C)] // gc must stay first: the GC reads the header through the object pointer.
 pub struct NativeFn {
     pub gc: crate::gc::GcHeader,

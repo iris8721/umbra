@@ -10,9 +10,8 @@ const MAX_REGS: u8 = 128;
 const MAX_RK_CONSTS: usize = 128;
 // Call/Return operand meaning "as many results as the callee produced".
 const MULTRET: u8 = 255;
-// Recursion budget shared by the capture scan and the compiler proper; the
-// parser enforces its own limit, but this guards ASTs from any source
-// against overflowing the native stack.
+// Recursion budget shared by the capture scan and the compiler; guards the
+// native stack against ASTs from any source.
 const MAX_DEPTH: u32 = 100;
 
 #[derive(Debug, Clone)]
@@ -35,28 +34,18 @@ fn err(msg: impl Into<String>, line: u32) -> CompileError {
     CompileError { msg: msg.into(), line }
 }
 
-// A local binding, identified by the address of its name in the AST. The
-// AST outlives compilation and is never moved during it, so the address is
-// a stable, unique id for each declaration site (parameter, `local`/`let`
-// name, loop variable, local function).
+// A local binding, identified by the address of its name in the AST, which
+// outlives compilation and never moves: a stable id per declaration site.
 type Binding = *const String;
 
 // The bindings some nested function captures as an upvalue. Only these get
 // boxed in a heap cell; every other local lives directly in its register.
 type Captures = std::collections::HashSet<Binding>;
 
-// Resolves every identifier to its binding by walking the AST with the same
-// scoping rules the compiler uses (see the `locals.push` sites in FnComp),
-// and records the bindings that are referenced from a function other than
-// the one declaring them. Under-boxing would miscompile a capture, so the
-// walk must declare names exactly where the compiler does: values before
-// the names of a `local`, a local function's name before its body, loop
-// variables after their range/iterator expressions, and a `repeat` body's
-// locals still visible in its `until` condition.
-//
-// The walk recurses at the same points compile_expr/compile_stmt do, so it
-// shares their depth budget: past MAX_DEPTH it stops early and reports an
-// error rather than silently dropping captures.
+// Records the bindings referenced from a function other than the one
+// declaring them. Under-boxing miscompiles a capture, so the walk declares
+// names exactly where FnComp does and shares its depth budget (erroring past
+// MAX_DEPTH rather than dropping captures).
 struct CaptureScan<'a> {
     // Visible locals of each enclosing function, innermost function last.
     funcs: Vec<Vec<&'a String>>,
@@ -268,12 +257,8 @@ struct Local {
     reg: u8,
     mutable: bool,
     close: bool,
-    // If true, `reg` holds a heap cell (vm::UpCell) wrapping the real
-    // value instead of the value itself, so every closure that captures this
-    // local as an upvalue shares the same cell — a plain copy-by-value
-    // upvalue (what non-boxed locals use) can't support a mutation made
-    // inside one closure being visible to another closure or the outer
-    // scope, since each copy would be independent. See box_in_place.
+    // If true, `reg` holds a heap cell (vm::UpCell) shared by every closure
+    // capturing this local, so a mutation through one is seen by all.
     boxed: bool,
     // pc at which the local's register starts holding its value; paired
     // with the pop-site pc to build Proto::locvars for error naming.
@@ -306,11 +291,9 @@ impl LoopScope {
     }
 }
 
-// A label records where it sits: the block that owns it, whether that block
-// is the last statement of its own parent (Lua's "label at the end of a
-// block is visible in the enclosing block" rule, applied transitively), and
-// how many locals were live at that point — a goto may not jump into the
-// scope of a local declared after the label.
+// Where a label sits: its block, whether that block ends its parent (Lua's
+// end-of-block visibility rule), and the live local count, since a goto may
+// not jump into the scope of a later local.
 #[derive(Debug, Clone)]
 struct LabelInfo {
     pc: usize,
@@ -318,12 +301,8 @@ struct LabelInfo {
     locals: usize,
 }
 
-// A goto records everything needed to resolve it once the whole function is
-// compiled: its jump slot, the block it appears in, the locals live there
-// (count for the scope check, plus each <close> local's index/register so a
-// jump that leaves their scope can run close() first), and the free
-// register at that point so the close stub's scratch registers can't
-// clobber live values.
+// What resolving a goto needs once the function is compiled. The free
+// register keeps the <close> stub's scratch registers off live values.
 struct PendingGoto {
     name: String,
     jump: usize,
@@ -338,11 +317,8 @@ struct FnComp {
     proto: Proto,
     locals: Vec<Local>,
     upvals: Vec<UpvalInfo>,
-    // Raw pointer to the enclosing function's still-being-compiled FnComp
-    // (compile_fn recurses synchronously, so it's genuinely alive for the
-    // whole time this one is), not an owned snapshot — so resolve_upval can
-    // walk the *entire* live chain (see its doc) rather than being stuck
-    // once the immediate parent's own locals/upvals don't have the name.
+    // Live pointer to the enclosing FnComp (compile_fn recurses
+    // synchronously), so resolve_upval can walk the whole chain.
     outer_scope: Option<*mut FnComp>,
     free_reg: u8,
     loops: Vec<LoopScope>,
@@ -358,13 +334,11 @@ struct FnComp {
     blocks: Vec<usize>,
     // statement of its block. Read by new_block for block_tail.
     tail_stmt: bool,
-    // Recursion depth across compile_stmt/compile_expr and nested function
-    // compilation; guards the native stack against pathological nesting.
+    // Recursion depth across statements, expressions and nested functions.
     depth: u32,
     is_vararg: bool,
-    // Bindings captured by some nested function (see CaptureScan), shared
-    // by every FnComp of the chunk. Consulted when a local/param is
-    // declared to decide whether it needs boxing.
+    // Bindings captured by some nested function (see CaptureScan); decides
+    // which locals are boxed.
     captured: std::rc::Rc<Captures>,
     // Finished (name, reg, live-range) entries for Proto::locvars; a local
     // moves here when its scope pops it.
@@ -386,10 +360,8 @@ impl FnComp {
         }
     }
 
-    // Opens a lexical block and returns its id. `tail_stmt` (set by the
-    // caller before compiling the statement that contains this block)
-    // decides whether labels at this block's end are also visible in the
-    // enclosing block, matching Lua's end-of-block label rule.
+    // Opens a lexical block and returns its id. `tail_stmt` decides whether
+    // labels at the block's end are also visible in the enclosing block.
     fn new_block(&mut self) -> usize {
         let id = self.block_parent.len();
         self.block_parent.push(self.blocks.last().copied());
@@ -486,8 +458,7 @@ impl FnComp {
 
     fn pop_locals_to(&mut self, top: usize) {
         let new_free = self.locals.get(top).map(|l| l.reg).unwrap_or(self.free_reg);
-        // Record the live range of every local leaving scope so the VM can
-        // name it in error messages and tracebacks.
+        // Live ranges name locals in error messages and tracebacks.
         let end = self.pc() as u32;
         for l in self.locals.drain(top..) {
             self.locvars.push(crate::chunk::LocVar {
@@ -497,11 +468,8 @@ impl FnComp {
         self.free_reg = new_free;
     }
 
-    // Emits `local:close()` calls (LIFO) for the <close> locals in
-    // locals[from_top..]. Called at a scope's fall-through end and before
-    // break/continue/return; each close is preceded by a TbcPop so the
-    // register's unwind-time mark (see Op::Tbc) is dropped before the call —
-    // an error propagating out of close() must not close it a second time.
+    // Emits LIFO `close()` calls for the <close> locals in locals[from_top..].
+    // Each is preceded by TbcPop so an error out of close() can't close it again.
     fn emit_closes(&mut self, from_top: usize) -> CResult<()> {
         let closers: Vec<(u8, bool)> = self.locals[from_top..].iter()
             .filter(|l| l.close)
@@ -515,16 +483,12 @@ impl FnComp {
         Ok(())
     }
 
-    // Emits one `local:close(none)` call; the value lives in `reg` (or in
-    // the box `reg` points at when `boxed`). A `none`/`false` value is
-    // skipped, as in Lua. Scratch registers come from alloc_reg, so the
-    // caller must ensure free_reg sits above every live value and restore
-    // it afterwards.
+    // Emits one `local:close(none)`, skipping none/false as Lua does. Scratch
+    // comes from alloc_reg: free_reg must sit above every live value.
     fn emit_close_one(&mut self, reg: u8, boxed: bool) -> CResult<()> {
         self.emit(enc_abc(Op::TbcPop, 0, 0, 0));
-        // A <close> local that's also captured by a nested closure holds
-        // a box (see the `boxed` field), not the resource itself — unbox
-        // first so `close` is looked up on the real value.
+        // A captured <close> local holds a box; unbox it so `close` is looked
+        // up on the real value.
         let value_reg = if boxed {
             let dst = self.alloc_reg()?;
             self.unbox_into(dst, reg)?;
@@ -551,13 +515,9 @@ impl FnComp {
         self.locals[from_top..].iter().any(|l| l.close)
     }
 
-    // Returns (upvalue index, boxed). Recurses through the *live* chain of
-    // enclosing FnComps (via outer_scope), not just one level: if the
-    // immediate parent doesn't have `name` either, this asks the parent to
-    // resolve it too (which may itself recurse further up and, as a side
-    // effect, gain its own new upvalue entry for `name`) — so a doubly (or
-    // more) nested closure can still reach a name that no function in
-    // between ever references directly.
+    // Returns (upvalue index, boxed). Recurses through the live chain of
+    // enclosing FnComps, so a function in between gains an upvalue for a name
+    // it never references itself.
     fn resolve_upval(&mut self, name: &str) -> Option<(u8, bool)> {
         if let Some(i) = self.upvals.iter().position(|u| u.name == name) {
             return Some((i as u8, self.upvals[i].boxed));
@@ -616,16 +576,13 @@ impl FnComp {
         Ok(())
     }
 
-    // Emits the branch for a condition, returning the jumps to patch to the
-    // "condition false" target.
+    // Returns the jumps to patch to the "condition false" target.
     fn emit_cond_test(&mut self, cond: &Expr) -> CResult<Vec<usize>> {
         self.cond_jumps(cond, false)
     }
 
-    // Lua-style jump lists: the returned jumps are taken when the
-    // condition's truthiness equals `jump_if`; otherwise control falls
-    // through. and/or/not never materialize a boolean. Comparisons emit
-    // Cmp;Jmp directly — the VM fuses the pair.
+    // Lua-style jump lists: the returned jumps are taken when the condition's
+    // truthiness equals `jump_if`. and/or/not never materialize a boolean.
     fn cond_jumps(&mut self, cond: &Expr, jump_if: bool) -> CResult<Vec<usize>> {
         if self.depth >= MAX_DEPTH {
             return Err(err("chunk too deeply nested", cond.line()));
@@ -710,10 +667,8 @@ impl FnComp {
 
     fn cur_block(&self) -> usize { *self.blocks.last().unwrap_or(&0) }
 
-    // Lua label visibility: a label is visible in its own block and every
-    // nested block, plus — when its block is the last statement of the
-    // parent — in the enclosing block too (transitively). Anything else
-    // (sibling blocks, outer blocks) can't be jumped to.
+    // Lua label visibility: a label is visible in its own block and nested
+    // blocks, and in the enclosing block when its block ends the parent.
     fn label_visible(&self, label: &LabelInfo, from_block: usize) -> bool {
         let mut b = label.block;
         loop {
@@ -836,17 +791,10 @@ impl FnComp {
         Ok(())
     }
 
-    // A trailing call or `...` returns all its values (Return b=0). With
-    // <close> locals pending, `...` is expanded only after the closes have
-    // run (varargs live in the frame, not in registers the close calls
-    // could reuse), and a trailing call's results are closed over by
-    // Return's C operand, which runs the closes after the values are final.
-    //
-    // `return f(...)` alone (no other values, no pending <close>) compiles to
-    // TailCall: the callee reuses this frame, so recursion in tail position
-    // never grows the frame stack. The Return emitted after it is dead code
-    // on the normal path — it exists so a coroutine that yields out of a
-    // host-function tail call has somewhere to resume into.
+    // A trailing call or `...` returns all its values (Return b=0); with
+    // <close> locals pending, Return's C operand runs the closes once the
+    // values are final. A sole `return f(...)` is a TailCall; the Return after
+    // it is where a coroutine yielding out of a host tail call resumes.
     fn compile_return(&mut self, vals: &[Expr], line: u32) -> CResult<()> {
         self.line = line;
         let closes = self.has_closes(0);
@@ -860,16 +808,11 @@ impl FnComp {
         let tail_vararg = matches!(vals[n - 1], Expr::Vararg(_));
         if tail_vararg { self.check_vararg(line)?; }
         let last_is_call = matches!(vals[n - 1], Expr::Call(_) | Expr::MethodCall(_));
-        // Only a sole trailing call is a real tail call; `return a, f()`
-        // still needs the multi-value Call+Return sequence. With <close>
-        // locals pending the trailing call still returns all its values:
-        // Return's C operand closes them once the results are final.
+        // Only a sole trailing call is a real tail call.
         let tail_call = !closes && last_is_call && n == 1;
         let fixed = if tail_vararg || last_is_call { n - 1 } else { n };
         if n == 1 && !last_is_call && !tail_vararg {
-            // Single value: return it from wherever it landed — no Move to a
-            // fixed base. (The closes path is fine too: close scratch
-            // registers sit above free_reg, never below it.)
+            // Single value: return it from wherever it landed, no Move.
             let e = self.compile_expr(&vals[0])?;
             let r = self.emit_to_reg(e, None)?;
             if closes { self.emit_closes(0)?; }
@@ -1062,8 +1005,7 @@ impl FnComp {
                 self.compile_block(body)?;
                 let scope = self.loops.pop().unwrap();
 
-                // continue jumps straight to the backedge — same target the loop's
-                // own fallthrough uses, so it re-checks cond exactly like a normal iteration.
+                // continue jumps to the backedge, which re-checks cond.
                 let back_pos = self.pc();
                 for cj in scope.continue_jumps { self.patch(cj, back_pos)?; }
 
@@ -1176,11 +1118,9 @@ impl FnComp {
 
                 let loop_top = self.pc();
                 let lv_reg = base + 3;
-                // ForLoop copies the hidden counter (base) into lv_reg at the
-                // top of every iteration, so body writes never steer the
-                // loop. A captured loop variable is boxed right there: each
-                // iteration gets a fresh box shared by that iteration's
-                // closures (Lua 5.4 semantics); uncaptured ones cost nothing.
+                // ForLoop copies the hidden counter into lv_reg each
+                // iteration, so body writes never steer the loop. A captured
+                // loop variable gets a fresh box per iteration (Lua 5.4).
                 let boxed = self.is_captured(var);
                 if boxed { self.box_in_place(lv_reg)?; }
                 self.locals.push(Local { name: var.clone(), reg: lv_reg, mutable: true, close: false, boxed, start_pc: self.pc() });
@@ -1339,17 +1279,9 @@ impl FnComp {
 
             Stmt::LocalFunc { mutable, name, body, line } => {
                 self.line = *line;
-                // outer_scope is a live pointer back to this FnComp, so a
-                // self-recursive call inside body needs "name" registered as
-                // a local *before* compiling body, so resolve_upval can find
-                // it. That's only safe because of boxing: an empty box is
-                // created up front and registered now, body captures that
-                // box by reference if it self-recurses, and only afterward
-                // does the actual closure value get written into the box —
-                // so the recursive call sees a real closure once it runs,
-                // never the empty placeholder. Without boxing (the `else`
-                // arm) there's no such placeholder to capture, so a
-                // non-recursive LocalFunc just gets Closure written directly.
+                // `name` is registered before the body so a self-recursive
+                // call resolves it: a boxed one captures the empty box, which
+                // is filled with the closure afterwards.
                 let outer = Some(std::ptr::from_mut::<FnComp>(self));
                 let r = self.alloc_reg()?;
                 let boxed = self.is_captured(name);
@@ -1453,11 +1385,9 @@ impl FnComp {
         Ok(())
     }
 
-    // Evaluates an assignment target's subexpressions (table, key) once,
-    // leaving them in registers/constants for any number of loads and
-    // stores. With `copy_locals`, a table or key that is a named local's
-    // own register is copied to a temp first, so a later `++` in the
-    // right-hand side can't redirect the store.
+    // Evaluates an assignment target's table and key once. With
+    // `copy_locals`, a local's own register is copied to a temp first, so a
+    // later `++` in the right-hand side can't redirect the store.
     fn resolve_lvalue(&mut self, tgt: &Expr, copy_locals: bool) -> CResult<LValue> {
         let top = self.free_reg;
         match tgt {
@@ -1681,10 +1611,7 @@ impl FnComp {
                 self.line = *line;
                 let e = self.compile_expr(operand)?;
                 let r = self.emit_to_reg(e, None)?;
-                // When the operand landed in a scratch register (anything
-                // that isn't a named local's slot), the result can reuse it —
-                // same convention Expr::Field uses — instead of allocating a
-                // fresh register and then freeing the result slot by mistake.
+                // A scratch operand register is reused for the result.
                 let dst = if matches!(e.kind, ExprKind::Reg(_)) { self.alloc_reg()? } else { r };
                 let instr = match op {
                     Unop::Neg  => enc_abc(Op::Unm,  dst, r, 0),
@@ -1844,9 +1771,7 @@ impl FnComp {
     }
 
     // `x <op> k` / `k <op> x` with a small literal: emits the immediate
-    // compare (the caller emits the fused Jmp). Operand order is preserved:
-    // the register side is compiled exactly where the generic path would
-    // evaluate it.
+    // compare (the caller emits the fused Jmp), preserving operand order.
     fn emit_cmp_imm(&mut self, op: Binop, lhs: &Expr, rhs: &Expr,
                     sense: u8) -> CResult<Option<()>> {
         // (source op, literal side) -> (immediate op, register side is lhs)
@@ -1943,11 +1868,9 @@ impl FnComp {
             | Binop::Eq | Binop::Ne | Binop::Lt | Binop::Le | Binop::Gt | Binop::Ge)
     }
 
-    // Left-associative chains (`a + b - c`, `a and b or c`) nest down the
-    // left operand. They're compiled by a loop over that spine, so a long
-    // chain costs neither native stack nor nesting depth (Lua accepts them).
-    // Every link starts with the same free register, as the recursive form
-    // would.
+    // Left-associative chains (`a + b - c`) nest down the left operand and
+    // are compiled by a loop over that spine, so a long chain costs neither
+    // native stack nor nesting depth.
     fn compile_arith_chain(&mut self, op: Binop, lhs: &Expr, rhs: &Expr) -> CResult<Expr2> {
         let mut spine = vec![(op, lhs, rhs)];
         let mut leaf = lhs;
@@ -1959,9 +1882,7 @@ impl FnComp {
         let temp_base = self.free_reg;
         let mut acc = self.compile_expr(leaf)?;
         for &(op, lhs, rhs) in spine.iter().rev() {
-            // `x + k` / `x - k` with a small literal: one immediate op, no RK
-            // constant. The literal rhs still compiles (depth check parity)
-            // but materializes nothing.
+            // `x + k` / `x - k` with a small literal: one immediate op.
             let imm = if matches!(op, Binop::Add | Binop::Sub) && !Self::is_lit(lhs) {
                 Self::lit_i8(rhs)
             } else { None };
@@ -2214,12 +2135,8 @@ fn compile_fn(body: &FuncBody, source: Option<String>, outer: Option<*mut FnComp
     fc.proto.params = body.params.len() as u8;
     fc.proto.is_vararg = body.vararg;
 
-    // Two passes: the calling convention places every argument into its
-    // register before the function body runs at all, so free_reg must
-    // reflect all of them before any box_in_place scratch allocation — boxing
-    // param i while param i+1's register is still "unclaimed" from the
-    // compiler's perspective would let the scratch table clobber param i+1's
-    // live incoming value.
+    // Claim every parameter register before boxing any, so box_in_place's
+    // scratch can't clobber a later parameter's incoming value.
     let mut param_regs = Vec::with_capacity(body.params.len());
     for p in &body.params {
         param_regs.push(fc.push_local(p, true)?);
@@ -2230,18 +2147,14 @@ fn compile_fn(body: &FuncBody, source: Option<String>, outer: Option<*mut FnComp
 
     fc.compile_block(&body.body)?;
 
-    // The implicit return must precede any goto stubs: a stub is only
-    // reachable through its patched jump, so it has to live past the point
-    // where normal fall-through exits the function.
+    // The implicit return precedes the goto stubs, which are reachable only
+    // through their patched jumps.
     if fc.proto.code.last().map(|&i| iop(i)) != Some(Op::Return as u8) {
         fc.emit(enc_abc(Op::Return, 0, 1, 0));
     }
 
-    // Resolve gotos now that every label is known. A goto may only reach a
-    // label visible from its block (Lua's scoping rule) and may not enter
-    // the scope of a local declared after the label. When the jump leaves
-    // the scope of <close> locals, it is retargeted at a stub appended here
-    // that runs their close() calls before jumping on to the label.
+    // Resolve gotos now that every label is known. A jump that leaves the
+    // scope of <close> locals goes through a stub that closes them first.
     let gotos = std::mem::take(&mut fc.pending_gotos);
     for g in &gotos {
         match fc.labels.get(&g.name).cloned() {
@@ -2278,9 +2191,8 @@ fn compile_fn(body: &FuncBody, source: Option<String>, outer: Option<*mut FnComp
         }
     }
 
-    // A conditional at the tail can jump one past the last instruction
-    // (e.g. `if x { return }` at function end). The VM no longer bounds-checks
-    // pc per instruction, so such a proto needs a real Return to land on.
+    // A tail conditional can jump one past the last instruction, and the VM
+    // doesn't bounds-check pc, so such a proto needs a Return to land on.
     let needs_tail = fc.proto.code.iter().enumerate().any(|(i, &instr)| {
         matches!(Op::from_u8(iop(instr)),
             Some(Op::Jmp) | Some(Op::ForPrep) | Some(Op::ForLoop) | Some(Op::TForLoop))
@@ -2335,11 +2247,8 @@ fn compile_fn(body: &FuncBody, source: Option<String>, outer: Option<*mut FnComp
 }
 
 // The first instruction touching a register at or past max_regs, as
-// (pc, register). Ranges follow the VM: Call/TailCall arguments and
-// results, Concat/Interp operand runs, the four for-loop slots, generic-for
-// results at A+4, SetList/Vararg/Return value runs, and the stack slots a
-// Closure captures. Variable-length runs (B=0 / C=0 operands) are exempt:
-// they may reach past max_regs, and frame.top records how far.
+// (pc, register), using the VM's operand ranges. Variable-length runs
+// (B=0 / C=0) are exempt: frame.top records how far they reach.
 fn reg_overflow(p: &Proto) -> Option<(usize, usize)> {
     use crate::chunk::{ia, ib, ic, ibx, is_rk};
     for (pc, &i) in p.code.iter().enumerate() {

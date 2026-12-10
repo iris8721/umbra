@@ -48,9 +48,7 @@ pub(crate) fn find_set_reg(proto: &Proto, pc: usize, reg: usize) -> Option<usize
 
 // Names the value in `reg` at `pc` — Lua's getobjname: a live local wins,
 // otherwise the instruction that last wrote the register says where the
-// value came from (global, field, method, upvalue, constant, or another
-// local via Move). GetTable with a non-string key names the table operand
-// instead, which also unboxes captured locals (key 1 into the cell).
+// value came from. GetTable with a non-string key names the table operand.
 pub(crate) fn reg_name(proto: &Proto, pc: usize, reg: usize) -> Option<(&'static str, String)> {
     for lv in &proto.locvars {
         if lv.reg as usize == reg && (lv.start_pc as usize) <= pc && pc < lv.end_pc as usize {
@@ -92,10 +90,8 @@ pub(crate) fn varinfo(proto: &Proto, pc: usize, reg: usize) -> String {
         None => String::new(),
     }
 }
-// Same for an RK operand: registers resolve through reg_name, constants
-// report "(constant 'name')" for strings and "(constant '?')" otherwise.
-// usize::MAX marks a non-register operand (an immediate literal) that
-// shouldn't be named at all.
+// Same for an RK operand: constants report "(constant 'name')" for strings
+// and "(constant '?')" otherwise; usize::MAX (an immediate) isn't named.
 pub(crate) fn rk_varinfo(proto: &Proto, pc: usize, rk: usize) -> String {
     if rk == usize::MAX { return String::new(); }
     if is_rk(rk) {
@@ -161,9 +157,8 @@ pub(crate) fn build_traceback(frames: &[Frame]) -> String {
             out.push(format!("\t{src}:{line}: in main chunk"));
             continue;
         }
-        // A call_fresh frame was entered from native code (a metamethod,
-        // pcall, sort, gsub...), not by the caller's call instruction, so
-        // the caller's call site doesn't name it.
+        // A call_fresh frame was entered from native code, not by the
+        // caller's call instruction, so that call site doesn't name it.
         let named = if i == 0 || f.fresh { None } else {
             let caller = &frames[i - 1];
             let cproto = caller.proto();

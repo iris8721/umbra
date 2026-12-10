@@ -89,12 +89,12 @@ pub struct Config {
     pub max_stmts: usize,
     /// Number of helper functions.
     pub max_fns: usize,
-    /// Route constructs that hit open umbra bugs through prelude helpers
-    /// with Lua semantics, so the tester reports new bugs only: float `%`
-    /// (MOD), `^` with NaN (POW), `math.type()` without a value (MT),
-    /// `string.sub` without a start index (SUB), stores
-    /// under a nil key (checked explicitly), and float-step `for` loops
-    /// (given a float start). Turn off to re-check those bugs.
+    /// Route constructs with known divergences through prelude helpers with
+    /// Lua semantics, so the tester reports only new ones: float `%` (MOD),
+    /// `^` with NaN (POW), `math.type()` without a value (MT), `string.sub`
+    /// without a start index (SUB), stores under a nil key (checked
+    /// explicitly), and float-step `for` loops (given a float start). Turn
+    /// off to re-check them.
     pub avoid_known: bool,
 }
 
@@ -736,7 +736,7 @@ impl<'r, R: Rng> G<'r, R> {
         let (u, l) = match self.rng.below(10) {
             0 => {
                 let lo = *self.pick(&["math.maxinteger - 2", "math.mininteger", "-1", "math.maxinteger"]);
-                // Infinite limits with an integer counter hit an open bug.
+                // Infinite limits with an integer counter are a known divergence.
                 let his: &[&str] = if self.cfg.avoid_known { &["math.maxinteger", "math.mininteger + 2", "3.5", "1e300"] } else { &["math.maxinteger", "math.mininteger + 2", "3.5", "-math.huge", "math.huge"] };
                 let hi = *self.pick(his);
                 let st = *self.pick(&["1", "-1", "2", "math.maxinteger", "math.mininteger"]);
@@ -956,9 +956,8 @@ pub fn run_sandboxed(src: &str, steps: u64, max_objects: usize) -> RunResult {
     RunResult { output, error }
 }
 
-/// Panic sites of open, already-reported bugs (see tests/prop_regressions.rs):
-/// the hook lets these unwind to [`guard`] so fuzzing can go on past them.
-/// Remove an entry once its bug is fixed.
+/// Panic sites the hook lets unwind to [`guard`], so fuzzing can go on past
+/// a known panic.
 pub const KNOWN_PANICS: &[&str] = &[];
 
 /// Runs a fuzz case, swallowing only the panics listed in [`KNOWN_PANICS`]
