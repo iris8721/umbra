@@ -7,8 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use proptest::prelude::*;
-use umbra::value::Value;
-use umbra::vm::{RtString, Vm, VmResult};
+use umbra::{Error, ScriptValue, Umbra};
 
 #[derive(Debug, Clone, PartialEq)]
 enum K {
@@ -84,56 +83,50 @@ fn op(walk: Walk) -> impl Strategy<Value = Op> {
     ]
 }
 
-fn str_of(v: Value) -> String {
-    let p = v.as_string().unwrap() as *const RtString;
-    String::from_utf8(unsafe { std::slice::from_raw_parts((*p).as_c_ptr(), (*p).len) }.to_vec()).unwrap()
-}
+// Indexes into Harness::fns.
+const SET: usize = 0;
+const GET: usize = 1;
+const LEN: usize = 2;
+const NEXT: usize = 3;
 
 struct Harness {
-    vm: Vm,
-    set: Value,
-    get: Value,
-    len: Value,
-    next: Value,
+    vm: Umbra,
+    fns: Vec<ScriptValue>,
 }
 
 impl Harness {
     fn new() -> Self {
-        let mut vm = Vm::new();
+        let mut vm = Umbra::new();
         let src = "T = {}
             F = {fn(k, v) { T[k] = v }, fn(k) { return T[k] }, fn() { return #T },
                  fn(k) { return next(T, k) }}
             return table.unpack(F)";
-        let (block, errs) = umbra::parse(src);
-        assert!(errs.is_empty(), "{errs:?}");
-        let f = vm.exec_owned(umbra::compile(block, None).unwrap()).unwrap();
-        Harness { vm, set: f[0], get: f[1], len: f[2], next: f[3] }
+        let fns = vm.eval(src).unwrap();
+        Harness { vm, fns }
     }
 
-    fn val(&mut self, k: &K) -> Value {
-        match k {
-            K::I(i) => self.vm.make_int(*i),
-            K::F(f) => Value::float(*f),
-            K::S(s) => self.vm.intern_pub(s),
-            K::B(b) => Value::bool(*b),
-            K::Nil => Value::nil(),
-        }
-    }
-
-    fn call(&mut self, f: Value, args: &[K], v: Option<i64>) -> VmResult<Vec<Value>> {
-        let mut vals: Vec<Value> = args.iter().map(|k| self.val(k)).collect();
-        if let Some(v) = v { vals.push(self.vm.make_int(v)); } else if f.raw_bits() == self.set.raw_bits() { vals.push(Value::nil()); }
-        self.vm.call_value_isolated(f, &vals)
+    fn call(&mut self, f: usize, args: &[K], v: Option<i64>) -> Result<Vec<ScriptValue>, Error> {
+        let mut vals: Vec<ScriptValue> = args.iter().map(|k| match k {
+            K::I(i) => ScriptValue::Int(*i),
+            K::F(f) => ScriptValue::Float(*f),
+            K::S(s) => ScriptValue::Str(s.clone()),
+            K::B(b) => ScriptValue::Bool(*b),
+            K::Nil => ScriptValue::Nil,
+        }).collect();
+        if let Some(v) = v { vals.push(ScriptValue::Int(v)); } else if f == SET { vals.push(ScriptValue::Nil); }
+        self.vm.call(&self.fns[f], &vals)
     }
 }
 
-fn back(v: Value) -> K {
-    if v.is_nil() { K::Nil }
-    else if v.is_int_like() { K::I(v.as_int().unwrap()) }
-    else if v.is_float() { K::F(v.as_float().unwrap()) }
-    else if v.is_string() { K::S(str_of(v)) }
-    else if let Some(b) = v.as_bool() { K::B(b) }
-    else { panic!("unexpected key type {}", v.type_name()) }
+fn back(v: Option<&ScriptValue>) -> K {
+    match v {
+        None | Some(ScriptValue::Nil) => K::Nil,
+        Some(ScriptValue::Int(i)) => K::I(*i),
+        Some(ScriptValue::Float(f)) => K::F(*f),
+        Some(ScriptValue::Str(s)) => K::S(s.clone()),
+        Some(ScriptValue::Bool(b)) => K::B(*b),
+        Some(other) => panic!("unexpected key {other:?}"),
+    }
 }
 
 fn run(ops: &[Op]) -> Result<(), TestCaseError> {
@@ -144,7 +137,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
             Op::Set(k, v) => {
                 // Open bug (nil_key_store_is_an_error): t[nil] = v is silently ignored.
                 if *k == K::Nil { continue; }
-                let r = h.call(h.set, &[k.clone()], *v);
+                let r = h.call(SET, &[k.clone()], *v);
                 match norm(k) {
                     None => prop_assert!(r.is_err(), "step {step}: storing key {:?} must fail", k),
                     Some(mk) => {
@@ -154,14 +147,14 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 }
             }
             Op::Get(k) => {
-                let r = h.call(h.get, &[k.clone()], None).unwrap();
-                let got = back(r.first().copied().unwrap_or(Value::nil()));
+                let r = h.call(GET, &[k.clone()], None).unwrap();
+                let got = back(r.first());
                 let want = norm(k).and_then(|mk| model.get(&mk).copied()).map_or(K::Nil, K::I);
                 prop_assert_eq!(got, want, "step {}: t[{:?}]", step, k);
             }
             Op::Len => {
-                let r = h.call(h.len, &[], None).unwrap();
-                let n = r[0].as_int().unwrap();
+                let r = h.call(LEN, &[], None).unwrap();
+                let ScriptValue::Int(n) = r[0] else { panic!("#t returned {:?}", r[0]) };
                 // A border: t[n] non-nil (or n == 0) and t[n+1] nil.
                 prop_assert!(n >= 0);
                 prop_assert!(n == 0 || model.contains_key(&MK::I(n)), "step {step}: #t = {n} but t[{n}] is nil; model {model:?}");
@@ -174,23 +167,23 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 let mut k = K::Nil;
                 let mut i = 0usize;
                 loop {
-                    let r = h.call(h.next, &[k.clone()], None)
+                    let r = h.call(NEXT, &[k.clone()], None)
                         .map_err(|e| TestCaseError::fail(format!("step {step}: next(t, {k:?}): {e}")))?;
-                    let nk = back(r.first().copied().unwrap_or(Value::nil()));
+                    let nk = back(r.first());
                     if nk == K::Nil { break; }
                     if let K::F(f) = nk {
                         prop_assert!(norm(&nk) == Some(MK::F(f.to_bits())), "next returned unnormalized float key {f}");
                     }
                     let mk = norm(&nk).unwrap();
-                    let v = back(r[1]);
+                    let v = back(r.get(1));
                     prop_assert_eq!(v, K::I(*model.get(&mk).unwrap_or(&i64::MIN)), "step {}: value for {:?}", step, nk);
                     prop_assert!(seen.insert(mk.clone()), "step {step}: key {nk:?} visited twice");
                     if *clear_every > 0 && i % clear_every == 0 {
-                        h.call(h.set, &[nk.clone()], None).unwrap();
+                        h.call(SET, &[nk.clone()], None).unwrap();
                     } else if *clear_every > 0 {
                         // Assigning an existing field is allowed mid-traversal too.
                         let nv = model[&mk].wrapping_add(1);
-                        h.call(h.set, &[nk.clone()], Some(nv)).unwrap();
+                        h.call(SET, &[nk.clone()], Some(nv)).unwrap();
                         model.insert(mk.clone(), nv);
                     }
                     i += 1;
@@ -206,8 +199,8 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                     let mut still = HashMap::new();
                     for (mk, v) in model.drain() {
                         let kk = match &mk { MK::I(i) => K::I(*i), MK::F(b) => K::F(f64::from_bits(*b)), MK::S(s) => K::S(s.clone()), MK::B(b) => K::B(*b) };
-                        let r = h.call(h.get, &[kk], None).unwrap();
-                        if !r[0].is_nil() { still.insert(mk, v); } else { j += 1; }
+                        let r = h.call(GET, &[kk], None).unwrap();
+                        if r[0] != ScriptValue::Nil { still.insert(mk, v); } else { j += 1; }
                     }
                     prop_assert_eq!(j, i.div_ceil(*clear_every), "cleared count");
                     model = still;

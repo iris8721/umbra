@@ -1,8 +1,10 @@
 // Regression tests for standard-library bugs: each script used to crash,
 // hang, corrupt memory or return a wrong result.
 
+mod common;
+
 fn run(src: &str) -> Vec<String> {
-    umbra::run_capture(src).unwrap_or_else(|e| panic!("script failed: {e}\n{src}"))
+    common::run_capture(src).unwrap_or_else(|e| panic!("script failed: {e}\n{src}"))
 }
 
 #[test]
@@ -172,7 +174,7 @@ fn require_cycle_is_an_error() {
     let b = "__stdlib_test_cyc_b";
     std::fs::write(format!("{a}.umbra"), format!("require(\"{b}\")\nreturn 1\n")).unwrap();
     std::fs::write(format!("{b}.umbra"), format!("require(\"{a}\")\nreturn 2\n")).unwrap();
-    let out = umbra::run_capture(&format!(r#"
+    let out = common::run_capture(&format!(r#"
 let ok, e = pcall(require, "{a}")
 print(ok)
 print(e)

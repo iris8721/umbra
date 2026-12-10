@@ -3,7 +3,6 @@
 mod common;
 
 use common::*;
-use umbra::{run, run_capture};
 
 #[test]
 fn require_loads_compiles_and_caches_a_module() {

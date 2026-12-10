@@ -216,12 +216,12 @@ impl Vm {
                         } else { None };
                         if let Some(slot) = slot {
                             if t.gc.color == GcColor::Black && vv.maybe_gc() {
-                                t.raw_set(kv, vv);
+                                t.raw_set(kv, vv, &mut self.gc);
                             } else {
                                 *slot = vv;
                             }
                         } else if t.metatable.is_none() || !t.raw_get(kv).is_nil() {
-                            if !t.try_set(kv, vv) { return Err(bad_key_err(kv)); }
+                            if !t.try_set(kv, vv, &mut self.gc) { return Err(bad_key_err(kv)); }
                         } else {
                             self.table_newindex_chain(tv, kv, vv)?;
                             self.step_count += 1;
@@ -918,7 +918,7 @@ impl Vm {
                         (acc, acc_reg)
                     };
                     return Err(match e {
-                        VmError::RuntimeError(m) if m.starts_with("attempt to concatenate") =>
+                        VmError::Concat(_) =>
                             VmError::RuntimeError(format!(
                                 "attempt to concatenate a {} value{}",
                                 bad.type_name(), varinfo(proto, pc - 1, reg))),
@@ -940,7 +940,7 @@ impl Vm {
         let offset = (ic(instr) - 1) * 50;
         let n = if ib(instr) == 0 { top.saturating_sub(base + a + 1) } else { ib(instr) };
         for i in 1..=n {
-            t.raw_set(Value::int((offset + i) as i64), self.regs[base + a + i]);
+            t.raw_set(Value::int((offset + i) as i64), self.regs[base + a + i], &mut self.gc);
         }
     }
 
@@ -971,7 +971,7 @@ impl Vm {
             return Err(VmError::RuntimeError("invalid global name".into()));
         }
         let v = self.regs[base + ia(instr)];
-        self.globals.raw_set(k, v);
+        self.globals.raw_set(k, v, &mut self.gc);
         self.globals_gen += 1;
         Ok(())
     }
@@ -988,7 +988,7 @@ impl Vm {
         let nresults = if c == 0 { 255 } else { (c - 1) as u8 };
         if let Some(cfn) = get_cfn(fn_val) {
             let args = self.regs[func + 1..func + 1 + nargs].to_vec();
-            let results = cfn.call(&args)?;
+            let results = cfn.call(self, &args)?;
             // A CFunction may have swapped frames (e.g. coroutine.resume);
             // the caller re-enters 'outer, which re-fetches them.
             self.place_results(func, results, nresults);
@@ -1008,7 +1008,7 @@ impl Vm {
                 self.push_frame(cp.proto, cp.upvals_ptr, cp.upvals_len, func + 1, n, nresults)?;
             } else if let Some(cfn) = get_cfn(f) {
                 let args = self.regs[func + 1..func + 1 + n].to_vec();
-                let results = cfn.call(&args)?;
+                let results = cfn.call(self, &args)?;
                 self.place_results(func, results, nresults);
             } else {
                 return Err(VmError::RuntimeError(format!("attempt to call a {} value", f.type_name())));
@@ -1069,7 +1069,7 @@ impl Vm {
         if let Some(cfn) = get_cfn(fn_val) {
             let args = self.regs[base + a + 1..base + a + 1 + nargs].to_vec();
             let expected = frame.expected_results;
-            let results = cfn.call(&args)?;
+            let results = cfn.call(self, &args)?;
             // A yield propagates with the frame still live: resume() drops
             // the results at base+a() and the compiler-emitted Return after
             // this op sends them to the original caller.
@@ -1166,7 +1166,7 @@ impl Vm {
         let (fn_val, state, ctrl) = (self.regs[ra], self.regs[ra + 1], self.regs[ra + 2]);
         let nresults = ic(instr) as u8;
         if let Some(cfn) = get_cfn(fn_val) {
-            let results = cfn.call(&[state, ctrl])?;
+            let results = cfn.call(self, &[state, ctrl])?;
             self.place_results(ra + 4, results, nresults);
         } else if fn_val.is_table() {
             // A callable table iterator (__call).
@@ -1375,9 +1375,6 @@ fn for_prep_count(i: i64, lim: Value, s: i64) -> ForPrep {
     let inline = crate::value::INLINE_INT_MIN as i128..=crate::value::INLINE_INT_MAX as i128;
     if count <= FOR_COUNT_MAX && inline.contains(&last) { ForPrep::Count(count) } else { ForPrep::General }
 }
-
-#[derive(Clone, Copy)]
-enum Num { Int(i64), Float(f64) }
 
 fn to_number(v: Value, what: &str) -> VmResult<Num> {
     if v.is_int_like() { return Ok(Num::Int(v.as_int().unwrap())); }

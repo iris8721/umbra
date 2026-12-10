@@ -3,14 +3,14 @@ use super::*;
 pub(crate) fn open(vm: &mut Vm) {
     let tbl_table_ptr = vm.gc.new_table();
 
-    let v_tbl_insert = vm.make_cfn_val(|args| {
+    let v_tbl_insert = vm.make_cfn_val(|vm, args| {
         let t = args.first().copied().unwrap_or(Value::nil());
         if !t.is_table() { return Err(VmError::RuntimeError("table.insert: table expected".into())); }
         let tbl = unsafe { table_ref(t) };
         match args.len() {
             2 => {
                 let n = tbl.length() + 1;
-                tbl.raw_set(Value::int(n), args[1]);
+                tbl.raw_set(Value::int(n), args[1], &mut vm.gc);
             }
             3 => {
                 let pos = int_arg(args[1], "table.insert")?;
@@ -20,15 +20,15 @@ pub(crate) fn open(vm: &mut Vm) {
                 }
                 for i in (pos..=n).rev() {
                     let elem = tbl.raw_get(Value::int(i));
-                    tbl.raw_set(Value::int(i + 1), elem);
+                    tbl.raw_set(Value::int(i + 1), elem, &mut vm.gc);
                 }
-                tbl.raw_set(Value::int(pos), args[2]);
+                tbl.raw_set(Value::int(pos), args[2], &mut vm.gc);
             }
             _ => return Err(VmError::RuntimeError("table.insert: wrong number of args".into())),
         }
         Ok(vec![])
     });
-    let v_tbl_remove = vm.make_cfn_val(|args| {
+    let v_tbl_remove = vm.make_cfn_val(|vm, args| {
         let t = args.first().copied().unwrap_or(Value::nil());
         if !t.is_table() { return Err(VmError::RuntimeError("table.remove: table expected".into())); }
         let tbl = unsafe { table_ref(t) };
@@ -40,17 +40,17 @@ pub(crate) fn open(vm: &mut Vm) {
         if pos != n && (pos as u64).wrapping_sub(1) > n as u64 {
             return Err(VmError::RuntimeError("table.remove: position out of bounds".into()));
         }
-        let removed = tbl.raw_get(make_int_via_current_vm(pos));
+        let removed = tbl.raw_get(vm.make_int(pos));
         let mut pos = pos;
         while pos < n {
-            let next = tbl.raw_get(make_int_via_current_vm(pos + 1));
-            tbl.raw_set(make_int_via_current_vm(pos), next);
+            let next = tbl.raw_get(vm.make_int(pos + 1));
+            tbl.raw_set(vm.make_int(pos), next, &mut vm.gc);
             pos += 1;
         }
-        tbl.raw_set(make_int_via_current_vm(pos), Value::nil());
+        tbl.raw_set(vm.make_int(pos), Value::nil(), &mut vm.gc);
         Ok(vec![removed])
     });
-    let v_tbl_concat = vm.make_cfn_val(|args| {
+    let v_tbl_concat = vm.make_cfn_val(|vm, args| {
         let t = args.first().copied().unwrap_or(Value::nil());
         if !t.is_table() { return Err(VmError::RuntimeError("table.concat: table expected".into())); }
         let tbl = unsafe { &*(t.as_table().unwrap() as *const Table) };
@@ -69,13 +69,13 @@ pub(crate) fn open(vm: &mut Vm) {
         }
         let mut parts: Vec<String> = Vec::new();
         for k in i..=j {
-            let v = tbl.raw_get(make_int_via_current_vm(k));
+            let v = tbl.raw_get(vm.make_int(k));
             let s = if v.is_string() { unsafe { string_ref(v) }.to_owned() }
                     else if v.is_number() { coerce_to_concat_str(v) }
                     else { return Err(VmError::RuntimeError("table.concat: invalid value (not string or number)".into())); };
             parts.push(s);
         }
-        Ok(vec![alloc_string_val(&parts.join(&sep))])
+        Ok(vec![vm.alloc_str(&parts.join(&sep))])
     });
     // Sorts a working copy of the array part. The copy is mirrored onto the
     // VM's host stack so every element stays rooted while the comparator runs
@@ -83,25 +83,24 @@ pub(crate) fn open(vm: &mut Vm) {
     // goes through the GC barrier. A comparator that breaks the ordering
     // contract makes the std sort panic; that is caught and reported as a
     // script error.
-    let v_tbl_sort = vm.make_cfn_val(|args| {
+    let v_tbl_sort = vm.make_cfn_val(|vm, args| {
         let t = args.first().copied().unwrap_or(Value::nil());
         if !t.is_table() { return Err(VmError::RuntimeError("table.sort: table expected".into())); }
         let comp_val: Option<Value> = args.get(1).copied().filter(|v| !v.is_nil());
-        with_current_vm(|vm| sort_table(vm, t, comp_val))
-            .unwrap_or_else(|| Err(VmError::RuntimeError("table.sort: no active VM".into())))?;
+        sort_table(vm, t, comp_val)?;
         Ok(vec![])
     });
-    let v_tbl_pack = vm.make_cfn_val(|args| {
-        let ptr = new_table_via_current_vm();
-        let tbl = unsafe { &mut *(ptr as *mut Table) };
+    let v_tbl_pack = vm.make_cfn_val(|vm, args| {
+        let tv = vm.new_table();
+        let tbl = unsafe { table_ref(tv) };
         for (i, &v) in args.iter().enumerate() {
-            tbl.raw_set(make_int_via_current_vm(i as i64 + 1), v);
+            tbl.raw_set(vm.make_int(i as i64 + 1), v, &mut vm.gc);
         }
-        let n_val = make_int_via_current_vm(args.len() as i64);
-        tbl.raw_set(alloc_string_val("n"), n_val);
-        Ok(vec![Value::table(ptr)])
+        let n_val = vm.make_int(args.len() as i64);
+        tbl.raw_set(vm.alloc_str("n"), n_val, &mut vm.gc);
+        Ok(vec![tv])
     });
-    let v_tbl_unpack = vm.make_cfn_val(|args| {
+    let v_tbl_unpack = vm.make_cfn_val(|vm, args| {
         let t = args.first().copied().unwrap_or(Value::nil());
         if !t.is_table() { return Err(VmError::RuntimeError("table.unpack: table expected".into())); }
         let tbl = unsafe { &*(t.as_table().unwrap() as *const Table) };
@@ -111,9 +110,9 @@ pub(crate) fn open(vm: &mut Vm) {
         if checked_range_len(i, j).is_none() {
             return Err(VmError::RuntimeError("table.unpack: range too large".into()));
         }
-        Ok((i..=j).map(|k| tbl.raw_get(make_int_via_current_vm(k))).collect())
+        Ok((i..=j).map(|k| tbl.raw_get(vm.make_int(k))).collect())
     });
-    let v_tbl_move = vm.make_cfn_val(|args| {
+    let v_tbl_move = vm.make_cfn_val(|vm, args| {
         let a1 = args.first().copied().unwrap_or(Value::nil());
         if !a1.is_table() { return Err(VmError::RuntimeError("table.move: table expected".into())); }
         let f  = int_arg(args.get(1).copied().unwrap_or(Value::nil()), "table.move")?;
@@ -130,12 +129,12 @@ pub(crate) fn open(vm: &mut Vm) {
                 return Err(VmError::RuntimeError("table.move: too many elements to move".into()));
             }
             let vals: Vec<Value> = (f..=e)
-                .map(|k| unsafe { (*(a1.as_table().unwrap() as *const Table)).raw_get(make_int_via_current_vm(k)) })
+                .map(|k| unsafe { (*(a1.as_table().unwrap() as *const Table)).raw_get(vm.make_int(k)) })
                 .collect();
             let dst = unsafe { table_ref(a2) };
             for (idx, v) in vals.into_iter().enumerate() {
-                let key = make_int_via_current_vm(t + idx as i64);
-                dst.raw_set(key, v);
+                let key = vm.make_int(t + idx as i64);
+                dst.raw_set(key, v, &mut vm.gc);
             }
         }
         Ok(vec![a2])
@@ -143,16 +142,16 @@ pub(crate) fn open(vm: &mut Vm) {
 
     {
         let tt = unsafe { &mut *(tbl_table_ptr as *mut Table) };
-        let k = vm.intern("insert"); tt.raw_set(k, v_tbl_insert);
-        let k = vm.intern("remove"); tt.raw_set(k, v_tbl_remove);
-        let k = vm.intern("concat"); tt.raw_set(k, v_tbl_concat);
-        let k = vm.intern("sort");   tt.raw_set(k, v_tbl_sort);
-        let k = vm.intern("pack");   tt.raw_set(k, v_tbl_pack);
-        let k = vm.intern("unpack"); tt.raw_set(k, v_tbl_unpack);
-        let k = vm.intern("move");   tt.raw_set(k, v_tbl_move);
+        let k = vm.intern("insert"); tt.raw_set(k, v_tbl_insert, &mut vm.gc);
+        let k = vm.intern("remove"); tt.raw_set(k, v_tbl_remove, &mut vm.gc);
+        let k = vm.intern("concat"); tt.raw_set(k, v_tbl_concat, &mut vm.gc);
+        let k = vm.intern("sort");   tt.raw_set(k, v_tbl_sort, &mut vm.gc);
+        let k = vm.intern("pack");   tt.raw_set(k, v_tbl_pack, &mut vm.gc);
+        let k = vm.intern("unpack"); tt.raw_set(k, v_tbl_unpack, &mut vm.gc);
+        let k = vm.intern("move");   tt.raw_set(k, v_tbl_move, &mut vm.gc);
     }
     let k_table = vm.intern("table");
-    vm.globals.raw_set(k_table, Value::table(tbl_table_ptr));
+    vm.globals.raw_set(k_table, Value::table(tbl_table_ptr), &mut vm.gc);
 }
 
 fn invalid_order() -> VmError {
@@ -171,7 +170,6 @@ fn sort_table(vm: &mut Vm, t: Value, comp: Option<Value>) -> VmResult<()> {
     let root_base = vm.host_stack.len();
     vm.host_stack.extend_from_slice(&arr);
     let mut sort_err: Option<VmError> = None;
-    let vm_ptr: *mut Vm = vm;
     // A script comparator runs as a fresh frame on the live stack (no frame
     // swap or result Vec per comparison); natives and __call tables take the
     // isolated path.
@@ -180,7 +178,6 @@ fn sort_table(vm: &mut Vm, t: Value, comp: Option<Value>) -> VmResult<()> {
     let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         arr.sort_by(|a, b| {
             if sort_err.is_some() { return std::cmp::Ordering::Equal; }
-            let vm = unsafe { &mut *vm_ptr };
             let lt = match (&fresh, comp) {
                 (Some(cp), _) => vm.call_fresh(cp, &[*a, *b])
                     .map(|slot| vm.fresh_nres > 0 && vm.regs[slot].is_truthy()),
@@ -195,7 +192,6 @@ fn sort_table(vm: &mut Vm, t: Value, comp: Option<Value>) -> VmResult<()> {
             }
         });
     }));
-    let vm = unsafe { &mut *vm_ptr };
     if vm.frames.len() != depth {
         // A panic escaped the dispatch loop mid-comparator: the VM state
         // can't be trusted (same policy as run()).

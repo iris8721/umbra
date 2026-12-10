@@ -3,18 +3,18 @@ use super::*;
 pub(crate) fn open(vm: &mut Vm) {
     let os_table_ptr = vm.gc.new_table();
 
-    let v_os_time = vm.make_cfn_val(|args| {
+    let v_os_time = vm.make_cfn_val(|vm, args| {
         // lua_isnoneornil: no argument (or nil) means the current time.
         if let Some(&t) = args.first().filter(|v| !v.is_nil()) {
             if !t.is_table() {
                 return Err(VmError::RuntimeError("os.time: table expected".into()));
             }
             let tbl = unsafe { table_ref(t) };
-            let get = |name: &str| tbl.raw_get(alloc_string_val(name));
+            let mut get = |name: &str| tbl.raw_get(vm.intern(name));
             // Like Lua's getfield, each field must fit a C int (with headroom
             // for normalization), which also keeps the date arithmetic below
             // far from i64 overflow.
-            let field = |name: &str, default: Option<i64>| -> VmResult<i64> {
+            let mut field = |name: &str, default: Option<i64>| -> VmResult<i64> {
                 let v = get(name);
                 let n = if v.is_nil() {
                     default.ok_or_else(|| VmError::RuntimeError(
@@ -44,7 +44,10 @@ pub(crate) fn open(vm: &mut Vm) {
             // mktime writes the normalized fields back into the table.
             let (ny, nm, nd, yday, wday) = civil_fields(secs);
             let sod = secs.rem_euclid(86400);
-            let mut set = |k: &str, v: i64| tbl.raw_set(alloc_string_val(k), make_int_via_current_vm(v));
+            let mut set = |k: &str, v: i64| {
+                let (k, v) = (vm.intern(k), vm.make_int(v));
+                tbl.raw_set(k, v, &mut vm.gc);
+            };
             set("year", ny);
             set("month", nm as i64);
             set("day", nd as i64);
@@ -53,25 +56,26 @@ pub(crate) fn open(vm: &mut Vm) {
             set("sec", sod % 60);
             set("wday", wday as i64 + 1);
             set("yday", yday as i64);
-            tbl.raw_set(alloc_string_val("isdst"), Value::bool(false));
-            return Ok(vec![make_int_via_current_vm(secs)]);
+            let k = vm.intern("isdst");
+            tbl.raw_set(k, Value::bool(false), &mut vm.gc);
+            return Ok(vec![vm.make_int(secs)]);
         }
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64).unwrap_or(0);
-        Ok(vec![make_int_via_current_vm(secs)])
+        Ok(vec![vm.make_int(secs)])
     });
-    let v_os_clock = vm.make_cfn_val(|_args| {
+    let v_os_clock = vm.make_cfn_val(|_, _| {
         let start = PROCESS_START.get_or_init(std::time::Instant::now);
         Ok(vec![Value::float(start.elapsed().as_secs_f64())])
     });
-    let v_os_getenv = vm.make_cfn_val(|args| {
+    let v_os_getenv = vm.make_cfn_val(|vm, args| {
         let name = str_arg(args, 0, "os.getenv")?;
         match std::env::var(name) {
-            Ok(v) => Ok(vec![alloc_string_val(&v)]),
+            Ok(v) => Ok(vec![vm.alloc_str(&v)]),
             Err(_) => Ok(vec![Value::nil()]),
         }
     });
-    let v_os_date = vm.make_cfn_val(|args| {
+    let v_os_date = vm.make_cfn_val(|vm, args| {
         let mut fmt = match args.first() {
             None => "%c".to_owned(),
             Some(&v) if v.is_nil() => "%c".to_owned(),
@@ -90,40 +94,37 @@ pub(crate) fn open(vm: &mut Vm) {
             Some(&v) => int_arg(v, "os.date")?,
         };
         if fmt == "*t" {
-            return Ok(vec![CURRENT_VM.with(|c| {
-                let vm_ptr = c.get();
-                if vm_ptr.is_null() { return Value::nil(); }
-                let vm = unsafe { &mut *vm_ptr };
-                let ptr = vm.gc.new_table();
-                let t = unsafe { &mut *(ptr as *mut Table) };
-                let (year, month, day, yday, wday) = civil_fields(secs);
-                let sod = secs.rem_euclid(86400);
-                let mut set = |t: &mut Table, k: &str, v: i64| {
-                    t.raw_set(vm.intern(k), make_int_via_current_vm(v));
-                };
-                set(t, "year", year);
-                set(t, "month", month as i64);
-                set(t, "day", day as i64);
-                set(t, "hour", sod / 3600);
-                set(t, "min", (sod / 60) % 60);
-                set(t, "sec", sod % 60);
-                set(t, "wday", wday as i64 + 1);
-                set(t, "yday", yday as i64);
-                t.raw_set(vm.intern("isdst"), Value::bool(false));
-                Value::table(ptr)
-            })]);
+            let tv = vm.new_table();
+            let t = unsafe { table_ref(tv) };
+            let (year, month, day, yday, wday) = civil_fields(secs);
+            let sod = secs.rem_euclid(86400);
+            let mut set = |k: &str, v: i64| {
+                let (k, v) = (vm.intern(k), vm.make_int(v));
+                t.raw_set(k, v, &mut vm.gc);
+            };
+            set("year", year);
+            set("month", month as i64);
+            set("day", day as i64);
+            set("hour", sod / 3600);
+            set("min", (sod / 60) % 60);
+            set("sec", sod % 60);
+            set("wday", wday as i64 + 1);
+            set("yday", yday as i64);
+            let k = vm.intern("isdst");
+            t.raw_set(k, Value::bool(false), &mut vm.gc);
+            return Ok(vec![tv]);
         }
-        Ok(vec![alloc_string_val(&format_civil_time(secs, &fmt)?)])
+        Ok(vec![vm.alloc_str(&format_civil_time(secs, &fmt)?)])
     });
     {
         let ot = unsafe { &mut *(os_table_ptr as *mut Table) };
-        let k = vm.intern("time");   ot.raw_set(k, v_os_time);
-        let k = vm.intern("clock");  ot.raw_set(k, v_os_clock);
-        let k = vm.intern("getenv"); ot.raw_set(k, v_os_getenv);
-        let k = vm.intern("date");   ot.raw_set(k, v_os_date);
+        let k = vm.intern("time");   ot.raw_set(k, v_os_time, &mut vm.gc);
+        let k = vm.intern("clock");  ot.raw_set(k, v_os_clock, &mut vm.gc);
+        let k = vm.intern("getenv"); ot.raw_set(k, v_os_getenv, &mut vm.gc);
+        let k = vm.intern("date");   ot.raw_set(k, v_os_date, &mut vm.gc);
     }
     let k_os = vm.intern("os");
-    vm.globals.raw_set(k_os, Value::table(os_table_ptr));
+    vm.globals.raw_set(k_os, Value::table(os_table_ptr), &mut vm.gc);
 }
 
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -173,7 +174,7 @@ fn civil_fields(epoch_secs: i64) -> (i64, u32, u32, u32, u32) {
 // Specifiers follow Lua's C99 list, including the E/O modifier characters
 // which are no-ops in the C locale. Unknown specifiers are an error, like
 // Lua's checkoption.
-pub fn format_civil_time(epoch_secs: i64, fmt: &str) -> Result<String, VmError> {
+pub(crate) fn format_civil_time(epoch_secs: i64, fmt: &str) -> Result<String, VmError> {
     const WDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June",
                                 "July", "August", "September", "October", "November", "December"];

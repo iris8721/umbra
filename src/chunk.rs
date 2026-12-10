@@ -204,7 +204,6 @@ pub struct LocVar {
     pub reg: u8,
     pub start_pc: u32,
     pub end_pc: u32,
-    pub boxed: bool,
 }
 
 // Clone deep-copies the function tree (per-VM caches stay keyed by VM id).
@@ -286,11 +285,6 @@ impl Proto {
         let a = ia(self.code[idx]) as u8;
         self.code[idx] = enc_asbx(Op::Jmp, a, offset);
         true
-    }
-
-    pub fn patch_jump_here(&mut self, idx: usize) -> bool {
-        let here = self.code.len();
-        self.patch_jump(idx, here)
     }
 
     pub fn add_const(&mut self, c: Const) -> usize {

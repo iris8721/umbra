@@ -6,8 +6,12 @@
 //! literal operand (the compiler's constant/immediate paths).
 
 use proptest::prelude::*;
-use umbra::value::{INLINE_INT_MAX, INLINE_INT_MIN, Value};
-use umbra::vm::{Vm, VmResult};
+use umbra::{Error, ScriptValue, Umbra};
+
+// The VM stores integers in this range inline and boxes the rest: the
+// boundary is where arithmetic changes representation.
+const INLINE_INT_MIN: i64 = -(1i64 << 47);
+const INLINE_INT_MAX: i64 = (1i64 << 47) - 1;
 
 #[derive(Debug, Clone, Copy)]
 enum N {
@@ -181,53 +185,43 @@ fn num_strategy() -> impl Strategy<Value = N> {
     prop_oneof![int_strategy().prop_map(N::I), float_strategy().prop_map(N::F)]
 }
 
-fn to_value(vm: &mut Vm, n: N) -> Value {
+fn to_value(n: N) -> ScriptValue {
     match n {
-        N::I(i) => vm.make_int(i),
-        N::F(f) => Value::float(f),
+        N::I(i) => ScriptValue::Int(i),
+        N::F(f) => ScriptValue::Float(f),
     }
 }
 
-fn from_result(r: VmResult<Vec<Value>>) -> R {
-    match r {
+fn from_result(r: Result<Vec<ScriptValue>, Error>) -> R {
+    match r.as_deref() {
         Err(_) => R::Err,
-        Ok(vals) => {
-            let v = vals.first().copied().unwrap_or(Value::nil());
-            if let Some(b) = v.as_bool() {
-                R::B(b)
-            } else if v.is_int_like() {
-                R::N(N::I(v.as_int().unwrap()))
-            } else if v.is_float() {
-                R::N(N::F(v.as_float().unwrap()))
-            } else {
-                panic!("unexpected result type {}", v.type_name())
-            }
-        }
+        // none reads as false, like Lua's toboolean.
+        Ok([] | [ScriptValue::Nil, ..]) => R::B(false),
+        Ok([ScriptValue::Bool(b), ..]) => R::B(*b),
+        Ok([ScriptValue::Int(i), ..]) => R::N(N::I(*i)),
+        Ok([ScriptValue::Float(f), ..]) => R::N(N::F(*f)),
+        Ok(other) => panic!("unexpected result {other:?}"),
     }
 }
 
 /// One VM with a closure per operator, rooted in the global OPS.
 struct Ops {
-    vm: Vm,
-    fns: Vec<Value>,
+    vm: Umbra,
+    fns: Vec<ScriptValue>,
 }
 
 impl Ops {
     fn new() -> Self {
-        let mut vm = Vm::new();
+        let mut vm = Umbra::new();
         let body: Vec<String> = OPS.iter().map(|op| format!("fn(a, b) {{ return a {op} b }}")).collect();
         let src = format!("OPS = {{{}}}\nreturn table.unpack(OPS)", body.join(",\n"));
-        let (block, errs) = umbra::parse(&src);
-        assert!(errs.is_empty());
-        let fns = vm.exec_owned(umbra::compile(block, None).unwrap()).unwrap();
+        let fns = vm.eval(&src).unwrap();
         assert_eq!(fns.len(), OPS.len());
         Ops { vm, fns }
     }
 
     fn eval(&mut self, op: usize, a: N, b: N) -> R {
-        let (va, vb) = (to_value(&mut self.vm, a), to_value(&mut self.vm, b));
-        let f = self.fns[op];
-        from_result(self.vm.call_value_isolated(f, &[va, vb]))
+        from_result(self.vm.call(&self.fns[op], &[to_value(a), to_value(b)]))
     }
 }
 
@@ -280,15 +274,12 @@ proptest! {
     #[test]
     fn unary_minus_and_bnot_match_lua(a in num_strategy()) {
         let src = "return fn(a) { return -a }, fn(a) { return ~a }";
-        let mut vm = Vm::new();
-        let (block, _) = umbra::parse(src);
-        let fns = vm.exec_owned(umbra::compile(block, None).unwrap()).unwrap();
-        let va = to_value(&mut vm, a);
-        let neg = from_result(vm.call_value_isolated(fns[0], &[va]));
+        let mut vm = Umbra::new();
+        let fns = vm.eval(src).unwrap();
+        let neg = from_result(vm.call(&fns[0], &[to_value(a)]));
         let want = match a { N::I(i) => R::N(N::I(i.wrapping_neg())), N::F(f) => R::N(N::F(-f)) };
         prop_assert!(same(neg, want), "-{:?}: got {:?}", a, neg);
-        let va = to_value(&mut vm, a);
-        let bnot = from_result(vm.call_value_isolated(fns[1], &[va]));
+        let bnot = from_result(vm.call(&fns[1], &[to_value(a)]));
         let want = toint(a).map_or(R::Err, |i| R::N(N::I(!i)));
         prop_assert!(same(bnot, want), "~{:?}: got {:?}", a, bnot);
     }
@@ -305,17 +296,13 @@ proptest! {
         // x op K, K op x, and K op K (which the compiler may fold).
         let src = format!(
             "return fn(x) {{ return x {o} {lb} }}, fn(x) {{ return {la} {o} x }}, fn() {{ return {la} {o} {lb} }}");
-        let (block, errs) = umbra::parse(&src);
-        prop_assert!(errs.is_empty(), "{src}: {errs:?}");
-        let mut vm = Vm::new();
-        let fns = vm.exec_owned(umbra::compile(block, None).map_err(|e| TestCaseError::fail(format!("{src}: {e}")))?).unwrap();
-        let va = to_value(&mut vm, a);
-        let r = from_result(vm.call_value_isolated(fns[0], &[va]));
+        let mut vm = Umbra::new();
+        let fns = vm.eval(&src).map_err(|e| TestCaseError::fail(format!("{src}: {e}")))?;
+        let r = from_result(vm.call(&fns[0], &[to_value(a)]));
         check(o, a, b, r, &format!("x {o} {lb}"))?;
-        let vb = to_value(&mut vm, b);
-        let r = from_result(vm.call_value_isolated(fns[1], &[vb]));
+        let r = from_result(vm.call(&fns[1], &[to_value(b)]));
         check(o, a, b, r, &format!("{la} {o} x"))?;
-        let r = from_result(vm.call_value_isolated(fns[2], &[]));
+        let r = from_result(vm.call(&fns[2], &[]));
         check(o, a, b, r, &format!("{la} {o} {lb}"))?;
     }
 

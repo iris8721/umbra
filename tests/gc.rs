@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use umbra::{api, run_with_vm, vm};
+use umbra::{Umbra, api};
 
 #[test]
 fn gc_auto_triggers_inside_a_call_free_tight_loop() {
@@ -96,17 +96,14 @@ fn gc_collect_keeps_live_globals() {
 fn mt_gc_finalizer() {
     let (mut vm, log) = logging_vm();
 
-    run_with_vm(
-        r#"gcfired = false
-gcobj = setmetatable({}, { __gc = fn(self) { gcfired = true } })"#,
-        &mut vm,
-    ).unwrap();
+    vm.eval(r#"gcfired = false
+gcobj = setmetatable({}, { __gc = fn(self) { gcfired = true } })"#).unwrap();
 
-    run_with_vm("gcobj = none", &mut vm).unwrap();
+    vm.eval("gcobj = none").unwrap();
 
     vm.gc_collect();
 
-    run_with_vm("print(gcfired)", &mut vm).unwrap();
+    vm.eval("print(gcfired)").unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["true"]);
 }
 
@@ -116,15 +113,12 @@ fn gc_finalizer_closure_and_fields_survive_until_it_runs() {
 
     // __gc is a real closure (captures `tag`) and reads the dying table's
     // own fields: both must still be alive when the finalizer runs.
-    run_with_vm(
-        r#"seen = none
+    vm.eval(r#"seen = none
 let tag = "tagged"
-gcobj = setmetatable({ payload = {1, 2, 3} }, { __gc = fn(self) { seen = tag .. ":" .. #self.payload } })"#,
-        &mut vm,
-    ).unwrap();
-    run_with_vm("gcobj = none", &mut vm).unwrap();
+gcobj = setmetatable({ payload = {1, 2, 3} }, { __gc = fn(self) { seen = tag .. ":" .. #self.payload } })"#).unwrap();
+    vm.eval("gcobj = none").unwrap();
     vm.gc_collect();
-    run_with_vm("print(seen)", &mut vm).unwrap();
+    vm.eval("print(seen)").unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["tagged:3"]);
 }
 
@@ -132,41 +126,35 @@ gcobj = setmetatable({ payload = {1, 2, 3} }, { __gc = fn(self) { seen = tag .. 
 fn gc_finalizer_runs_once_per_object_with_shared_metatable() {
     let (mut vm, log) = logging_vm();
 
-    run_with_vm(
-        r#"count = 0
+    vm.eval(r#"count = 0
 let mt = { __gc = fn(self) { count = count + 1 } }
 objs = {}
-for i = 1, 5 { objs[i] = setmetatable({}, mt) }"#,
-        &mut vm,
-    ).unwrap();
-    run_with_vm("objs = none", &mut vm).unwrap();
+for i = 1, 5 { objs[i] = setmetatable({}, mt) }"#).unwrap();
+    vm.eval("objs = none").unwrap();
     vm.gc_collect();
     vm.gc_collect();
-    run_with_vm("print(count)", &mut vm).unwrap();
+    vm.eval("print(count)").unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["5"]);
 }
 
 #[test]
 fn gc_nested_collection_inside_a_finalizer_keeps_pending_finalizers_alive() {
     let (mut vm, log) = logging_vm();
-    vm.gc.threshold = 8;
+    vm.set_gc_threshold(8);
 
     // Each finalizer allocates well past the threshold, so a collection
     // runs while the other finalizable tables are still queued.
-    run_with_vm(
-        r#"count = 0
+    vm.eval(r#"count = 0
 let mt = { __gc = fn(self) {
     var junk = {}
     for i = 1, 64 { junk[i] = { i } }
     count = count + #self
 } }
 objs = {}
-for i = 1, 8 { objs[i] = setmetatable({ i }, mt) }"#,
-        &mut vm,
-    ).unwrap();
-    run_with_vm("objs = none", &mut vm).unwrap();
+for i = 1, 8 { objs[i] = setmetatable({ i }, mt) }"#).unwrap();
+    vm.eval("objs = none").unwrap();
     vm.gc_collect();
-    run_with_vm("print(count)", &mut vm).unwrap();
+    vm.eval("print(count)").unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["8"]);
 }
 
@@ -192,10 +180,10 @@ fn gc_host_stack_values_are_roots() {
 
 #[test]
 fn gc_string_methods_survive_clearing_the_string_global() {
-    let mut vm = vm::Vm::new();
-    run_with_vm("string = none", &mut vm).unwrap();
+    let mut vm = Umbra::new();
+    vm.eval("string = none").unwrap();
     vm.gc_collect();
-    run_with_vm(r#"assert(("abc"):len() == 3)"#, &mut vm).unwrap();
+    vm.eval(r#"assert(("abc"):len() == 3)"#).unwrap();
 }
 
 #[test]
@@ -203,10 +191,10 @@ fn gc_cached_modules_are_roots() {
     let module = TempModule::new("return { answer = 42 }");
     let name = module.name();
 
-    let mut vm = vm::Vm::new();
-    run_with_vm(&format!("require(\"{name}\")"), &mut vm).unwrap();
+    let mut vm = Umbra::new();
+    vm.eval(&format!("require(\"{name}\")")).unwrap();
     vm.gc_collect();
-    run_with_vm(&format!("assert(require(\"{name}\").answer == 42)"), &mut vm).unwrap();
+    vm.eval(&format!("assert(require(\"{name}\").answer == 42)")).unwrap();
 }
 
 #[test]
@@ -234,22 +222,18 @@ fn gc_temporaries_in_call_arguments_are_roots() {
     // Argument registers beyond the last alloc_reg'd slot were not
     // counted in max_regs, so a collection between LoadK and Call could
     // free a string that was about to be passed.
-    let mut vm = vm::Vm::new();
-    vm.gc.threshold = 1;
-    run_with_vm(
-        r#"fn f(a, b, c, d, e) { return a .. b .. c .. d .. e }
+    let mut vm = Umbra::new();
+    vm.set_gc_threshold(1);
+    vm.eval(r#"fn f(a, b, c, d, e) { return a .. b .. c .. d .. e }
 for i = 1, 200 {
     assert(f("aa" .. i, "bb" .. i, "cc" .. i, "dd" .. i, "ee" .. i) == "aa" .. i .. "bb" .. i .. "cc" .. i .. "dd" .. i .. "ee" .. i)
-}"#,
-        &mut vm,
-    ).unwrap();
+}"#).unwrap();
 }
 
 #[test]
 fn gc_varargs_are_roots() {
     let (mut vm, log) = logging_vm();
-    run_with_vm(
-        r#"finalized = 0
+    vm.eval(r#"finalized = 0
 let mt = { __gc = fn(self) { finalized = finalized + 1 } }
 fn f(...) {
     var junk = {}
@@ -259,18 +243,15 @@ fn f(...) {
     print(a.x)
 }
 f(setmetatable({x = 7}, mt), setmetatable({x = 8}, mt))
-print(finalized)"#,
-        &mut vm,
-    ).unwrap();
+print(finalized)"#).unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["7", "0"]);
 }
 
 #[test]
 fn gc_frame_top_results_are_roots() {
     let (mut vm, log) = logging_vm();
-    vm.gc.threshold = 1;
-    run_with_vm(
-        r#"finalized = 0
+    vm.set_gc_threshold(1);
+    vm.eval(r#"finalized = 0
 let mt = { __gc = fn(self) { finalized = finalized + 1 } }
 fn many() {
     return setmetatable({}, mt), setmetatable({}, mt), setmetatable({}, mt),
@@ -279,9 +260,7 @@ fn many() {
            setmetatable({}, mt), setmetatable({}, mt), setmetatable({}, mt)
 }
 print(many())
-print(finalized)"#,
-        &mut vm,
-    ).unwrap();
+print(finalized)"#).unwrap();
     let lines = log.lock().unwrap().clone();
     assert_eq!(lines.last().unwrap(), "0", "live call results were finalized early: {lines:?}");
 }
@@ -289,35 +268,28 @@ print(finalized)"#,
 #[test]
 fn gc_weak_key_entry_whose_value_keeps_its_key_is_collected() {
     let (mut vm, log) = logging_vm();
-    run_with_vm(
-        r#"wt = setmetatable({}, { __mode = "k" })
+    vm.eval(r#"wt = setmetatable({}, { __mode = "k" })
 var k = {}
 wt[k] = { owner = k }
-k = none"#,
-        &mut vm,
-    ).unwrap();
+k = none"#).unwrap();
     vm.gc_collect();
-    run_with_vm(
-        "var n = 0
+    vm.eval("var n = 0
 for k, v in pairs(wt) { n = n + 1 }
-print(n)",
-        &mut vm,
-    ).unwrap();
+print(n)").unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["0"]);
 }
 
 #[test]
 fn gc_finalizers_queued_during_a_drain_run_on_later_collects() {
     let (mut vm, log) = logging_vm();
-    vm.gc.threshold = 4;
+    vm.set_gc_threshold(4);
     // Each finalizer drops four more finalizable tables into a weak-key
     // table and allocates past the threshold, forcing nested collections
     // mid-drain. Those collections must not recurse into the finalizer
     // drain; the queued finalizers run on subsequent collects instead.
     // (mt/wt are globals: a `let mt = {__gc = ...}` local is not in scope
     // inside its own initializer, so the closure would see global `mt`.)
-    run_with_vm(
-        r#"depth = 0
+    vm.eval(r#"depth = 0
 made = 0
 wt = setmetatable({}, { __mode = "k" })
 mt = { __gc = fn(self) {
@@ -332,19 +304,16 @@ mt = { __gc = fn(self) {
     }
 } }
 var t = setmetatable({}, mt)
-t = none"#,
-        &mut vm,
-    ).unwrap();
+t = none"#).unwrap();
     for _ in 0..8 { vm.gc_collect(); }
-    run_with_vm("print(depth, made)", &mut vm).unwrap();
+    vm.eval("print(depth, made)").unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["13\t12"]);
 }
 
 #[test]
 fn gc_varargs_survive_collection_inside_pcall() {
     let (mut vm, log) = logging_vm();
-    run_with_vm(
-        r#"finalized = 0
+    vm.eval(r#"finalized = 0
 let mt = { __gc = fn(self) { finalized = finalized + 1 } }
 fn f(...) {
     pcall(fn() {
@@ -355,52 +324,42 @@ fn f(...) {
     print(a.x)
 }
 f(setmetatable({x = 7}, mt))
-print(finalized)"#,
-        &mut vm,
-    ).unwrap();
+print(finalized)"#).unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["7", "0"]);
 }
 
 #[test]
 fn gc_finalizer_can_resurrect_its_object() {
     let (mut vm, log) = logging_vm();
-    run_with_vm(
-        r#"saved = none
+    vm.eval(r#"saved = none
 var t = setmetatable({ x = 42 }, { __gc = fn(self) { saved = self } })
-t = none"#,
-        &mut vm,
-    ).unwrap();
+t = none"#).unwrap();
     vm.gc_collect();
     vm.gc_collect();
-    run_with_vm("print(saved.x)", &mut vm).unwrap();
+    vm.eval("print(saved.x)").unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["42"]);
 }
 
 #[test]
 fn gc_suspended_coroutine_varargs_are_roots() {
     let (mut vm, log) = logging_vm();
-    run_with_vm(
-        r#"finalized = 0
+    vm.eval(r#"finalized = 0
 let mt = { __gc = fn(self) { finalized = finalized + 1 } }
 co = coroutine.create(fn(...) {
     yield()
     let a = ...
     print(a.x)
 })
-coroutine.resume(co, setmetatable({x = 9}, mt))"#,
-        &mut vm,
-    ).unwrap();
+coroutine.resume(co, setmetatable({x = 9}, mt))"#).unwrap();
     vm.gc_collect();
-    run_with_vm("coroutine.resume(co)\nprint(finalized)", &mut vm).unwrap();
+    vm.eval("coroutine.resume(co)\nprint(finalized)").unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["9", "0"]);
 }
 
 #[test]
 fn gc_collects_cycles_through_metatables_and_upvalues() {
-    use vm::Vm;
-    let mut vm = Vm::new();
-    run_with_vm(
-        r#"var t = {}
+    let mut vm = Umbra::new();
+    vm.eval(r#"var t = {}
 var mt = { __index = t }
 setmetatable(t, mt)
 t.self = t
@@ -413,16 +372,14 @@ var f = (fn() {
 })()
 t = none
 mt = none
-f = none"#,
-        &mut vm,
-    ).unwrap();
+f = none"#).unwrap();
     vm.gc_collect();
-    let after = vm.gc.live_count();
+    let after = vm.gc_count();
     vm.gc_collect();
-    assert_eq!(vm.gc.live_count(), after);
-    run_with_vm("x = 1", &mut vm).unwrap();
+    assert_eq!(vm.gc_count(), after);
+    vm.eval("x = 1").unwrap();
     vm.gc_collect();
-    let baseline = vm.gc.live_count();
+    let baseline = vm.gc_count();
     assert!(after <= baseline + 4, "cycle leaked: after={after} baseline={baseline}");
 }
 
@@ -432,43 +389,34 @@ fn gc_byte_pacing_collects_large_dead_strings() {
     // allocations a later phase makes, so only byte pacing can fire here:
     // 2000 discarded 4KB strings (~8MB) must be collected even though
     // 2000 < live_after_collect.
-    use vm::Vm;
-    let mut vm = Vm::new();
-    run_with_vm(
-        r#"keep = {}
+    let mut vm = Umbra::new();
+    vm.eval(r#"keep = {}
 for i = 1, 20000 { keep[i] = "k" .. i }
-for i = 1, 2000 { let junk = string.rep("x", 4096) }"#,
-        &mut vm,
-    ).unwrap();
-    let live = vm.gc.live_count();
+for i = 1, 2000 { let junk = string.rep("x", 4096) }"#).unwrap();
+    let live = vm.gc_count();
     assert!(live < 21500, "dead large strings should have been collected, live={live}");
 }
 
 #[test]
 fn gc_stress_leaves_no_live_garbage() {
-    use vm::Vm;
-    let mut vm = Vm::new();
-    run_with_vm("x = 1", &mut vm).unwrap();
+    let mut vm = Umbra::new();
+    vm.eval("x = 1").unwrap();
     vm.gc_collect();
-    let baseline = vm.gc.live_count();
-    run_with_vm(
-        r#"for i = 1, 100000 {
+    let baseline = vm.gc_count();
+    vm.eval(r#"for i = 1, 100000 {
     let t = { i, "s" .. i, { nested = i } }
-}"#,
-        &mut vm,
-    ).unwrap();
+}"#).unwrap();
     vm.gc_collect();
     vm.gc_collect();
-    let after = vm.gc.live_count();
+    let after = vm.gc_count();
     assert!(after <= baseline + 8, "leak: baseline {baseline} after {after}");
 }
 
 #[test]
 fn gc_unpack_spill_results_are_roots() {
     let (mut vm, log) = logging_vm();
-    vm.gc.threshold = 1;
-    run_with_vm(
-        r#"finalized = 0
+    vm.set_gc_threshold(1);
+    vm.eval(r#"finalized = 0
 let mt = { __gc = fn(self) { finalized = finalized + 1 } }
 fn mk() {
     let t = {}
@@ -476,9 +424,7 @@ fn mk() {
     return t
 }
 print(unpack(mk()))
-print(finalized)"#,
-        &mut vm,
-    ).unwrap();
+print(finalized)"#).unwrap();
     let lines = log.lock().unwrap().clone();
     assert_eq!(lines.last().unwrap(), "0", "live call results were finalized early: {lines:?}");
 }

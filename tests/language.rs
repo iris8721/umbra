@@ -4,11 +4,10 @@
 mod common;
 
 use common::*;
-use umbra::run;
 
 #[test]
 fn vm_type_errors_carry_line_numbers() {
-    let e = run("let x = none\nprint(1)\nlet y = x + 1").unwrap_err();
+    let e = run_err("let x = none\nprint(1)\nlet y = x + 1");
     assert!(e.starts_with("[string \"...\"]:3:"), "expected source:line prefix, got: {e}");
 }
 
@@ -35,7 +34,7 @@ fn many_constants_still_compile_correctly() {
 fn too_many_registers_is_a_compile_error() {
     let mut src = String::new();
     for i in 1..=140 { src.push_str(&format!("let v{i} = {i}\n")); }
-    assert!(run(&src).unwrap_err().contains("registers"));
+    assert!(run_err(&src).contains("registers"));
 }
 
 #[test]
@@ -44,11 +43,11 @@ fn too_many_locals_is_compile_error_not_panic() {
     // register field and panicked instead of erroring.
     let names: Vec<String> = (1..=256).map(|i| format!("v{i}")).collect();
     let src = format!("let {} = 1", names.join(","));
-    assert!(run(&src).unwrap_err().contains("too many registers"));
+    assert!(run_err(&src).contains("too many registers"));
 
     let targets: Vec<String> = (1..=256).map(|i| format!("v{i}")).collect();
     let src = format!("{} = 1", targets.join(","));
-    assert!(run(&src).unwrap_err().contains("too many registers"));
+    assert!(run_err(&src).contains("too many registers"));
 }
 
 #[test]
@@ -57,7 +56,7 @@ fn oversized_table_constructor_is_compile_error() {
     // wrapped it to 0 and the VM panicked on (c - 1) * 50.
     let items: Vec<String> = (1..=12800).map(|i| i.to_string()).collect();
     let src = format!("let t = {{{}}}", items.join(","));
-    assert!(run(&src).unwrap_err().contains("table constructor too large"));
+    assert!(run_err(&src).contains("table constructor too large"));
 }
 
 #[test]
@@ -66,7 +65,7 @@ fn jump_past_sbx_range_is_compile_error() {
     // silently truncated the offset and executed the block anyway.
     let body = "  x = x + 1\n".repeat(33000);
     let src = format!("var x = 0\nif x == 1 {{\n{body}}}\nprint(x)");
-    assert!(run(&src).unwrap_err().contains("jump out of range"));
+    assert!(run_err(&src).contains("jump out of range"));
 }
 
 #[test]

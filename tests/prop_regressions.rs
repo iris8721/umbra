@@ -190,8 +190,7 @@ print(left)",
 fn lex_error_inside_table_in_ternary_branch_does_not_panic() {
     // Found by the `compile` fuzzer.
     for src in ["x = a ? {1, \"unterminated", "x = a ? {1; 0x} : 2", "x = a ? {[1] = 2, \"\\q\"} : b"] {
-        let (_, errs) = umbra::parse(src);
-        assert!(!errs.is_empty(), "{src}");
+        assert!(matches!(umbra::check(src), Err(umbra::Error::Syntax(_))), "{src}");
     }
 }
 

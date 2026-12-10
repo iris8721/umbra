@@ -118,20 +118,6 @@ pub(crate) fn new_string_in(pool: *mut crate::pool::Pool, len: usize, fill: impl
     p
 }
 
-// GC-registered but not interned/deduplicated by content like Vm::intern —
-// computed/throwaway strings shouldn't pay a cache lookup+clone every call.
-// Without a running VM the string is left unregistered (it leaks rather
-// than dangles).
-pub(crate) fn alloc_string_val(s: &str) -> Value {
-    CURRENT_VM.with(|c| {
-        let ptr = c.get();
-        if ptr.is_null() {
-            return Value::string(new_string_in(std::ptr::null_mut(), s.len(), |d| d.copy_from_slice(s.as_bytes())));
-        }
-        Value::string(unsafe { &mut *ptr }.gc.new_string(s.as_bytes()))
-    })
-}
-
 // Mutable byte buffer: the binary-data counterpart of RtString. Not interned
 // (contents change under b[i] = v), no trailing NUL, no cached hash — it is
 // never a table key. Indexed 1-based like strings.
@@ -140,24 +126,6 @@ pub struct RtBytes {
     pub gc: crate::gc::GcHeader,
     pub len: usize,
     pub data: Box<[u8]>,
-}
-
-// Registered with the running VM, or leaked unregistered without one.
-fn new_bytes_obj(data: Box<[u8]>) -> Value {
-    let rt = RtBytes { gc: crate::gc::GcHeader::new(crate::gc::GcKind::Bytes), len: data.len(), data };
-    CURRENT_VM.with(|c| {
-        let ptr = c.get();
-        if ptr.is_null() { return Value::bytes(Box::into_raw(Box::new(rt)) as *mut u8); }
-        Value::bytes(unsafe { &mut *ptr }.gc.new_obj(rt))
-    })
-}
-
-pub(crate) fn alloc_bytes_val(bytes: &[u8]) -> Value {
-    new_bytes_obj(bytes.into())
-}
-
-pub(crate) fn alloc_bytes_new(len: usize) -> Value {
-    new_bytes_obj(vec![0u8; len].into_boxed_slice())
 }
 
 pub(crate) unsafe fn bytes_ref<'a>(v: Value) -> &'a mut RtBytes {
@@ -179,10 +147,6 @@ pub struct UpCell {
 pub struct GcBigInt {
     pub gc: crate::gc::GcHeader,
     pub n: i64,
-}
-
-pub(crate) fn alloc_bigint_raw(n: i64) -> *mut u8 {
-    Box::into_raw(Box::new(GcBigInt { gc: crate::gc::GcHeader::new(crate::gc::GcKind::BigInt), n })) as *mut u8
 }
 
 pub(crate) unsafe fn string_ref<'a>(v: Value) -> &'a str {
@@ -616,26 +580,22 @@ impl Table {
     }
 
     // Raw store that drops nil and NaN keys (callers that must reject them
-    // use try_set).
+    // use try_set). `gc` is the collector owning this table (write barrier).
     #[inline(always)]
-    pub fn raw_set(&mut self, key: Value, val: Value) {
-        let _ = self.try_set(key, val);
+    pub fn raw_set(&mut self, key: Value, val: Value, gc: &mut Gc) {
+        let _ = self.try_set(key, val, gc);
     }
 
     // Raw store; false (nothing stored) when the key is nil or NaN, which
     // a script-level store must report as "table index is nil/NaN".
     #[inline(always)]
-    pub fn try_set(&mut self, key: Value, val: Value) -> bool {
+    pub fn try_set(&mut self, key: Value, val: Value, gc: &mut Gc) -> bool {
         // Incremental-GC write barrier: a black table has already been
         // scanned this cycle, so storing a white key/value into it would
         // leave a live object for the sweep to free. One predictable branch
         // when idle — registered objects are white between cycles.
         if self.gc.color == GcColor::Black && (val.maybe_gc() || key.maybe_gc()) {
-            crate::gc::GC_ACTIVE.with(|a| {
-                if a.get() != 0 {
-                    with_current_vm(|vm| vm.gc.barrier_store(key, val));
-                }
-            });
+            gc.barrier_store(key, val);
         }
         if key.is_int() && self.set_array(key.as_int().unwrap(), val) { return true; }
         // Integral float keys store as the integer key (array part too;
@@ -697,16 +657,6 @@ impl Table {
         }
         lo as i64
     }
-}
-
-// A table registered with the running VM, or (no VM) an unregistered one
-// that leaks rather than dangles.
-pub(crate) fn new_table_via_current_vm() -> *mut u8 {
-    CURRENT_VM.with(|c| {
-        let ptr = c.get();
-        if ptr.is_null() { return Box::into_raw(Box::new(Table::new())) as *mut u8; }
-        unsafe { &mut *ptr }.gc.new_table()
-    })
 }
 
 pub(crate) unsafe fn table_ref<'a>(v: Value) -> &'a mut Table {

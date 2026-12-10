@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn open(vm: &mut Vm) {
     let utf8_table_ptr = vm.gc.new_table();
 
-    let v_utf8_char = vm.make_cfn_val(|args| {
+    let v_utf8_char = vm.make_cfn_val(|vm, args| {
         let mut s = String::new();
         for &v in args {
             let n = int_arg(v, "utf8.char")?;
@@ -11,9 +11,9 @@ pub(crate) fn open(vm: &mut Vm) {
                 .ok_or_else(|| VmError::RuntimeError("utf8.char: value out of range".into()))?;
             s.push(cp);
         }
-        Ok(vec![alloc_string_val(&s)])
+        Ok(vec![vm.alloc_str(&s)])
     });
-    let v_utf8_len = vm.make_cfn_val(|args| {
+    let v_utf8_len = vm.make_cfn_val(|vm, args| {
         let s = str_arg(args, 0, "utf8.len")?;
         let i = opt_int_arg(args, 1, "utf8.len", 1)?;
         let j = opt_int_arg(args, 2, "utf8.len", -1)?;
@@ -34,9 +34,9 @@ pub(crate) fn open(vm: &mut Vm) {
             return Ok(vec![Value::nil(), Value::int(start as i64 + 1)]);
         }
         let n = s[start..].char_indices().take_while(|(off, _)| start + off <= end).count();
-        Ok(vec![make_int_via_current_vm(n as i64)])
+        Ok(vec![vm.make_int(n as i64)])
     });
-    let v_utf8_codepoint = vm.make_cfn_val(|args| {
+    let v_utf8_codepoint = vm.make_cfn_val(|vm, args| {
         let s = str_arg(args, 0, "utf8.codepoint")?;
         let i = opt_int_arg(args, 1, "utf8.codepoint", 1)?;
         let j = match args.get(2) {
@@ -61,11 +61,11 @@ pub(crate) fn open(vm: &mut Vm) {
         let mut result = Vec::new();
         for (off, ch) in s[start..].char_indices() {
             if start + off >= pose as usize { break; }
-            result.push(make_int_via_current_vm(ch as i64));
+            result.push(vm.make_int(ch as i64));
         }
         Ok(result)
     });
-    let v_utf8_offset = vm.make_cfn_val(|args| {
+    let v_utf8_offset = vm.make_cfn_val(|vm, args| {
         let s = str_arg(args, 0, "utf8.offset")?;
         let n = int_arg(args.get(1).copied().unwrap_or(Value::nil()), "utf8.offset")?;
         let default_i = if n >= 0 { 1 } else { s.len() as i64 + 1 };
@@ -99,44 +99,40 @@ pub(crate) fn open(vm: &mut Vm) {
                 }
             }
         }
-        if n == 0 { Ok(vec![make_int_via_current_vm(posi as i64 + 1)]) }
+        if n == 0 { Ok(vec![vm.make_int(posi as i64 + 1)]) }
         else { Ok(vec![Value::nil()]) }
     });
-    let v_utf8_codes = vm.make_cfn_val(|args| {
+    let v_utf8_codes = vm.make_cfn_val(|vm, args| {
         let s = str_arg(args, 0, "utf8.codes")?.to_owned();
-        let iter_val = CURRENT_VM.with(|c| {
-            let vm_ptr = c.get();
-            if vm_ptr.is_null() { return Value::nil(); }
-            unsafe { &mut *vm_ptr }.make_cfn_val(move |cargs| {
-                let prev = match cargs.get(1) { None => 0, Some(&v) => int_arg(v, "utf8.codes")? };
-                // The control value is the 1-based start of the previous
-                // character; skip its continuation bytes like iter_aux.
-                let next_byte = if prev <= 0 { 0usize } else {
-                    let mut p = prev as usize;
-                    while p < s.len() && !s.is_char_boundary(p) { p += 1; }
-                    p
-                };
-                match s.get(next_byte..).and_then(|rest| rest.chars().next()) {
-                    Some(ch) => Ok(vec![
-                        make_int_via_current_vm(next_byte as i64 + 1),
-                        make_int_via_current_vm(ch as i64),
-                    ]),
-                    None => Ok(vec![Value::nil()]),
-                }
-            })
+        let iter_val = vm.make_cfn_val(move |vm, cargs| {
+            let prev = match cargs.get(1) { None => 0, Some(&v) => int_arg(v, "utf8.codes")? };
+            // The control value is the 1-based start of the previous
+            // character; skip its continuation bytes like iter_aux.
+            let next_byte = if prev <= 0 { 0usize } else {
+                let mut p = prev as usize;
+                while p < s.len() && !s.is_char_boundary(p) { p += 1; }
+                p
+            };
+            match s.get(next_byte..).and_then(|rest| rest.chars().next()) {
+                Some(ch) => Ok(vec![
+                    vm.make_int(next_byte as i64 + 1),
+                    vm.make_int(ch as i64),
+                ]),
+                None => Ok(vec![Value::nil()]),
+            }
         });
         Ok(vec![iter_val, args.first().copied().unwrap_or(Value::nil()), Value::int(0)])
     });
     {
         let ut = unsafe { &mut *(utf8_table_ptr as *mut Table) };
-        let k = vm.intern("char");      ut.raw_set(k, v_utf8_char);
-        let k = vm.intern("len");       ut.raw_set(k, v_utf8_len);
-        let k = vm.intern("codepoint"); ut.raw_set(k, v_utf8_codepoint);
-        let k = vm.intern("codes");     ut.raw_set(k, v_utf8_codes);
-        let k = vm.intern("offset");    ut.raw_set(k, v_utf8_offset);
+        let k = vm.intern("char");      ut.raw_set(k, v_utf8_char, &mut vm.gc);
+        let k = vm.intern("len");       ut.raw_set(k, v_utf8_len, &mut vm.gc);
+        let k = vm.intern("codepoint"); ut.raw_set(k, v_utf8_codepoint, &mut vm.gc);
+        let k = vm.intern("codes");     ut.raw_set(k, v_utf8_codes, &mut vm.gc);
+        let k = vm.intern("offset");    ut.raw_set(k, v_utf8_offset, &mut vm.gc);
     }
     let k_utf8 = vm.intern("utf8");
-    vm.globals.raw_set(k_utf8, Value::table(utf8_table_ptr));
+    vm.globals.raw_set(k_utf8, Value::table(utf8_table_ptr), &mut vm.gc);
 }
 
 // u_posrelat from lutf8lib: 1-based position, negative counts back from the

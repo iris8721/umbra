@@ -1,31 +1,43 @@
+//! The C API, declared in the generated `umbra.h`: a Lua-style value stack
+//! per state. Every function taking a `*mut UmbraState` requires a live
+//! pointer from [`umbra_newstate`] (or the one a registered C function
+//! receives), used from one thread at a time.
+
 #![allow(non_snake_case)] // U is the Lua-style state pointer convention throughout this file
 
 use std::ffi::{c_char, c_double, c_int, CStr};
 use crate::vm::{Vm, VmError, VmResult};
 use crate::value::Value;
 
-// The host's value stack lives on the Vm (vm.host_stack) so the collector
-// sees it as a root; this struct only adds the current C-call frame base.
+/// An interpreter state for the C API (`umbra_State` in umbra.h).
+// The host's value stack and C-call frame base live on the Vm
+// (vm.host_stack, vm.api_base) so the collector sees the stack as a root.
+// Transparent over the Vm: a registered C function receives a state pointer
+// derived from the `&mut Vm` its native wrapper was handed, so re-entering
+// the API from it reborrows that borrow instead of aliasing it.
+#[repr(transparent)]
 pub struct UmbraState {
-    pub vm: Vm,
-    // Index into the stack where the current C function's args begin (Lua-style frame base).
-    api_base: usize,
+    vm: Vm,
 }
 
-// Callback ABI: receives the state, reads args via umbra_to*, pushes results
-// via umbra_push*, returns the number of results.
+/// Callback ABI: receives the state, reads args via umbra_to*, pushes results
+/// via umbra_push*, returns the number of results (negative = error).
 pub type UmbraCFunction = Option<unsafe extern "C" fn(*mut UmbraState) -> c_int>;
 
+/// Status codes returned by umbra_dostring and umbra_pcall.
 #[repr(C)]
 pub enum UmbraStatus {
+    /// Success.
     Ok = 0,
+    /// A runtime error; the error value is on the stack.
     RuntimeError = 1,
+    /// A syntax or compile error; the message is on the stack.
     SyntaxError = 2,
 }
 
 impl UmbraState {
     fn new_inner() -> Self {
-        UmbraState { vm: Vm::new(), api_base: 0 }
+        UmbraState { vm: Vm::new() }
     }
 
     fn stack(&self) -> &Vec<Value> { &self.vm.host_stack }
@@ -34,11 +46,11 @@ impl UmbraState {
     fn abs_idx(&self, idx: c_int) -> Option<usize> {
         let len = self.stack().len();
         if idx > 0 {
-            let i = self.api_base + (idx as usize - 1);
+            let i = self.vm.api_base + (idx as usize - 1);
             if i < len { Some(i) } else { None }
         } else if idx < 0 {
             let i = len as isize + idx as isize;
-            if i >= self.api_base as isize { Some(i as usize) } else { None }
+            if i >= self.vm.api_base as isize { Some(i as usize) } else { None }
         } else {
             None
         }
@@ -49,13 +61,13 @@ impl UmbraState {
     }
 
     fn push_error(&mut self, msg: &str) -> c_int {
-        let v = self.vm.intern_pub(msg);
+        let v = self.vm.intern(msg);
         self.stack_mut().push(v);
         UmbraStatus::RuntimeError as c_int
     }
 
     fn push_status_error(&mut self, msg: &str, status: UmbraStatus) -> c_int {
-        let v = self.vm.intern_pub(msg);
+        let v = self.vm.intern(msg);
         self.stack_mut().push(v);
         status as c_int
     }
@@ -100,14 +112,14 @@ pub unsafe extern "C" fn umbra_close(U: *mut UmbraState) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_gettop(U: *const UmbraState) -> c_int {
     let s = unsafe { &*U };
-    s.stack().len().saturating_sub(s.api_base) as c_int
+    s.stack().len().saturating_sub(s.vm.api_base) as c_int
 }
 
 /// Set the stack top: idx >= 0 grows with nils (clamped), idx < 0 pops.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_settop(U: *mut UmbraState, idx: c_int) {
     let s = unsafe { &mut *U };
-    let api_base = s.api_base;
+    let api_base = s.vm.api_base;
     if idx >= 0 {
         // Clamped: an extreme idx would otherwise force a multi-GB allocation abort.
         let new_len = (api_base + idx as usize).min(api_base + crate::vm::MAX_ALLOC_LEN);
@@ -156,7 +168,7 @@ pub unsafe extern "C" fn umbra_pushboolean(U: *mut UmbraState, b: c_int) {
 pub unsafe extern "C" fn umbra_pushstring(U: *mut UmbraState, s: *const c_char) {
     let state = unsafe { &mut *U };
     let v = match unsafe { cstr(s) } {
-        Some(rs) => state.vm.intern_pub(rs.as_ref()),
+        Some(rs) => state.vm.intern(rs.as_ref()),
         None => Value::nil(),
     };
     state.stack_mut().push(v);
@@ -260,7 +272,7 @@ pub unsafe extern "C" fn umbra_setglobal(U: *mut UmbraState, name: *const c_char
     let state = unsafe { &mut *U };
     // Clamp to the current C frame like settop does: with an empty frame the
     // pop must not steal a slot belonging to the caller's stack.
-    let v = if state.stack().len() > state.api_base {
+    let v = if state.stack().len() > state.vm.api_base {
         state.stack_mut().pop().unwrap_or(Value::nil())
     } else {
         Value::nil()
@@ -283,16 +295,16 @@ pub unsafe extern "C" fn umbra_dostring(U: *mut UmbraState, src: *const c_char) 
         None => return state.push_error("umbra_dostring: null source"),
     };
     // An unwind must never reach this extern "C" boundary uncaught.
-    // Inlined run_with_vm so parse/compile failures can report
+    // Parse and compile are separate steps so parse/compile failures can report
     // UMBRA_ERR_SYNTAX instead of collapsing into a runtime error.
     let outcome: Result<Result<(), (UmbraStatus, VmError)>, _> =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (block, parse_errs) = crate::parse(rs.as_ref());
+            let (block, parse_errs) = crate::parser::parse(rs.as_ref());
             if !parse_errs.is_empty() {
                 let msg = parse_errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n");
                 return Err((UmbraStatus::SyntaxError, VmError::RuntimeError(msg)));
             }
-            match crate::compile(block, None) {
+            match crate::compiler::compile(block, None) {
                 Err(e) => Err((UmbraStatus::SyntaxError, VmError::RuntimeError(e.to_string()))),
                 Ok(proto) => state.vm.exec_owned(proto)
                     .map(|_| ())
@@ -327,7 +339,7 @@ pub unsafe extern "C" fn umbra_pcall(U: *mut UmbraState, nargs: c_int, nres: c_i
         return state.push_error("umbra_pcall: negative argument count");
     }
     let nargs = nargs as usize;
-    let avail = state.stack().len() - state.api_base;
+    let avail = state.stack().len() - state.vm.api_base;
     if avail < nargs + 1 {
         return state.push_error("umbra_pcall: stack underflow");
     }
@@ -417,22 +429,23 @@ pub unsafe extern "C" fn umbra_register(
         Some(rs) => rs.into_owned(),
         None => return,
     };
-    let state_ptr = U;
-    state.vm.set_global_cfn(&rs, move |args| {
-        let s = unsafe { &mut *state_ptr };
-        let old_base = s.api_base;
-        s.api_base = s.stack().len();
-        s.stack_mut().extend_from_slice(args);
-        let nret = unsafe { f(state_ptr) };
+    state.vm.set_global_cfn(&rs, move |vm, args| {
+        let old_base = vm.api_base;
+        let base = vm.host_stack.len();
+        vm.api_base = base;
+        vm.host_stack.extend_from_slice(args);
+        // Derived from `vm` (UmbraState is transparent over Vm): the C
+        // function's API calls reborrow this borrow rather than alias the
+        // caller's state, and `vm` isn't touched until it returns.
+        let nret = unsafe { f(std::ptr::from_mut(vm).cast::<UmbraState>()) };
         let results = if nret > 0 {
-            let start = s.stack().len().saturating_sub(nret as usize).max(s.api_base);
-            s.stack_mut().drain(start..).collect::<Vec<_>>()
+            let start = vm.host_stack.len().saturating_sub(nret as usize).max(base);
+            vm.host_stack.drain(start..).collect()
         } else {
-            vec![]
+            Vec::new()
         };
-        let api_base = s.api_base;
-        s.stack_mut().truncate(api_base);
-        s.api_base = old_base;
+        vm.host_stack.truncate(base);
+        vm.api_base = old_base;
         if nret < 0 {
             Err(VmError::RuntimeError("C function signalled error".into()))
         } else {

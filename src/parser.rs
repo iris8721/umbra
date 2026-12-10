@@ -27,6 +27,9 @@ impl std::fmt::Display for ParseError {
     }
 }
 
+// Display already includes any inner lex/interpolation error, so no source().
+impl std::error::Error for ParseError {}
+
 type PResult<T> = Result<T, ParseError>;
 
 fn build_case_cond(subject: &Expr, mut values: Vec<Expr>, line: u32) -> Expr {
@@ -284,7 +287,7 @@ impl<'src> Parser<'src> {
             TokenKind::Do => {
                 self.advance()?;
                 let body = self.parse_braced_block()?;
-                Ok(Stmt::Do { body, line })
+                Ok(Stmt::Do { body })
             }
             // A statement can't start with a table constructor (a bare table
             // is never a statement), so a leading '{' is rejected outright
@@ -297,7 +300,7 @@ impl<'src> Parser<'src> {
                     line,
                 });
                 let body = self.parse_braced_block()?;
-                Ok(Stmt::Do { body, line })
+                Ok(Stmt::Do { body })
             }
             TokenKind::While => {
                 self.advance()?;
@@ -421,7 +424,7 @@ impl<'src> Parser<'src> {
         let tmp = format!("__switch_{}", self.switch_counter);
         let tmp_ident = Expr::Ident(Ident { name: tmp.clone(), line });
 
-        let mut acc: Option<Stmt> = else_block.map(|body| Stmt::Do { body, line });
+        let mut acc: Option<Stmt> = else_block.map(|body| Stmt::Do { body });
         for (values, body) in arms.into_iter().rev() {
             let cond = build_case_cond(&tmp_ident, values, line);
             let else_ = acc.map(|s| Block { stmts: vec![s], ret: None, line });
@@ -436,7 +439,7 @@ impl<'src> Parser<'src> {
             line,
         }];
         stmts.extend(acc);
-        Ok(Stmt::Switch { body: Block { stmts, ret: None, line }, line })
+        Ok(Stmt::Switch { body: Block { stmts, ret: None, line } })
     }
 
     fn parse_for(&mut self) -> PResult<Stmt> {

@@ -5,8 +5,7 @@
 //! roundtrips.
 
 use proptest::prelude::*;
-use umbra::value::Value;
-use umbra::vm::{RtString, Vm, VmResult};
+use umbra::{Error, ScriptValue, Umbra};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum N {
@@ -142,63 +141,55 @@ fn numeral() -> impl Strategy<Value = String> {
     (ws.clone(), sign, body, junk, ws).prop_map(|(a, b, c, d, e)| format!("{a}{b}{c}{d}{e}"))
 }
 
-fn str_of(v: Value) -> String {
-    let p = v.as_string().expect("string result") as *const RtString;
-    let bytes = unsafe { std::slice::from_raw_parts((*p).as_c_ptr(), (*p).len) };
-    String::from_utf8(bytes.to_vec()).unwrap()
+fn str_of(r: Result<Vec<ScriptValue>, Error>) -> String {
+    match r.unwrap().first() {
+        Some(ScriptValue::Str(s)) => s.clone(),
+        other => panic!("string result expected, got {other:?}"),
+    }
 }
 
-fn num_of(r: VmResult<Vec<Value>>) -> N {
-    let v = r.unwrap().first().copied().unwrap_or(Value::nil());
-    if v.is_int_like() { N::I(v.as_int().unwrap()) }
-    else if v.is_float() { N::F(v.as_float().unwrap()) }
-    else if v.is_nil() { N::Nil }
-    else { panic!("unexpected {}", v.type_name()) }
+fn num_of(r: Result<Vec<ScriptValue>, Error>) -> N {
+    match r.unwrap().first() {
+        Some(ScriptValue::Int(i)) => N::I(*i),
+        Some(ScriptValue::Float(f)) => N::F(*f),
+        None | Some(ScriptValue::Nil) => N::Nil,
+        Some(other) => panic!("unexpected {other:?}"),
+    }
 }
 
 struct Conv {
-    vm: Vm,
-    fns: Vec<Value>,
+    vm: Umbra,
+    fns: Vec<ScriptValue>,
 }
 
 thread_local! {
     static CONV: std::cell::RefCell<Conv> = std::cell::RefCell::new({
-        let mut vm = Vm::new();
+        let mut vm = Umbra::new();
         let src = "F = {fn(s) { return tonumber(s) }, fn(x) { return tostring(x) },
                         fn(x) { return string.format(\"%.17g\", x) }, fn(x) { return math.tointeger(x) }}
                    return table.unpack(F)";
-        let (block, _) = umbra::parse(src);
-        let fns = vm.exec_owned(umbra::compile(block, None).unwrap()).unwrap();
+        let fns = vm.eval(src).unwrap();
         Conv { vm, fns }
     });
 }
 
-fn call(f: usize, arg: impl FnOnce(&mut Vm) -> Value) -> VmResult<Vec<Value>> {
+fn call(f: usize, arg: ScriptValue) -> Result<Vec<ScriptValue>, Error> {
     CONV.with(|c| {
         let c = &mut *c.borrow_mut();
-        let a = arg(&mut c.vm);
-        c.vm.call_value_isolated(c.fns[f], &[a])
+        c.vm.call(&c.fns[f], &[arg])
     })
 }
 
 fn tonumber(s: &str) -> N {
-    let s = s.to_owned();
-    num_of(call(0, move |vm| vm.intern_pub(&s)))
+    num_of(call(0, s.into()))
 }
 
 fn tostring_int(n: i64) -> String {
-    CONV.with(|c| {
-        let c = &mut *c.borrow_mut();
-        let a = c.vm.make_int(n);
-        str_of(c.vm.call_value_isolated(c.fns[1], &[a]).unwrap()[0])
-    })
+    str_of(call(1, ScriptValue::Int(n)))
 }
 
 fn tostring_float(f: f64, func: usize) -> String {
-    CONV.with(|c| {
-        let c = &mut *c.borrow_mut();
-        str_of(c.vm.call_value_isolated(c.fns[func], &[Value::float(f)]).unwrap()[0])
-    })
+    str_of(call(func, ScriptValue::Float(f)))
 }
 
 /// Bit-pattern floats, biased toward integral and short-decimal values.
@@ -249,7 +240,7 @@ proptest! {
 
     #[test]
     fn tointeger_accepts_exactly_integral_floats(f in any_float()) {
-        let got = num_of(call(3, move |_| Value::float(f)));
+        let got = num_of(call(3, ScriptValue::Float(f)));
         let want = if f.fract() == 0.0 && (-9.2233720368547758e18..9.2233720368547758e18).contains(&f) {
             N::I(f as i64)
         } else {
@@ -270,10 +261,7 @@ proptest! {
             if s[2..].chars().take_while(|c| c.is_ascii_hexdigit()).count() > 16 && !s.contains(['.', 'p', 'P']) { return Ok(()); }
         }
         let src = format!("return {s}");
-        let (block, errs) = umbra::parse(&src);
-        prop_assert!(errs.is_empty(), "{}: {:?}", src, errs);
-        let mut vm = Vm::new();
-        let lit = num_of(vm.exec_owned(umbra::compile(block, None).unwrap()));
+        let lit = num_of(Umbra::new().eval(&src));
         let want = lua_tonumber(&s);
         prop_assert!(same(lit, want), "literal {}: got {:?}, Lua gives {:?}", s, lit, want);
     }

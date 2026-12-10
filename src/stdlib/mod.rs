@@ -26,7 +26,8 @@ pub(crate) mod utf8;
 fn int_arg(v: Value, who: &str) -> VmResult<i64> {
     let v = if v.is_string() {
         match str_to_number(unsafe { string_ref(v) }) {
-            Some(nv) => nv,
+            Some(Num::Int(i)) => return Ok(i),
+            Some(Num::Float(f)) => Value::float(f),
             None => return Err(VmError::RuntimeError(format!("{who}: integer expected, got string"))),
         }
     } else { v };
@@ -50,8 +51,10 @@ fn opt_int_arg(args: &[Value], idx: usize, who: &'static str, default: i64) -> V
 fn num_arg(v: Value, who: &str) -> VmResult<f64> {
     if let Some(f) = v.to_float() { return Ok(f); }
     if v.is_string() {
-        if let Some(nv) = str_to_number(unsafe { string_ref(v) }) {
-            return Ok(nv.to_float().unwrap());
+        match str_to_number(unsafe { string_ref(v) }) {
+            Some(Num::Int(i)) => return Ok(i as f64),
+            Some(Num::Float(f)) => return Ok(f),
+            None => {}
         }
     }
     Err(VmError::RuntimeError(format!("{who}: number expected, got {}", v.type_name())))

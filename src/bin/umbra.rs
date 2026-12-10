@@ -4,8 +4,7 @@
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
-use umbra::value::Value;
-use umbra::vm::{RtString, Table, Vm};
+use umbra::{Error, ScriptValue, Umbra};
 
 // Each nested Rust-level re-entry (pcall, metamethods, tostring, ...) costs
 // a few KiB of native stack, up to the VM's 200-level limit; the VM runs on
@@ -65,60 +64,45 @@ fn run_main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let mut vm = Vm::new();
-    install_arg(&mut vm, &argv[0], script.as_deref(), &script_args);
+    let mut umbra = Umbra::new();
+    if let Err(e) = install_arg(&mut umbra, &argv[0], script.as_deref(), &script_args) {
+        eprintln!("umbra: {e}");
+        return ExitCode::FAILURE;
+    }
 
     for src in &evals {
-        if let Err(e) = run_src(&mut vm, src) {
+        if let Err(e) = umbra.eval(src) {
             eprintln!("umbra: {e}");
             return ExitCode::FAILURE;
         }
     }
-    if let Some(path) = &script {
-        let src = match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("umbra: cannot read {path}: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        if let Err(e) = run_src(&mut vm, &src) {
-            eprintln!("umbra: {e}");
-            return ExitCode::FAILURE;
-        }
+    if let Some(path) = &script
+        && let Err(e) = umbra.exec_file(path)
+    {
+        eprintln!("umbra: {e}");
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
 
-fn run_src(vm: &mut Vm, src: &str) -> Result<Vec<Value>, String> {
-    let (block, errs) = umbra::parse(src);
-    if !errs.is_empty() {
-        return Err(errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"));
-    }
-    let proto = umbra::compile(block, None).map_err(|e| e.to_string())?;
-    vm.exec_owned(proto).map_err(|e| e.to_string())
-}
-
 // Lua's convention: arg[0] is the script path, arg[1..] its arguments, and
 // arg[-1] the interpreter itself.
-fn install_arg(vm: &mut Vm, prog: &str, script: Option<&str>, args: &[String]) {
-    let tv = vm.new_table();
-    let t = unsafe { &mut *(tv.as_table().unwrap() as *mut Table) };
-    t.raw_set(vm.make_int(-1), vm.intern_pub(prog));
+fn install_arg(umbra: &mut Umbra, prog: &str, script: Option<&str>, args: &[String]) -> Result<(), Error> {
+    let t = umbra.new_table();
+    umbra.table_set(&t, -1, prog)?;
     if let Some(s) = script {
-        t.raw_set(vm.make_int(0), vm.intern_pub(s));
+        umbra.table_set(&t, 0, s)?;
     }
-    for (i, a) in args.iter().enumerate() {
-        let v = vm.intern_pub(a);
-        t.raw_set(vm.make_int(i as i64 + 1), v);
+    for (i, a) in (1..).zip(args) {
+        umbra.table_set(&t, ScriptValue::Int(i), a.as_str())?;
     }
-    vm.set_global("arg", tv);
+    umbra.set_global("arg", ScriptValue::Table(t))
 }
 
 fn repl() {
     let stdin = std::io::stdin();
     let interactive = stdin.is_terminal();
-    let mut vm = Vm::new();
+    let mut umbra = Umbra::new();
     let mut line = String::new();
     loop {
         if interactive {
@@ -134,17 +118,14 @@ fn repl() {
         if src.is_empty() { continue; }
         // A bare expression isn't a statement; retry it as `return <line>`
         // so `1+1` prints 2 instead of a parse error.
-        let src = match umbra::parse(src) {
-            (_, errs) if errs.is_empty() => src.to_owned(),
-            _ => format!("return {src}"),
+        let src = match umbra::check(src) {
+            Err(Error::Syntax(_)) => format!("return {src}"),
+            _ => src.to_owned(),
         };
-        match run_src(&mut vm, &src) {
+        match umbra.eval(&src) {
             Ok(vals) if !vals.is_empty() => {
-                let tostring = vm.get_global("tostring");
-                let mut out = Vec::with_capacity(vals.len());
-                for v in vals {
-                    out.push(stringify(&mut vm, tostring, v));
-                }
+                let tostring = umbra.get_global("tostring");
+                let out: Vec<String> = vals.iter().map(|v| stringify(&mut umbra, &tostring, v)).collect();
                 println!("{}", out.join("\t"));
             }
             Ok(_) => {}
@@ -153,18 +134,23 @@ fn repl() {
     }
 }
 
-// tostring() honors __tostring; fall back to the plain Display form.
-fn stringify(vm: &mut Vm, tostring: Value, v: Value) -> String {
-    let s = vm
-        .call_value_isolated(tostring, &[v])
-        .ok()
-        .and_then(|r| r.into_iter().next());
-    match s {
-        Some(s) if s.is_string() => unsafe {
-            let r = &*s.as_string().unwrap().cast::<RtString>();
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(r.as_c_ptr(), r.len))
-                .to_owned()
-        },
-        _ => format!("{v}"),
+// tostring() honors __tostring; a failing or replaced tostring falls back
+// to the value's plain form.
+fn stringify(umbra: &mut Umbra, tostring: &ScriptValue, v: &ScriptValue) -> String {
+    if let Ok(mut r) = umbra.call(tostring, std::slice::from_ref(v))
+        && let Some(ScriptValue::Str(s)) = r.drain(..).next()
+    {
+        return s;
+    }
+    match v {
+        ScriptValue::Nil => "nil".to_owned(),
+        ScriptValue::Bool(b) => b.to_string(),
+        ScriptValue::Int(n) => n.to_string(),
+        ScriptValue::Float(f) => f.to_string(),
+        ScriptValue::Str(s) => s.clone(),
+        ScriptValue::Table(_) => "table".to_owned(),
+        ScriptValue::Function(_) => "function".to_owned(),
+        ScriptValue::Coroutine(_) => "coroutine".to_owned(),
+        ScriptValue::Bytes(_) => "bytes".to_owned(),
     }
 }

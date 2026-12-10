@@ -935,20 +935,21 @@ pub fn run_sandboxed(src: &str, steps: u64, max_objects: usize) -> RunResult {
     use std::rc::Rc;
     let out = Rc::new(RefCell::new(Vec::new()));
     let sink = out.clone();
-    let mut vm = umbra::vm::Vm::new_with_print(move |l| {
+    let mut vm = umbra::Umbra::with_print(move |l| {
         let mut o = sink.borrow_mut();
         if o.len() < 10_000 {
-            o.push(l);
+            o.push(l.to_owned());
         }
     });
-    umbra::run_with_vm("io = none\nrequire = none\nload = none\nos.getenv = none", &mut vm).unwrap();
+    vm.eval("io = none\nrequire = none\nload = none\nos.getenv = none").unwrap();
     vm.set_step_limit(steps);
     vm.set_max_objects(max_objects);
-    let error = umbra::run_with_vm(src, &mut vm).err();
-    if let Some(e) = &error {
-        assert!(!e.contains("internal error"), "VM internal error: {e}\n--- script ---\n{src}");
+    let error = vm.eval(src).err();
+    if let Some(e @ umbra::Error::Internal(_)) = &error {
+        panic!("VM internal error: {e}\n--- script ---\n{src}");
     }
-    assert!(!vm.poisoned, "VM poisoned without reporting it\n--- script ---\n{src}");
+    let error = error.map(|e| e.to_string());
+    assert!(!vm.is_poisoned(), "VM poisoned without reporting it\n--- script ---\n{src}");
     vm.gc_collect();
     drop(vm);
     let output = out.borrow().clone();

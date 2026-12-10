@@ -196,6 +196,7 @@ pub struct Lexer<'src> {
 }
 
 impl<'src> Lexer<'src> {
+    #[cfg(test)]
     pub fn new(src: &'src str) -> Self {
         Self::at_line(src, 1)
     }
@@ -572,6 +573,7 @@ impl<'src> Lexer<'src> {
         Ok(Token { kind, line })
     }
 
+    #[cfg(test)]
     pub fn tokenize(src: &'src str) -> Result<Vec<Token>, LexError> {
         let mut lex = Self::new(src);
         let mut tokens = Vec::new();
@@ -645,6 +647,8 @@ impl std::fmt::Display for LexError {
     }
 }
 
+impl std::error::Error for LexError {}
+
 /// Parses a Lua-style hexadecimal float such as `0xA.8p1` (== 21.0). The
 /// exponent is a power of two; without a `p`/`P` part the value is exact.
 pub(crate) fn parse_hex_float(s: &str) -> Result<f64, ()> {
@@ -677,7 +681,7 @@ mod tests {
     use super::*;
 
     fn compile_err(src: &str) -> String {
-        crate::run(src).expect_err(src)
+        crate::Umbra::new().eval(src).expect_err(src).to_string()
     }
 
     #[test]

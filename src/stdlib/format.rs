@@ -106,7 +106,7 @@ fn fmt_a(f: f64, prec: Option<usize>, upper: bool) -> String {
     if upper { s.to_uppercase() } else { s }
 }
 
-pub(crate) fn string_format(fmt: &str, args: &[Value]) -> VmResult<Vec<Value>> {
+pub(crate) fn string_format(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<Vec<Value>> {
     let mut out = String::new();
     let bytes = fmt.as_bytes();
     let mut pos = 0usize;
@@ -188,8 +188,10 @@ pub(crate) fn string_format(fmt: &str, args: &[Value]) -> VmResult<Vec<Value>> {
         };
         let fmt_int = |v: Value| -> VmResult<i64> {
             let v = if v.is_string() {
-                str_to_number(unsafe { string_ref(v) })
-                    .ok_or_else(|| num_err("number expected"))?
+                match str_to_number(unsafe { string_ref(v) }).ok_or_else(|| num_err("number expected"))? {
+                    Num::Int(n) => return Ok(n),
+                    Num::Float(f) => Value::float(f),
+                }
             } else { v };
             if let Some(n) = v.as_int() { return Ok(n); }
             if let Some(f) = v.as_float() {
@@ -203,8 +205,10 @@ pub(crate) fn string_format(fmt: &str, args: &[Value]) -> VmResult<Vec<Value>> {
         let fmt_num = |v: Value| -> VmResult<f64> {
             if let Some(f) = v.to_float() { return Ok(f); }
             if v.is_string() {
-                if let Some(nv) = str_to_number(unsafe { string_ref(v) }) {
-                    return Ok(nv.to_float().unwrap());
+                match str_to_number(unsafe { string_ref(v) }) {
+                    Some(Num::Int(n)) => return Ok(n as f64),
+                    Some(Num::Float(f)) => return Ok(f),
+                    None => {}
                 }
             }
             Err(num_err("number expected"))
@@ -306,7 +310,7 @@ pub(crate) fn string_format(fmt: &str, args: &[Value]) -> VmResult<Vec<Value>> {
                 pad_str(float_body(f, body), width, left, zero && f.is_finite())
             }
             's' => {
-                let raw = tostring_value(v)?;
+                let raw = vm.tostring(v)?;
                 let has_mods = left || plus || zero || space || alt || width > 0 || prec.is_some();
                 if has_mods {
                     if raw.contains('\0') {
@@ -389,5 +393,5 @@ pub(crate) fn string_format(fmt: &str, args: &[Value]) -> VmResult<Vec<Value>> {
         };
         out.push_str(&s);
     }
-    Ok(vec![alloc_string_val(&out)])
+    Ok(vec![vm.alloc_str(&out)])
 }

@@ -12,65 +12,25 @@ mod meta;
 mod object;
 mod ops;
 
-pub use call::*;
-pub use coroutine::*;
+pub(crate) use call::*;
+pub(crate) use coroutine::*;
 pub(crate) use debuginfo::*;
-pub use error::*;
-pub use object::*;
+pub(crate) use error::*;
+pub(crate) use object::*;
 pub(crate) use ops::*;
-pub use crate::stdlib::os::format_civil_time;
-
-thread_local! {
-    pub(crate) static CURRENT_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
-}
-
-pub(crate) fn with_current_vm<T>(f: impl FnOnce(&mut Vm) -> T) -> Option<T> {
-    CURRENT_VM.with(|c| {
-        let ptr = c.get();
-        if ptr.is_null() { None } else { Some(f(unsafe { &mut *ptr })) }
-    })
-}
-
-// For plain cfn closures with no direct &mut Vm. Without a VM context (which
-// shouldn't happen while a script is running) an out-of-range value is
-// boxed unregistered: it leaks rather than truncates.
-pub(crate) fn make_int_via_current_vm(n: i64) -> Value {
-    CURRENT_VM.with(|c| {
-        let ptr = c.get();
-        if !ptr.is_null() { return unsafe { &mut *ptr }.make_int(n); }
-        if (crate::value::INLINE_INT_MIN..=crate::value::INLINE_INT_MAX).contains(&n) {
-            Value::int(n)
-        } else {
-            Value::bigint(alloc_bigint_raw(n))
-        }
-    })
-}
 
 // Process-wide VM identities: per-Proto caches are tagged with the id of
 // the VM that filled them. An address would be reused by a later VM
 // allocated in the same place and hand it the dead VM's heap pointers.
 static NEXT_VM_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
-// print/io.write go through the VM's hook when one is set, else stdout.
-pub(crate) fn emit_line(line: String, newline: bool) {
-    let handled = with_current_vm(|vm| {
-        match &vm.print_hook {
-            Some(hook) => { hook(line.clone()); true }
-            None => false,
-        }
-    }).unwrap_or(false);
-    if handled { return; }
-    if newline { println!("{line}"); } else {
-        use std::io::Write;
-        print!("{line}");
-        let _ = std::io::stdout().flush();
-    }
-}
-
 // Caps any single allocation a script can request (string.rep/format, table
 // range ops) — an allocator failure on an oversized request aborts the
 // process unconditionally and can't be caught, unlike a normal panic.
 pub(crate) const MAX_ALLOC_LEN: usize = 64 * 1024 * 1024;
+
+// Receives each `print` line and `io.write` chunk instead of stdout.
+pub(crate) type PrintHook = Box<dyn FnMut(&str)>;
 
 pub struct Frame {
     pub proto: *const Proto,
@@ -125,7 +85,7 @@ pub struct Vm {
     pub(crate) c_depth: u32,
     // Values the embedding host holds on its API stack; rooted like registers.
     pub host_stack: Vec<Value>,
-    pub(crate) print_hook: Option<Box<dyn Fn(String)>>,
+    pub(crate) print_hook: Option<PrintHook>,
     // Set after a caught panic; further execution is refused rather than risk
     // UB from continuing on possibly-inconsistent GC/register/frame state.
     pub poisoned: bool,
@@ -156,24 +116,32 @@ pub struct Vm {
     // result count.
     pub(crate) fresh_floor: usize,
     pub(crate) fresh_nres: usize,
+    // What getmetatable reports for strings: `{ __index = string }`. Strings
+    // index the library directly (the VM special-cases their method lookup);
+    // this table exists only to be returned, and is rooted here.
+    pub(crate) string_meta: Value,
+    // Index into host_stack where the running C function's arguments begin
+    // (Lua-style frame base for the C API's stack indices).
+    pub(crate) api_base: usize,
+    // Values the Rust embedding API holds through handles; rooted.
+    pub(crate) registry: std::rc::Rc<crate::embed::Registry>,
+    // Modules whose chunk is currently running: a require that finds its
+    // own name here is a cycle.
+    pub(crate) require_loading: Vec<String>,
 }
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        CURRENT_VM.with(|c| if c.get() == self as *mut Vm { c.set(std::ptr::null_mut()) });
         self.gc.free_all();
     }
 }
 
 impl Vm {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::new_inner(None)
     }
-    pub fn new_with_print(hook: impl Fn(String) + 'static) -> Self {
-        Self::new_inner(Some(Box::new(hook)))
-    }
 
-    pub(crate) fn new_inner(print_hook: Option<Box<dyn Fn(String)>>) -> Self {
+    pub(crate) fn new_inner(print_hook: Option<PrintHook>) -> Self {
         let mut vm = Vm {
             regs: vec![Value::nil(); 256],
             frames: Vec::with_capacity(200),
@@ -191,13 +159,17 @@ impl Vm {
             c_depth: 0,
             string_lib: Value::nil(),
             bytes_lib: Value::nil(),
+            string_meta: Value::nil(),
             host_stack: Vec::with_capacity(32),
+            api_base: 0,
+            registry: Default::default(),
             print_hook,
             poisoned: false,
             last_traceback: None,
             step_limit: 0,
             step_count: 0,
             loaded_modules: FxMap::default(),
+            require_loading: Vec::new(),
             saved_frames: Vec::new(),
             tbc: Vec::new(),
             coroutine_depth: 0,
@@ -214,7 +186,6 @@ impl Vm {
         vm
     }
 
-
     pub(crate) fn intern(&mut self, s: &str) -> Value {
         if let Some(&v) = self.string_cache.get(s) { return v; }
         let ptr = self.gc.new_string(s.as_bytes());
@@ -223,10 +194,34 @@ impl Vm {
         v
     }
 
+    // GC-registered but not interned/deduplicated by content like intern():
+    // computed/throwaway strings shouldn't pay a cache lookup+clone each.
+    pub(crate) fn alloc_str(&mut self, s: &str) -> Value {
+        Value::string(self.gc.new_string(s.as_bytes()))
+    }
+
+    pub(crate) fn alloc_bytes(&mut self, data: Box<[u8]>) -> Value {
+        let len = data.len();
+        Value::bytes(self.gc.new_obj(RtBytes { gc: crate::gc::GcHeader::new(crate::gc::GcKind::Bytes), len, data }))
+    }
+
+    // print/io.write go through the host's hook when one is set, else stdout.
+    pub(crate) fn emit_line(&mut self, line: &str, newline: bool) {
+        if let Some(hook) = &mut self.print_hook {
+            hook(line);
+        } else if newline {
+            println!("{line}");
+        } else {
+            use std::io::Write;
+            print!("{line}");
+            let _ = std::io::stdout().flush();
+        }
+    }
+
     /// The only correct way to box an arbitrary i64: Value::int() alone
     /// truncates anything outside INLINE_INT_MIN..=INLINE_INT_MAX.
     #[inline(always)]
-    pub fn make_int(&mut self, n: i64) -> Value {
+    pub(crate) fn make_int(&mut self, n: i64) -> Value {
         if (crate::value::INLINE_INT_MIN..=crate::value::INLINE_INT_MAX).contains(&n) {
             return Value::int(n);
         }
@@ -238,6 +233,13 @@ impl Vm {
     pub(crate) fn make_bigint(&mut self, n: i64) -> Value {
         let ptr = self.gc.new_obj(GcBigInt { gc: crate::gc::GcHeader::new(crate::gc::GcKind::BigInt), n });
         Value::bigint(ptr)
+    }
+
+    pub(crate) fn num_value(&mut self, n: Num) -> Value {
+        match n {
+            Num::Int(i) => self.make_int(i),
+            Num::Float(f) => Value::float(f),
+        }
     }
 
     // resume() swaps a coroutine's regs into self.regs for its run, so the live
@@ -286,7 +288,9 @@ impl Vm {
         roots.extend(self.loaded_modules.values().copied());
         roots.push(self.string_lib);
         roots.push(self.bytes_lib);
+        roots.push(self.string_meta);
         roots.extend(self.pinned.iter().copied());
+        self.registry.extend_roots(&mut roots);
         // A running coroutine's struct holds its resumer's parked stack.
         for &ptr in &self.co_stack {
             roots.push(Value::coroutine(ptr as *mut u8));
@@ -340,23 +344,17 @@ impl Vm {
     // Full collection: finish any in-flight cycle, run a fresh one to
     // completion, drain the finalizers it queued, then collect once more so
     // objects the finalizers released are reclaimed too.
-    pub fn gc_collect(&mut self) {
+    pub(crate) fn gc_collect(&mut self) {
         self.gc_full_cycle();
         self.run_pending_finalizers();
         self.gc_full_cycle();
     }
 
-    // Chunks run in an isolated frame too, so a host calling back into the VM
-    // from inside a registered C function can't collide with the running
-    // script. The VM keeps its own copy of the Proto: functions the chunk
-    // creates point into it and may outlive the caller's borrow.
-    pub fn exec(&mut self, proto: &Proto) -> VmResult<()> {
-        self.exec_owned(proto.clone()).map(|_| ())
-    }
-
-    // Proto must be owned here (not borrowed) so raw closure pointers into it
-    // stay valid after the caller's source/AST goes out of scope.
-    pub fn exec_owned(&mut self, proto: crate::chunk::Proto) -> VmResult<Vec<Value>> {
+    // Chunks run in an isolated frame, so a host calling back into the VM
+    // from inside a registered function can't collide with the running
+    // script. The Proto is owned here for the VM's lifetime so raw closure
+    // pointers into it stay valid after the caller's source/AST is gone.
+    pub(crate) fn exec_owned(&mut self, proto: Proto) -> VmResult<Vec<Value>> {
         let boxed = Box::new(proto);
         let ptr: *const Proto = &*boxed;
         self.owned_protos.push(boxed);
@@ -366,17 +364,11 @@ impl Vm {
         r.map_err(thrown_to_runtime)
     }
 
-    pub fn run(&mut self) -> VmResult<()> {
+    pub(crate) fn run(&mut self) -> VmResult<()> {
         if self.poisoned {
             return Err(VmError::RuntimeError("VM is poisoned by a previous internal error".into()));
         }
-        // Save/restore: a host C function may reenter the API on a *different*
-        // state (umbra_dostring/umbra_pcall), and leaving CURRENT_VM pointing
-        // at that other VM would register this VM's later allocations on the
-        // wrong collector.
-        let prev_vm = CURRENT_VM.with(|c| c.replace(self as *mut Vm));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner_floor(0)));
-        CURRENT_VM.with(|c| c.set(prev_vm));
         match result {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(self.enrich_error_line(e)),
@@ -402,24 +394,22 @@ impl Vm {
         self.pin_natives = false;
     }
 
-    pub fn set_global_cfn(&mut self, name: &str, f: impl Fn(&[Value]) -> VmResult<Vec<Value>> + 'static) {
-        let k = self.intern(name);
+    pub(crate) fn set_global_cfn(&mut self, name: &str, f: impl Fn(&mut Vm, &[Value]) -> VmResult<Vec<Value>> + 'static) {
         let v = self.make_cfn_val(f);
-        self.globals.raw_set(k, v);
-        self.globals_gen += 1;
+        self.set_global(name, v);
     }
 
     // A GC-managed native function (see NativeFn); bit 47 of the payload
     // marks it as native rather than a bare Proto pointer.
-    pub fn make_cfn_val(&mut self, f: impl Fn(&[Value]) -> VmResult<Vec<Value>> + 'static) -> Value {
-        self.make_native_closure(Vec::new(), move |_, args| f(args))
+    pub(crate) fn make_cfn_val(&mut self, f: impl Fn(&mut Vm, &[Value]) -> VmResult<Vec<Value>> + 'static) -> Value {
+        self.make_native_closure(Vec::new(), move |vm, _, args| f(vm, args))
     }
 
-    /// A native closure: `f(upvals, args)`. Values the function needs to
-    /// keep belong in `upvals` (traced by the collector), never in `f`'s
-    /// own captures. The result is collectable like any other function, so
-    /// it must be stored somewhere reachable before the next collection.
-    pub fn make_native_closure(&mut self, upvals: Vec<Value>, f: impl Fn(&[Value], &[Value]) -> VmResult<Vec<Value>> + 'static) -> Value {
+    // A native closure: `f(vm, upvals, args)`. Values the function needs to
+    // keep belong in `upvals` (traced by the collector), never in `f`'s own
+    // captures. The result is collectable like any other function, so it
+    // must be stored somewhere reachable before the next collection.
+    pub(crate) fn make_native_closure(&mut self, upvals: Vec<Value>, f: impl Fn(&mut Vm, &[Value], &[Value]) -> VmResult<Vec<Value>> + 'static) -> Value {
         let ptr = self.gc.new_obj(NativeFn {
             gc: crate::gc::GcHeader::new(crate::gc::GcKind::Native),
             upvals: upvals.into_boxed_slice(),
@@ -430,38 +420,31 @@ impl Vm {
         v
     }
 
-    /// A new empty table owned by this VM's collector. Like any fresh
-    /// object it must be stored somewhere reachable before the next
-    /// collection.
-    pub fn new_table(&mut self) -> Value {
+    // A new empty table owned by this VM's collector. Like any fresh object
+    // it must be stored somewhere reachable before the next collection.
+    pub(crate) fn new_table(&mut self) -> Value {
         Value::table(self.gc.new_table())
     }
 
-    pub fn intern_pub(&mut self, s: &str) -> Value { self.intern(s) }
-
-    /// Host-only instruction budget (0 = unlimited); resets the count.
-    pub fn set_step_limit(&mut self, limit: u64) {
+    // Host-only instruction budget (0 = unlimited); resets the count.
+    pub(crate) fn set_step_limit(&mut self, limit: u64) {
         self.step_limit = limit;
         self.step_count = 0;
     }
 
-    /// Host-only hard ceiling on live GC-tracked objects (0 = unlimited);
-    /// still exceeding it after a collection is an error.
-    pub fn set_max_objects(&mut self, limit: usize) {
+    // Host-only hard ceiling on live GC-tracked objects (0 = unlimited);
+    // still exceeding it after a collection is an error.
+    pub(crate) fn set_max_objects(&mut self, limit: usize) {
         self.gc.max_objects = limit;
     }
 
-    pub fn call_cfn(v: Value, args: &[Value]) -> Option<VmResult<Vec<Value>>> {
-        get_cfn(v).map(|f| f.call(args))
-    }
-
-    pub fn set_global(&mut self, name: &str, v: Value) {
+    pub(crate) fn set_global(&mut self, name: &str, v: Value) {
         let k = self.intern(name);
-        self.globals.raw_set(k, v);
+        self.globals.raw_set(k, v, &mut self.gc);
         self.globals_gen += 1;
     }
 
-    pub fn get_global(&mut self, name: &str) -> Value {
+    pub(crate) fn get_global(&mut self, name: &str) -> Value {
         let k = self.intern(name);
         self.globals.raw_get(k)
     }
@@ -470,6 +453,32 @@ impl Vm {
 // The dispatch loop is textually part of this module rather than a child
 // module: rustc splits codegen units along module lines, and run_inner's
 // machine code depends on sharing one with the Vm core it calls into (GC
-// checkpoints, make_int, the CURRENT_VM thread-local). As a separate module
+// checkpoints, make_int). As a separate module
 // the for-loop, call and table benchmarks ran 5-30% slower.
 include!("interp.rs");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Per-Proto caches are keyed by VM id: one Proto tree run by several VMs
+    // (each owning its own copy) must never hand one VM another's pointers.
+    #[test]
+    fn protos_shared_across_vms_stay_valid() {
+        let src = r#"
+let key = "a-constant-string-key-xyz"
+let t = {}
+t[key] = 42
+assert(t["a-constant-string-key-xyz"] == 42 and type(print) == "function")
+"#;
+        let (block, errs) = crate::parser::parse(src);
+        assert!(errs.is_empty());
+        let proto = crate::compiler::compile(block, None).unwrap();
+        for _ in 0..4 {
+            let mut vm = Vm::new();
+            vm.exec_owned(proto.clone()).unwrap();
+            let junk: Vec<Vec<u8>> = (0..5000).map(|i| vec![0xAB; 32 + i % 200]).collect();
+            std::hint::black_box(&junk);
+        }
+    }
+}

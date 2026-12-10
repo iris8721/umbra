@@ -127,19 +127,17 @@ pub(crate) fn has_position_prefix(msg: &str) -> bool {
     digits > 0 && rest[digits..].starts_with(':')
 }
 
-// Rebuilds a bare "attempt to compare" error with operand names appended.
-// Other errors (metamethod failures, already-positioned messages) pass
-// through untouched.
+// Rebuilds a comparison type error with operand names appended. Other
+// errors (metamethod failures, already-positioned messages) pass through
+// untouched.
 #[cold]
 pub(crate) fn name_order_err(e: VmError, proto: &Proto, pc: usize, a: Value, b: Value, ra: usize, rb: usize) -> VmError {
-    match &e {
-        VmError::RuntimeError(m) if m.starts_with("attempt to compare") => {
-            VmError::RuntimeError(format!(
-                "attempt to compare {}{} with {}{}",
-                a.type_name(), rk_varinfo(proto, pc, ra),
-                b.type_name(), rk_varinfo(proto, pc, rb)))
-        }
-        _ => e,
+    match e {
+        VmError::Compare(..) => VmError::RuntimeError(format!(
+            "attempt to compare {}{} with {}{}",
+            a.type_name(), rk_varinfo(proto, pc, ra),
+            b.type_name(), rk_varinfo(proto, pc, rb))),
+        e => e,
     }
 }
 
@@ -181,9 +179,12 @@ pub(crate) fn build_traceback(frames: &[Frame]) -> String {
 
 impl Vm {
     pub(crate) fn enrich_error_line(&mut self, e: VmError) -> VmError {
-        // A frame-limit overflow is reported like any positioned error.
+        // Kinded errors that reach this point unnamed (a frame-limit
+        // overflow, a type error raised inside a native) are reported like
+        // any positioned error.
         let e = match e {
-            VmError::StackOverflow => VmError::RuntimeError("stack overflow".into()),
+            e @ (VmError::StackOverflow | VmError::Compare(..) | VmError::Concat(_)) =>
+                VmError::RuntimeError(e.to_string()),
             e => e,
         };
         match &e {

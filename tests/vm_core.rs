@@ -2,6 +2,10 @@
 // keys, NaN, bitwise metamethods, GC safety of natives/coroutines, <close>
 // on return, string interpolation, coroutine status.
 
+mod common;
+
+use umbra::Umbra;
+
 use std::ffi::{CStr, CString};
 
 // Deep native re-entry needs native stack (a few KiB per level in release,
@@ -11,13 +15,13 @@ fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T 
 }
 
 fn run(src: &'static str) -> Vec<String> {
-    on_big_stack(move || umbra::run_capture(src).unwrap_or_else(|e| panic!("script failed: {e}\n{src}")))
+    on_big_stack(move || common::run_capture(src).unwrap_or_else(|e| panic!("script failed: {e}\n{src}")))
 }
 
-fn run_vm(src: &'static str, check: impl FnOnce(&mut umbra::vm::Vm) + Send + 'static) {
+fn run_vm(src: &'static str, check: impl FnOnce(&mut Umbra) + Send + 'static) {
     on_big_stack(move || {
-        let mut vm = umbra::vm::Vm::new_with_print(|_| {});
-        umbra::run_with_vm(src, &mut vm).unwrap_or_else(|e| panic!("script failed: {e}\n{src}"));
+        let mut vm = Umbra::with_print(|_| {});
+        vm.eval(src).unwrap_or_else(|e| panic!("script failed: {e}\n{src}"));
         check(&mut vm);
     })
 }
@@ -261,7 +265,7 @@ print("bad", bad)
 }
 
 #[test]
-fn protos_shared_across_vms_and_borrowed_protos_stay_valid() {
+fn chunk_functions_outlive_their_source() {
     on_big_stack(|| {
         let src = r#"
 let key = "a-constant-string-key-xyz"
@@ -270,28 +274,21 @@ t[key] = 42
 print(t["a-constant-string-key-xyz"], type(print))
 F = fn(x) { return x * 2 + 1 }
 "#;
-        let (block, errs) = umbra::parse(src);
-        assert!(errs.is_empty());
-        let proto = umbra::compile(block, None).unwrap();
         for _ in 0..4 {
             let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let l2 = lines.clone();
-            let mut vm = umbra::vm::Vm::new_with_print(move |s| l2.borrow_mut().push(s));
-            vm.exec(&proto).unwrap();
+            let mut vm = Umbra::with_print(move |s| l2.borrow_mut().push(s.to_owned()));
+            vm.eval(src).unwrap();
             let junk: Vec<Vec<u8>> = (0..5000).map(|i| vec![0xAB; 32 + i % 200]).collect();
             std::hint::black_box(&junk);
             assert_eq!(*lines.borrow(), ["42\tfunction"]);
         }
-        // The VM keeps what it ran: F outlives the borrowed Proto.
-        let mut vm = umbra::vm::Vm::new_with_print(|_| {});
-        {
-            let (block, _) = umbra::parse("F = fn(x) { return x * 2 + 1 }");
-            let p = umbra::compile(block, None).unwrap();
-            vm.exec(&p).unwrap();
-        }
+        // The VM keeps what it ran: F outlives the source string.
+        let mut vm = Umbra::with_print(|_| {});
+        vm.eval(&String::from("F = fn(x) { return x * 2 + 1 }")).unwrap();
         let junk: Vec<Vec<u8>> = (0..20000).map(|i| vec![(i % 251) as u8; 64 + i % 512]).collect();
         std::hint::black_box(&junk);
-        umbra::run_with_vm("assert(F(20) == 41)", &mut vm).unwrap();
+        vm.eval("assert(F(20) == 41)").unwrap();
     });
 }
 
@@ -309,10 +306,10 @@ fn spawn(n) {
 }
 "#, |vm| {
         vm.gc_collect();
-        let before = vm.gc.live_count();
-        umbra::run_with_vm("spawn(2000)", vm).unwrap();
+        let before = vm.gc_count();
+        vm.eval("spawn(2000)").unwrap();
         vm.gc_collect();
-        let after = vm.gc.live_count();
+        let after = vm.gc_count();
         assert!(after < before + 100, "suspended coroutines leaked: {before} -> {after}");
     });
 }
@@ -330,13 +327,13 @@ fn spawn() {
 "#, |vm| {
         // Unreachable natives and coroutines are collected: their weak-key
         // entries disappear.
-        umbra::run_with_vm("spawn()", vm).unwrap();
+        vm.eval("spawn()").unwrap();
         vm.gc_collect();
-        umbra::run_with_vm("var n = 0 for k in pairs(WEAK) { n++ } assert(n == 0, n)", vm).unwrap();
+        vm.eval("var n = 0 for k in pairs(WEAK) { n++ } assert(n == 0, n)").unwrap();
         // The wrapper is the only reference to its coroutine.
-        umbra::run_with_vm("assert(W() == 1)", vm).unwrap();
+        vm.eval("assert(W() == 1)").unwrap();
         vm.gc_collect();
-        umbra::run_with_vm("for i = 1, 3000 { let t = {i} } assert(W() == 2) assert(W() == 3)", vm).unwrap();
+        vm.eval("for i = 1, 3000 { let t = {i} } assert(W() == 2) assert(W() == 3)").unwrap();
     });
 }
 

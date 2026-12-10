@@ -21,14 +21,6 @@ pub enum GcPhase { Pause, Propagate, Atomic, Sweep }
 #[inline(always)]
 fn is_white(c: GcColor) -> bool { matches!(c, GcColor::WhiteA | GcColor::WhiteB) }
 
-// Nonzero while any collection cycle is in progress on this thread. The
-// write barrier's fast path is a single load+branch on this; the slow path
-// re-checks the running VM's phase, so a paused VM's stores stay cheap even
-// while another VM on the same thread is mid-cycle.
-thread_local! {
-    pub(crate) static GC_ACTIVE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
 // Every heap object starts with this header (the structs in vm.rs are
 // repr(C) with `gc` first, so the object pointer IS the header pointer).
 // Marking reads color/kind through the value pointer itself — no side-table
@@ -303,7 +295,9 @@ impl Gc {
 
     pub fn phase(&self) -> GcPhase { self.phase }
     pub fn live_count(&self) -> usize { self.count }
+    #[cfg(test)]
     pub fn max_step_work(&self) -> usize { self.max_step_work }
+    #[cfg(test)]
     pub fn last_cycle_work(&self) -> usize { self.last_cycle_work }
 
     // Advance the state machine by roughly bytes_since_step * stepmul/100
@@ -360,7 +354,6 @@ impl Gc {
         // a full gap on top of whatever the in-flight cycle already spanned.
         self.alloc_count = 0;
         self.alloc_bytes = 0;
-        GC_ACTIVE.with(|a| a.set(a.get() + 1));
         for v in roots { self.mark_value(v); }
     }
 
@@ -530,7 +523,6 @@ impl Gc {
 
     fn finish_cycle(&mut self) {
         self.phase = GcPhase::Pause;
-        GC_ACTIVE.with(|a| a.set(a.get().saturating_sub(1)));
         self.live_after_collect = self.count;
         self.live_bytes_after_collect = self.live_bytes;
         self.last_cycle_work = self.cycle_work;
@@ -588,10 +580,7 @@ impl Gc {
         self.bytes_since_step = 0;
         self.live_after_collect = 0;
         self.live_bytes_after_collect = 0;
-        if self.phase != GcPhase::Pause {
-            self.phase = GcPhase::Pause;
-            GC_ACTIVE.with(|a| a.set(a.get().saturating_sub(1)));
-        }
+        self.phase = GcPhase::Pause;
     }
 
     // The GC pointer inside a value, if it has one.
@@ -609,10 +598,7 @@ impl Gc {
     }
 
     // A GC-tracked value still White (either shade) hasn't been marked
-    // reachable this cycle. Objects allocated without a Vm (CURRENT_VM null)
-    // are never linked into the list, so they can't be swept — but they can
-    // sit in weak tables, and treating them as collectable matches what a
-    // registered dead object gets.
+    // reachable this cycle.
     #[inline(always)]
     pub(crate) fn is_white_value(&self, v: Value) -> bool {
         match Self::gc_ptr(v) {
@@ -643,7 +629,7 @@ impl Gc {
     // already have scanned past it (a black table, a closure's upvalue
     // array, the globals table) marks the value now instead of letting the
     // sweep free a live object. Cheap when idle: callers gate this behind a
-    // single GC_ACTIVE/color check, and it early-outs unless a cycle is
+    // single color check, and it early-outs unless a cycle is
     // actually marking. During the sweep it does nothing: every value a
     // program can store then is live (a survivor or a newborn of the
     // current white), and marking would leave objects gray/black past the
@@ -665,6 +651,7 @@ impl Gc {
     // both the stored value and a heap-allocated key need marking. Keys
     // matter too — a white string key in a black table would dangle after
     // the sweep just like a white value would.
+    #[cold]
     #[inline(never)]
     pub(crate) fn barrier_store(&mut self, key: Value, val: Value) {
         if !self.marking() { return; }
@@ -867,13 +854,17 @@ fn table_weak_mode(t: &crate::vm::Table) -> (bool, bool) {
 mod tests {
     use super::*;
 
+    fn run(vm: &mut crate::vm::Vm, src: &str) {
+        crate::embed::exec(vm, src, None).unwrap();
+    }
+
     // Storing a white object into a black (already-scanned) table mid-cycle
     // must mark it through the write barrier; without it the sweep frees a
     // reachable object and t.x dangles.
     #[test]
     fn gc_write_barrier_keeps_white_stored_into_black_table() {
         let mut vm = crate::vm::Vm::new();
-        crate::run_with_vm("t = {}", &mut vm).unwrap();
+        run(&mut vm, "t = {}");
         let t_val = vm.globals.get_str("t").unwrap();
         let t_hdr = t_val.as_table().unwrap() as *const GcHeader;
 
@@ -889,11 +880,11 @@ mod tests {
         assert_ne!(vm.gc.phase(), GcPhase::Pause, "cycle finished before t blackened");
         assert_eq!(unsafe { (*t_hdr).color }, GcColor::Black);
 
-        crate::run_with_vm("t.x = { y = 7 }", &mut vm).unwrap();
+        run(&mut vm, "t.x = { y = 7 }");
         vm.gc_collect();
         // Reuse the freed slot if the barrier missed the store.
-        crate::run_with_vm("for i = 1, 2000 { let g = { i } }", &mut vm).unwrap();
-        crate::run_with_vm("assert(t.x.y == 7)", &mut vm).unwrap();
+        run(&mut vm, "for i = 1, 2000 { let g = { i } }");
+        run(&mut vm, "assert(t.x.y == 7)");
     }
 
     // The incremental collector must bound each step: in a churn loop the
@@ -902,12 +893,9 @@ mod tests {
     #[test]
     fn gc_incremental_steps_bound_max_pause() {
         let mut vm = crate::vm::Vm::new();
-        crate::run_with_vm(
-            r#"let keep = {}
+        run(&mut vm, r#"let keep = {}
 for i = 1, 100000 { keep[i] = { i } }
-for i = 1, 5000000 { let t = { i } }"#,
-            &mut vm,
-        ).unwrap();
+for i = 1, 5000000 { let t = { i } }"#);
         let max_step = vm.gc.max_step_work();
         let cycle = vm.gc.last_cycle_work();
         assert!(cycle > 0, "no incremental cycle ran during churn");

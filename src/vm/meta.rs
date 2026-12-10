@@ -62,19 +62,19 @@ impl Vm {
                 (t.raw_get(key), t.metatable)
             };
             if !existing.is_nil() {
-                unsafe { table_ref(current) }.raw_set(key, val);
+                unsafe { table_ref(current) }.raw_set(key, val, &mut self.gc);
                 return Ok(());
             }
             let mt_ptr = match mt_ptr {
                 None => {
-                    if !unsafe { table_ref(current) }.try_set(key, val) { return Err(bad_key_err(key)); }
+                    if !unsafe { table_ref(current) }.try_set(key, val, &mut self.gc) { return Err(bad_key_err(key)); }
                     return Ok(());
                 }
                 Some(p) => p,
             };
             let mm = unsafe { (*mt_ptr).raw_get(self.k_newindex) };
             if mm.is_nil() {
-                if !unsafe { table_ref(current) }.try_set(key, val) { return Err(bad_key_err(key)); }
+                if !unsafe { table_ref(current) }.try_set(key, val, &mut self.gc) { return Err(bad_key_err(key)); }
                 return Ok(());
             }
             if mm.is_table() {
@@ -106,8 +106,7 @@ impl Vm {
         let mm = self.get_mm2(left, right, "__concat");
         if mm.is_nil() {
             let bad = if !left.is_string() && !left.is_number() { left } else { right };
-            return Err(VmError::RuntimeError(format!(
-                "attempt to concatenate a {} value", bad.type_name())));
+            return Err(VmError::Concat(bad));
         }
         let res = self.call_value_multi(mm, &[left, right])?;
         Ok(res.into_iter().next().unwrap_or(Value::nil()))
@@ -135,8 +134,7 @@ impl Vm {
         }
         let mm = self.get_mm2(a, b, "__lt");
         if mm.is_nil() {
-            return Err(VmError::RuntimeError(format!(
-                "attempt to compare {} with {}", a.type_name(), b.type_name())));
+            return Err(VmError::Compare(a, b));
         }
         let res = self.call_value_multi(mm, &[a, b])?;
         Ok(res.into_iter().next().unwrap_or(Value::nil()).is_truthy())
@@ -158,8 +156,7 @@ impl Vm {
             let res = self.call_value_multi(mm_lt, &[b, a])?;
             return Ok(!res.into_iter().next().unwrap_or(Value::nil()).is_truthy());
         }
-        Err(VmError::RuntimeError(format!(
-            "attempt to compare {} with {}", a.type_name(), b.type_name())))
+        Err(VmError::Compare(a, b))
     }
 
     // Op::Interp over the registers lo..=hi. Values are re-read from

@@ -12,14 +12,6 @@ pub(crate) fn coerce_num_str(v: Value) -> String {
     else { crate::value::lua_float_str(v.as_float().unwrap()) }
 }
 
-// __tostring-aware stringification shared by print/tostring/string.format.
-pub(crate) fn tostring_value(v: Value) -> VmResult<String> {
-    if v.is_table() {
-        if let Some(r) = with_current_vm(|vm| vm.tostring(v)) { return r; }
-    }
-    Ok(plain_tostring(v))
-}
-
 // Stringification without metamethods.
 pub(crate) fn plain_tostring(v: Value) -> String {
     if v.is_string() { return unsafe { string_ref(v) }.to_owned(); }
@@ -31,7 +23,8 @@ pub(crate) fn plain_tostring(v: Value) -> String {
 }
 
 impl Vm {
-    // Lua's luaL_tolstring: __tostring when the value has one (it must
+    // __tostring-aware stringification shared by print/tostring/format
+    // (Lua's luaL_tolstring): __tostring when the value has one (it must
     // return a string or a number), else the plain form.
     pub(crate) fn tostring(&mut self, v: Value) -> VmResult<String> {
         if v.is_table() {
@@ -47,11 +40,16 @@ impl Vm {
     }
 }
 
-pub(crate) fn float_to_int_or_float(f: f64) -> Value {
+// A number in i64 range or a value parsed from a numeral, before boxing
+// (Vm::num_value): integer and float subtypes stay distinct, as in Lua.
+#[derive(Clone, Copy)]
+pub(crate) enum Num { Int(i64), Float(f64) }
+
+pub(crate) fn float_to_int_or_float(f: f64) -> Num {
     if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
-        make_int_via_current_vm(f as i64)
+        Num::Int(f as i64)
     } else {
-        Value::float(f)
+        Num::Float(f)
     }
 }
 
@@ -69,7 +67,7 @@ pub(crate) fn int_val(v: Value) -> VmResult<i64> {
 // Lua's lua_stringtonumber: full-string parse of a decimal or hex numeral
 // (leading/trailing whitespace allowed, hex ints wrap, 'inf'/'nan' rejected
 // like l_str2d's 'n' check). Returns None on any trailing junk.
-pub(crate) fn str_to_number(s: &str) -> Option<Value> {
+pub(crate) fn str_to_number(s: &str) -> Option<Num> {
     // C isspace only (Lua's lisspace), not Unicode White_Space.
     let s = s.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'));
     let (neg, body) = match s.strip_prefix('-') { Some(r) => (true, r), None => (false, s) };
@@ -79,10 +77,10 @@ pub(crate) fn str_to_number(s: &str) -> Option<Value> {
             let mut n: u64 = 0;
             for c in hex.bytes() { n = n.wrapping_mul(16).wrapping_add((c as char).to_digit(16).unwrap() as u64); }
             let n = n as i64;
-            return Some(make_int_via_current_vm(if neg { n.wrapping_neg() } else { n }));
+            return Some(Num::Int(if neg { n.wrapping_neg() } else { n }));
         }
         if let Ok(f) = crate::lexer::parse_hex_float(body) {
-            return Some(Value::float(if neg { -f } else { f }));
+            return Some(Num::Float(if neg { -f } else { f }));
         }
         return None;
     }
@@ -92,8 +90,8 @@ pub(crate) fn str_to_number(s: &str) -> Option<Value> {
         .is_some_and(|b| b == b'n' || b == b'N') {
         return None;
     }
-    if let Ok(n) = s.parse::<i64>() { return Some(make_int_via_current_vm(n)); }
-    if let Ok(f) = s.parse::<f64>() { return Some(Value::float(f)); }
+    if let Ok(n) = s.parse::<i64>() { return Some(Num::Int(n)); }
+    if let Ok(f) = s.parse::<f64>() { return Some(Num::Float(f)); }
     None
 }
 
@@ -122,7 +120,7 @@ pub(crate) fn value_lt(a: Value, b: Value) -> VmResult<bool> {
     if a.is_string() && b.is_string() {
         return Ok(unsafe { string_ref(a) } < unsafe { string_ref(b) });
     }
-    Err(VmError::RuntimeError(format!("attempt to compare {} with {}", a.type_name(), b.type_name())))
+    Err(VmError::Compare(a, b))
 }
 
 pub(crate) fn value_le(a: Value, b: Value) -> VmResult<bool> {
@@ -131,5 +129,5 @@ pub(crate) fn value_le(a: Value, b: Value) -> VmResult<bool> {
     if a.is_string() && b.is_string() {
         return Ok(unsafe { string_ref(a) } <= unsafe { string_ref(b) });
     }
-    Err(VmError::RuntimeError(format!("attempt to compare {} with {}", a.type_name(), b.type_name())))
+    Err(VmError::Compare(a, b))
 }

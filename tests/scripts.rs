@@ -1,6 +1,6 @@
 //! Golden script tests.
 //!
-//! Every `tests/scripts/**/*.umbra` runs through `umbra::run_capture` and is
+//! Every `tests/scripts/**/*.umbra` runs through a fresh `umbra::Umbra` and is
 //! checked against a sibling expectation file:
 //! - `<name>.out`: the exact printed output, one `print` line per line;
 //! - `<name>.err`: the script must fail; each non-empty line must be a
@@ -9,6 +9,8 @@
 //! `UMBRA_BLESS=1 cargo test --test scripts` rewrites the expectations from
 //! the actual results. Positional arguments filter cases by substring of their
 //! path relative to `tests/scripts` (e.g. `cargo test --test scripts -- gc/`).
+
+mod common;
 
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
@@ -148,7 +150,7 @@ fn run_case(script: &Path, bless: bool) -> Outcome {
     let expected_out = fs::read_to_string(&out_path).ok();
     let expected_err = fs::read_to_string(&err_path).ok();
 
-    let actual = match panic::catch_unwind(AssertUnwindSafe(|| umbra::run_capture(&src))) {
+    let actual = match panic::catch_unwind(AssertUnwindSafe(|| common::run_capture(&src).map_err(|e| e.to_string()))) {
         Ok(r) => r,
         Err(payload) => {
             let msg = payload

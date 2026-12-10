@@ -313,9 +313,9 @@ fn api_pcall_invokes_callable_tables() {
 fn api_cross_state_reentry_keeps_allocations_on_their_own_vm() {
     use std::ffi::{CStr, CString};
 
-    // A registered fn that runs a script on a *second* state: without
-    // CURRENT_VM save/restore, the outer script's later allocations are
-    // registered on the inner VM's GC and dangle after it collects.
+    // A registered fn that runs a script on a *second* state: the outer
+    // script's later allocations must stay on the outer VM's GC, not be
+    // registered on the inner one and dangle after it collects.
     static mut INNER: *mut api::UmbraState = std::ptr::null_mut();
     unsafe extern "C" fn cross(U: *mut api::UmbraState) -> std::ffi::c_int {
         let src = CString::new("q = 1").unwrap();

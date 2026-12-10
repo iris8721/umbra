@@ -138,7 +138,7 @@ impl Vm {
     // Runs `fn_val` in an isolated frame above the active call stack, so a
     // metamethod invocation mid-instruction can't clobber the caller's
     // registers.
-    pub fn call_value_isolated(&mut self, fn_val: Value, args: &[Value]) -> VmResult<Vec<Value>> {
+    pub(crate) fn call_value_isolated(&mut self, fn_val: Value, args: &[Value]) -> VmResult<Vec<Value>> {
         if self.poisoned {
             return Err(VmError::RuntimeError("VM is poisoned by a previous internal error".into()));
         }
@@ -155,11 +155,7 @@ impl Vm {
 
     pub(crate) fn call_value_isolated_inner(&mut self, fn_val: Value, args: &[Value]) -> VmResult<Vec<Value>> {
         if let Some(cfn) = get_cfn(fn_val) {
-            // Same save/restore as run(): the cfn may reenter the API on a
-            // different state and leave CURRENT_VM pointing at it.
-            let prev_vm = CURRENT_VM.with(|c| c.replace(self as *mut Vm));
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cfn.call(args)));
-            CURRENT_VM.with(|c| c.set(prev_vm));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cfn.call(self, args)));
             return match result {
                 Ok(r) => r,
                 Err(payload) => {
@@ -328,7 +324,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    pub fn push_frame(&mut self, proto: *const Proto, upvals_ptr: *mut Value, upvals_len: usize, base: usize, nargs: usize, expected: u8) -> VmResult<()> {
+    pub(crate) fn push_frame(&mut self, proto: *const Proto, upvals_ptr: *mut Value, upvals_len: usize, base: usize, nargs: usize, expected: u8) -> VmResult<()> {
         if self.frames.len() >= MAX_FRAMES { return Err(VmError::StackOverflow); }
         let p = unsafe { &*proto };
         let needed = base + p.max_regs as usize + 8;
@@ -401,12 +397,15 @@ pub struct NativeFn {
     pub(crate) f: Box<NativeFnImpl>,
 }
 
-pub type NativeFnImpl = dyn Fn(&[Value], &[Value]) -> VmResult<Vec<Value>>;
+// Natives receive the running VM explicitly: (vm, upvals, args).
+pub(crate) type NativeFnImpl = dyn Fn(&mut Vm, &[Value], &[Value]) -> VmResult<Vec<Value>>;
 
 impl NativeFn {
+    // `self` lives in the GC heap, not in `vm`, so it may be borrowed across
+    // the call; see get_cfn for why it stays allocated meanwhile.
     #[inline(always)]
-    pub fn call(&self, args: &[Value]) -> VmResult<Vec<Value>> {
-        (self.f)(&self.upvals, args)
+    pub(crate) fn call(&self, vm: &mut Vm, args: &[Value]) -> VmResult<Vec<Value>> {
+        (self.f)(vm, &self.upvals, args)
     }
 }
 
@@ -422,11 +421,15 @@ pub(crate) fn native_ptr(v: Value) -> Option<*mut NativeFn> {
     Some((raw & !NATIVE_BIT) as *mut NativeFn)
 }
 
+// The reference is valid only while `v` is reachable from a GC root. Every
+// dispatcher keeps the callee rooted for the whole call (the caller's
+// register window, the host stack, or the running coroutine), so a native
+// may run a full collection without freeing itself or its upvalues.
 pub(crate) fn get_cfn(v: Value) -> Option<&'static NativeFn> {
     native_ptr(v).map(|p| unsafe { &*p })
 }
 
-pub fn get_closure(v: Value) -> Option<*const Proto> {
+pub(crate) fn get_closure(v: Value) -> Option<*const Proto> {
     if v.is_userdata() {
         let raw = v.as_userdata().unwrap() as u64;
         if raw & NATIVE_BIT != 0 { return None; }
@@ -457,10 +460,4 @@ pub(crate) fn get_proto_callable(v: Value) -> Option<CallableProto> {
         return Some(CallableProto { proto: unsafe { (*lc).proto }, upvals_ptr: ptr, upvals_len: len });
     }
     None
-}
-
-/// The native function behind `v`, if it is one. The reference is valid
-/// while `v` stays reachable (natives are garbage-collected).
-pub fn get_cfn_pub(v: Value) -> Option<&'static NativeFn> {
-    get_cfn(v)
 }

@@ -3,27 +3,27 @@ use super::*;
 pub(crate) fn open(vm: &mut Vm) {
     let io_table_ptr = vm.gc.new_table();
 
-    let v_io_write = vm.make_cfn_val(|args| {
+    let v_io_write = vm.make_cfn_val(|vm, args| {
         let mut out = String::new();
         for &v in args {
             if v.is_string() { out.push_str(unsafe { string_ref(v) }); }
             else if v.is_number() { out.push_str(&format!("{v}")); }
             else { return Err(VmError::RuntimeError("io.write: string or number expected".into())); }
         }
-        emit_line(out, false);
+        vm.emit_line(&out, false);
         Ok(vec![])
     });
-    let v_io_read = vm.make_cfn_val(|args| {
+    let v_io_read = vm.make_cfn_val(|vm, args| {
         let fmts: Vec<Value> = if args.is_empty() { vec![Value::nil()] } else { args.to_vec() };
         let mut out = Vec::new();
         for fv in fmts {
-            let v = read_stdin_format(&fv)?;
+            let v = read_stdin_format(vm, &fv)?;
             if v.is_nil() { return Ok(vec![Value::nil()]); }
             out.push(v);
         }
         Ok(out)
     });
-    let v_io_open = vm.make_cfn_val(|args| {
+    let v_io_open = vm.make_cfn_val(|vm, args| {
         let path = str_arg(args, 0, "io.open")?.to_owned();
         let mode = match args.get(1) {
             None => "r".to_owned(),
@@ -44,139 +44,120 @@ pub(crate) fn open(vm: &mut Vm) {
         }
         let file = match opts.open(&path) {
             Ok(f) => f,
-            Err(e) => return Ok(vec![Value::nil(), alloc_string_val(&format!("{path}: {e}"))]),
+            Err(e) => return Ok(vec![Value::nil(), vm.alloc_str(&format!("{path}: {e}"))]),
         };
         let file = std::rc::Rc::new(std::cell::RefCell::new(Some(file)));
 
-        let handle_val = CURRENT_VM.with(|c| -> Value {
-            let vm_ptr = c.get();
-            if vm_ptr.is_null() { return Value::nil(); }
-            let vm = unsafe { &mut *vm_ptr };
-
-            let f = file.clone();
-            let v_read = vm.make_cfn_val(move |args| {
-                let mut guard = f.borrow_mut();
-                let file = guard.as_mut()
-                    .ok_or_else(|| VmError::RuntimeError("attempt to use a closed file".into()))?;
-                let fmts: Vec<Value> = if args.len() <= 1 { vec![Value::nil()] } else { args[1..].to_vec() };
-                let mut out = Vec::new();
-                for fv in fmts {
-                    let v = read_file_format(file, &fv, binary)?;
-                    if v.is_nil() { return Ok(vec![Value::nil()]); }
-                    out.push(v);
-                }
-                Ok(out)
-            });
-
-            // The handle table exists before the method closures so
-            // file:write can return it (Lua returns the file for chaining).
-            let ft_ptr = vm.gc.new_table();
-            let handle = Value::table(ft_ptr);
-
-            let f = file.clone();
-            // The handle is an upvalue (traced), not a Rust capture: the
-            // handle table and this method reference each other.
-            let v_write = vm.make_native_closure(vec![handle], move |up, args| {
-                let mut guard = f.borrow_mut();
-                let file = guard.as_mut()
-                    .ok_or_else(|| VmError::RuntimeError("attempt to use a closed file".into()))?;
-                use std::io::Write;
-                let mut out: Vec<u8> = Vec::new();
-                for &v in args.get(1..).unwrap_or(&[]) {
-                    if v.is_string() { out.extend_from_slice(unsafe { string_ref(v) }.as_bytes()); }
-                    else if v.is_bytes() { out.extend_from_slice(&unsafe { bytes_ref(v) }.data); }
-                    else if v.is_number() { out.extend_from_slice(format!("{v}").as_bytes()); }
-                    else { return Err(VmError::RuntimeError("file:write: string, bytes or number expected".into())); }
-                }
-                file.write_all(&out)
-                    .map_err(|e| VmError::RuntimeError(format!("file:write: {e}")))?;
-                Ok(vec![up[0]])
-            });
-
-            let f = file.clone();
-            let v_close = vm.make_cfn_val(move |_args| {
-                f.borrow_mut().take();
-                Ok(vec![Value::bool(true)])
-            });
-
-            let f = file.clone();
-            let v_lines = vm.make_cfn_val(move |_args| {
-                let f = f.clone();
-                let iter_val = CURRENT_VM.with(|c| {
-                    let vm_ptr = c.get();
-                    if vm_ptr.is_null() { return Value::nil(); }
-                    unsafe { &mut *vm_ptr }.make_cfn_val(move |_args| {
-                        let mut guard = f.borrow_mut();
-                        let file = guard.as_mut()
-                            .ok_or_else(|| VmError::RuntimeError("attempt to use a closed file".into()))?;
-                        match read_line_from_file(file)? {
-                            // Lua closes the file when its lines iterator
-                            // reaches EOF.
-                            None => { guard.take(); Ok(vec![Value::nil()]) }
-                            Some(mut l) => {
-                                while l.last().is_some_and(|&c| c == b'\n' || c == b'\r') { l.pop(); }
-                                Ok(vec![alloc_string_val(&String::from_utf8_lossy(&l))])
-                            }
-                        }
-                    })
-                });
-                Ok(vec![iter_val])
-            });
-
-            let ft = unsafe { &mut *(ft_ptr as *mut Table) };
-            let k = vm.intern("read");  ft.raw_set(k, v_read);
-            let k = vm.intern("write"); ft.raw_set(k, v_write);
-            let k = vm.intern("close"); ft.raw_set(k, v_close);
-            let k = vm.intern("lines"); ft.raw_set(k, v_lines);
-            handle
+        let f = file.clone();
+        let v_read = vm.make_cfn_val(move |vm, args| {
+            let mut guard = f.borrow_mut();
+            let file = guard.as_mut()
+                .ok_or_else(|| VmError::RuntimeError("attempt to use a closed file".into()))?;
+            let fmts: Vec<Value> = if args.len() <= 1 { vec![Value::nil()] } else { args[1..].to_vec() };
+            let mut out = Vec::new();
+            for fv in fmts {
+                let v = read_file_format(vm, file, &fv, binary)?;
+                if v.is_nil() { return Ok(vec![Value::nil()]); }
+                out.push(v);
+            }
+            Ok(out)
         });
-        Ok(vec![handle_val])
+
+        // The handle table exists before the method closures so
+        // file:write can return it (Lua returns the file for chaining).
+        let ft_ptr = vm.gc.new_table();
+        let handle = Value::table(ft_ptr);
+
+        let f = file.clone();
+        // The handle is an upvalue (traced), not a Rust capture: the
+        // handle table and this method reference each other.
+        let v_write = vm.make_native_closure(vec![handle], move |_, up, args| {
+            let mut guard = f.borrow_mut();
+            let file = guard.as_mut()
+                .ok_or_else(|| VmError::RuntimeError("attempt to use a closed file".into()))?;
+            use std::io::Write;
+            let mut out: Vec<u8> = Vec::new();
+            for &v in args.get(1..).unwrap_or(&[]) {
+                if v.is_string() { out.extend_from_slice(unsafe { string_ref(v) }.as_bytes()); }
+                else if v.is_bytes() { out.extend_from_slice(&unsafe { bytes_ref(v) }.data); }
+                else if v.is_number() { out.extend_from_slice(format!("{v}").as_bytes()); }
+                else { return Err(VmError::RuntimeError("file:write: string, bytes or number expected".into())); }
+            }
+            file.write_all(&out)
+                .map_err(|e| VmError::RuntimeError(format!("file:write: {e}")))?;
+            Ok(vec![up[0]])
+        });
+
+        let f = file.clone();
+        let v_close = vm.make_cfn_val(move |_, _| {
+            f.borrow_mut().take();
+            Ok(vec![Value::bool(true)])
+        });
+
+        let f = file.clone();
+        let v_lines = vm.make_cfn_val(move |vm, _| {
+            let f = f.clone();
+            let iter_val = vm.make_cfn_val(move |vm, _| {
+                let mut guard = f.borrow_mut();
+                let file = guard.as_mut()
+                    .ok_or_else(|| VmError::RuntimeError("attempt to use a closed file".into()))?;
+                match read_line_from_file(file)? {
+                    // Lua closes the file when its lines iterator
+                    // reaches EOF.
+                    None => { guard.take(); Ok(vec![Value::nil()]) }
+                    Some(mut l) => {
+                        while l.last().is_some_and(|&c| c == b'\n' || c == b'\r') { l.pop(); }
+                        Ok(vec![vm.alloc_str(&String::from_utf8_lossy(&l))])
+                    }
+                }
+            });
+            Ok(vec![iter_val])
+        });
+
+        let ft = unsafe { &mut *(ft_ptr as *mut Table) };
+        let k = vm.intern("read");  ft.raw_set(k, v_read, &mut vm.gc);
+        let k = vm.intern("write"); ft.raw_set(k, v_write, &mut vm.gc);
+        let k = vm.intern("close"); ft.raw_set(k, v_close, &mut vm.gc);
+        let k = vm.intern("lines"); ft.raw_set(k, v_lines, &mut vm.gc);
+        Ok(vec![handle])
     });
-    let v_io_lines = vm.make_cfn_val(|args| {
+    let v_io_lines = vm.make_cfn_val(|vm, args| {
         let path = str_arg(args, 0, "io.lines")?.to_owned();
         let file = match std::fs::File::open(&path) {
             Ok(f) => f,
             Err(e) => return Err(VmError::RuntimeError(format!("io.lines: cannot open '{path}': {e}"))),
         };
         let file = std::rc::Rc::new(std::cell::RefCell::new(Some(file)));
-        let iter_val = CURRENT_VM.with(|c| {
-            let vm_ptr = c.get();
-            if vm_ptr.is_null() { return Value::nil(); }
-            unsafe { &mut *vm_ptr }.make_cfn_val(move |_args| {
-                let mut guard = file.borrow_mut();
-                let f = guard.as_mut()
-                    .ok_or_else(|| VmError::RuntimeError("attempt to use a closed file".into()))?;
-                match read_line_from_file(f)? {
-                    None => { guard.take(); Ok(vec![Value::nil()]) }
-                    Some(mut l) => {
-                        while l.last().is_some_and(|&c| c == b'\n' || c == b'\r') { l.pop(); }
-                        Ok(vec![alloc_string_val(&String::from_utf8_lossy(&l))])
-                    }
+        let iter_val = vm.make_cfn_val(move |vm, _| {
+            let mut guard = file.borrow_mut();
+            let f = guard.as_mut()
+                .ok_or_else(|| VmError::RuntimeError("attempt to use a closed file".into()))?;
+            match read_line_from_file(f)? {
+                None => { guard.take(); Ok(vec![Value::nil()]) }
+                Some(mut l) => {
+                    while l.last().is_some_and(|&c| c == b'\n' || c == b'\r') { l.pop(); }
+                    Ok(vec![vm.alloc_str(&String::from_utf8_lossy(&l))])
                 }
-            })
+            }
         });
         Ok(vec![iter_val])
     });
-    let v_io_close = vm.make_cfn_val(|args| {
+    let v_io_close = vm.make_cfn_val(|vm, args| {
         let h = args.first().copied().unwrap_or(Value::nil());
         if !h.is_table() { return Err(VmError::RuntimeError("io.close: file expected".into())); }
-        let close = unsafe { table_ref(h) }.raw_get(alloc_string_val("close"));
-        CURRENT_VM.with(|c| {
-            let vm_ptr = c.get();
-            if vm_ptr.is_null() { return Err(VmError::RuntimeError("no VM context".into())); }
-            unsafe { &mut *vm_ptr }.call_value_isolated(close, &[h])
-        })
+        let close = unsafe { table_ref(h) }.raw_get(vm.intern("close"));
+        vm.call_value_isolated(close, &[h])
     });
     {
         let iot = unsafe { &mut *(io_table_ptr as *mut Table) };
-        let k = vm.intern("write"); iot.raw_set(k, v_io_write);
-        let k = vm.intern("read");  iot.raw_set(k, v_io_read);
-        let k = vm.intern("open");  iot.raw_set(k, v_io_open);
-        let k = vm.intern("lines"); iot.raw_set(k, v_io_lines);
-        let k = vm.intern("close"); iot.raw_set(k, v_io_close);
+        let k = vm.intern("write"); iot.raw_set(k, v_io_write, &mut vm.gc);
+        let k = vm.intern("read");  iot.raw_set(k, v_io_read, &mut vm.gc);
+        let k = vm.intern("open");  iot.raw_set(k, v_io_open, &mut vm.gc);
+        let k = vm.intern("lines"); iot.raw_set(k, v_io_lines, &mut vm.gc);
+        let k = vm.intern("close"); iot.raw_set(k, v_io_close, &mut vm.gc);
     }
     let k_io = vm.intern("io");
-    vm.globals.raw_set(k_io, Value::table(io_table_ptr));
+    vm.globals.raw_set(k_io, Value::table(io_table_ptr), &mut vm.gc);
 }
 
 // No BufReader: the same File is shared (via Rc<RefCell<>>) between a file
@@ -203,7 +184,7 @@ fn read_line_from_file(file: &mut std::fs::File) -> VmResult<Option<Vec<u8>>> {
 // Lua's str_to_number on a maximal prefix: returns (value, bytes consumed
 // from the start of `s`, leading whitespace included). Accepts decimal
 // ints/floats, hex ints (wrapping) and hex floats, inf/nan.
-fn str_to_number_prefix(s: &str) -> Option<(Value, usize)> {
+fn str_to_number_prefix(s: &str) -> Option<(Num, usize)> {
     let ws = s.len() - s.trim_start().len();
     let t = s.trim_start();
     // Try every prefix length, longest first — cheap because numeric prefixes
@@ -218,18 +199,18 @@ fn str_to_number_prefix(s: &str) -> Option<(Value, usize)> {
                 let mut n: u64 = 0;
                 for c in hex.bytes() { n = n.wrapping_mul(16).wrapping_add((c as char).to_digit(16).unwrap() as u64); }
                 let n = n as i64;
-                return Some((make_int_via_current_vm(if neg { n.wrapping_neg() } else { n }), ws + end));
+                return Some((Num::Int(if neg { n.wrapping_neg() } else { n }), ws + end));
             }
             if let Ok(f) = crate::lexer::parse_hex_float(body) {
-                return Some((Value::float(if neg { -f } else { f }), ws + end));
+                return Some((Num::Float(if neg { -f } else { f }), ws + end));
             }
             continue;
         }
         if let Ok(n) = cand.parse::<i64>() {
-            return Some((make_int_via_current_vm(n), ws + end));
+            return Some((Num::Int(n), ws + end));
         }
         if let Ok(f) = cand.parse::<f64>() {
-            return Some((Value::float(f), ws + end));
+            return Some((Num::Float(f), ws + end));
         }
     }
     None
@@ -237,7 +218,7 @@ fn str_to_number_prefix(s: &str) -> Option<(Value, usize)> {
 
 // Reads a Lua "n" format from a seekable file: skip whitespace, take the
 // longest valid numeric prefix, then seek back the unread tail.
-fn read_number_from_file(file: &mut std::fs::File) -> VmResult<Value> {
+fn read_number_from_file(file: &mut std::fs::File) -> VmResult<Option<Num>> {
     use std::io::{Read, Seek};
     let mut buf: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];
@@ -255,18 +236,18 @@ fn read_number_from_file(file: &mut std::fs::File) -> VmResult<Value> {
         }
     }
     let text = String::from_utf8_lossy(&buf);
-    let (v, used) = match str_to_number_prefix(&text) {
-        Some(r) => r,
-        None => (Value::nil(), 0),
+    let (n, used) = match str_to_number_prefix(&text) {
+        Some((n, used)) => (Some(n), used),
+        None => (None, 0),
     };
     let unread = buf.len() - used;
     if unread > 0 {
         let _ = file.seek(std::io::SeekFrom::Current(-(unread as i64)));
     }
-    Ok(v)
+    Ok(n)
 }
 
-fn read_file_format(file: &mut std::fs::File, fv: &Value, binary: bool) -> VmResult<Value> {
+fn read_file_format(vm: &mut Vm, file: &mut std::fs::File, fv: &Value, binary: bool) -> VmResult<Value> {
     use std::io::{Read, Seek};
     if fv.is_number() {
         let n = int_arg(*fv, "file:read")?;
@@ -278,14 +259,14 @@ fn read_file_format(file: &mut std::fs::File, fv: &Value, binary: bool) -> VmRes
                 Ok(0) => Ok(Value::nil()),
                 Ok(_) => {
                     let _ = file.seek(std::io::SeekFrom::Current(-1));
-                    Ok(if binary { alloc_bytes_new(0) } else { alloc_string_val("") })
+                    Ok(if binary { vm.alloc_bytes(Box::default()) } else { vm.alloc_str("") })
                 }
                 Err(e) => Err(VmError::RuntimeError(format!("file:read: {e}"))),
             };
         }
         let buf = read_up_to(file, n, "file:read")?;
         if buf.is_empty() { return Ok(Value::nil()); }
-        return Ok(if binary { alloc_bytes_val(&buf) } else { alloc_string_val(&String::from_utf8_lossy(&buf)) });
+        return Ok(if binary { vm.alloc_bytes(buf.into_boxed_slice()) } else { vm.alloc_str(&String::from_utf8_lossy(&buf)) });
     }
     let fmt = if fv.is_string() {
         unsafe { string_ref(*fv) }.trim_start_matches('*').to_owned()
@@ -299,33 +280,33 @@ fn read_file_format(file: &mut std::fs::File, fv: &Value, binary: bool) -> VmRes
             let mut buf = Vec::new();
             file.read_to_end(&mut buf)
                 .map_err(|e| VmError::RuntimeError(format!("file:read: {e}")))?;
-            Ok(if binary { alloc_bytes_val(&buf) }
-               else { alloc_string_val(&String::from_utf8_lossy(&buf)) })
+            Ok(if binary { vm.alloc_bytes(buf.into_boxed_slice()) }
+               else { vm.alloc_str(&String::from_utf8_lossy(&buf)) })
         }
-        "n" => read_number_from_file(file),
+        "n" => Ok(read_number_from_file(file)?.map_or(Value::nil(), |n| vm.num_value(n))),
         "l" => match read_line_from_file(file)? {
             None => Ok(Value::nil()),
             Some(mut l) => {
                 while l.last().is_some_and(|&c| c == b'\n' || c == b'\r') { l.pop(); }
-                Ok(if binary { alloc_bytes_val(&l) } else { alloc_string_val(&String::from_utf8_lossy(&l)) })
+                Ok(if binary { vm.alloc_bytes(l.into_boxed_slice()) } else { vm.alloc_str(&String::from_utf8_lossy(&l)) })
             }
         },
         "L" => match read_line_from_file(file)? {
             None => Ok(Value::nil()),
-            Some(l) => Ok(if binary { alloc_bytes_val(&l) } else { alloc_string_val(&String::from_utf8_lossy(&l)) }),
+            Some(l) => Ok(if binary { vm.alloc_bytes(l.into_boxed_slice()) } else { vm.alloc_str(&String::from_utf8_lossy(&l)) }),
         },
         _ => Err(VmError::RuntimeError(format!("file:read: invalid format '{fmt}'"))),
     }
 }
 
-fn read_stdin_format(fv: &Value) -> VmResult<Value> {
+fn read_stdin_format(vm: &mut Vm, fv: &Value) -> VmResult<Value> {
     use std::io::Read;
     if fv.is_number() {
         let n = int_arg(*fv, "io.read")?;
         if n < 0 { return Err(VmError::RuntimeError("io.read: invalid length".into())); }
         let buf = read_up_to(std::io::stdin().lock(), n, "io.read")?;
         if buf.is_empty() && n > 0 { return Ok(Value::nil()); }
-        return Ok(alloc_string_val(&String::from_utf8_lossy(&buf)));
+        return Ok(vm.alloc_str(&String::from_utf8_lossy(&buf)));
     }
     let fmt = if fv.is_string() {
         unsafe { string_ref(*fv) }.trim_start_matches('*').to_owned()
@@ -339,7 +320,7 @@ fn read_stdin_format(fv: &Value) -> VmResult<Value> {
             let mut buf = String::new();
             std::io::stdin().read_to_string(&mut buf)
                 .map_err(|e| VmError::RuntimeError(format!("io.read: {e}")))?;
-            Ok(alloc_string_val(&buf))
+            Ok(vm.alloc_str(&buf))
         }
         "n" => {
             // stdin isn't seekable, so the longest numeric prefix of the line
@@ -348,7 +329,7 @@ fn read_stdin_format(fv: &Value) -> VmResult<Value> {
             std::io::stdin().read_line(&mut line)
                 .map_err(|e| VmError::RuntimeError(format!("io.read: {e}")))?;
             match str_to_number_prefix(&line) {
-                Some((v, _)) => Ok(v),
+                Some((n, _)) => Ok(vm.num_value(n)),
                 None => Ok(Value::nil()),
             }
         }
@@ -358,7 +339,7 @@ fn read_stdin_format(fv: &Value) -> VmResult<Value> {
                 .map_err(|e| VmError::RuntimeError(format!("io.read: {e}")))?;
             if n == 0 { return Ok(Value::nil()); }
             if fmt == "l" { while line.ends_with('\n') || line.ends_with('\r') { line.pop(); } }
-            Ok(alloc_string_val(&line))
+            Ok(vm.alloc_str(&line))
         }
         _ => Err(VmError::RuntimeError(format!("io.read: invalid format '{fmt}'"))),
     }

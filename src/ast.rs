@@ -81,7 +81,6 @@ pub struct MethodCallExpr {
 pub enum Args {
     Exprs(Vec<Expr>),
     String(String),
-    Table(TableConstructor),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,10 +137,10 @@ pub enum Stmt {
     // closes[i] is true if names[i] was declared with a <close> attribute.
     Local    { mutable: bool, names: Vec<String>, closes: Vec<bool>, values: Vec<Expr>, line: u32 },
     Destructure { mutable: bool, fields: Vec<String>, value: Expr, line: u32 },
-    Do       { body: Block, line: u32 },
+    Do       { body: Block },
     // A desugared `switch`: like Do, but `break` inside it exits the switch
     // (while `continue` still targets the enclosing loop).
-    Switch   { body: Block, line: u32 },
+    Switch   { body: Block },
     While    { cond: Expr, body: Block, line: u32 },
     RepeatUntil { body: Block, cond: Expr, line: u32 },
     If       { cond: Expr, then: Block, elseifs: Vec<(Expr, Block)>, else_: Option<Block>, line: u32 },

@@ -24,6 +24,8 @@ impl std::fmt::Display for CompileError {
     }
 }
 
+impl std::error::Error for CompileError {}
+
 type CResult<T> = Result<T, CompileError>;
 
 fn err(msg: impl Into<String>, line: u32) -> CompileError {
@@ -117,7 +119,6 @@ fn scan_methodcall(m: &MethodCallExpr, in_closure: bool, depth: u32, out: &mut s
 fn scan_args(args: &Args, in_closure: bool, depth: u32, out: &mut std::collections::HashSet<String>, overflow: &mut bool) {
     match args {
         Args::Exprs(exprs) => for e in exprs { scan_expr(e, in_closure, depth, out, overflow); },
-        Args::Table(tc) => scan_expr(&Expr::Table(tc.clone()), in_closure, depth, out, overflow),
         Args::String(_) => {}
     }
 }
@@ -427,7 +428,7 @@ impl FnComp {
         let end = self.pc() as u32;
         for l in self.locals.drain(top..) {
             self.locvars.push(crate::chunk::LocVar {
-                name: l.name, reg: l.reg, start_pc: l.start_pc as u32, end_pc: end, boxed: l.boxed,
+                name: l.name, reg: l.reg, start_pc: l.start_pc as u32, end_pc: end,
             });
         }
         self.free_reg = new_free;
@@ -1520,7 +1521,6 @@ impl FnComp {
         let d = depth + 1;
         let args = |a: &Args| match a {
             Args::Exprs(v) => v.iter().any(|e| Self::has_incdec(e, d)),
-            Args::Table(tc) => Self::table_has_incdec(tc, d),
             Args::String(_) => false,
         };
         match e {
@@ -2143,12 +2143,6 @@ impl FnComp {
                 self.free_reg = arg_base + 1;
                 Ok((1, false))
             }
-            Args::Table(tc) => {
-                let te = self.compile_table(tc)?;
-                self.to_reg(te, Some(arg_base))?;
-                self.free_reg = arg_base + 1;
-                Ok((1, false))
-            }
         }
     }
 }
@@ -2314,7 +2308,7 @@ mod tests {
 
     #[test]
     fn vm_superinstructions_emitted() {
-        let (block, errs) = crate::parse("fn f(n) { if n < 2 { return n } return f(n - 1) }");
+        let (block, errs) = crate::parser::parse("fn f(n) { if n < 2 { return n } return f(n - 1) }");
         assert!(errs.is_empty());
         let proto = compile(block, None).unwrap();
         let dump = disasm(&proto);

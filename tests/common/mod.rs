@@ -5,27 +5,40 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use umbra::vm::Vm;
+use umbra::Umbra;
+
+/// Runs `src` in a fresh VM and returns its printed lines, or the error.
+pub fn run_capture(src: &str) -> Result<Vec<String>, umbra::Error> {
+    let (mut vm, log) = logging_vm();
+    vm.eval(src)?;
+    drop(vm);
+    Ok(Arc::try_unwrap(log).unwrap().into_inner().unwrap())
+}
 
 /// Runs `src` and returns its printed lines, panicking with the script on failure.
 pub fn capture(src: &str) -> Vec<String> {
-    umbra::run_capture(src).unwrap_or_else(|e| panic!("script failed: {e}\n{src}"))
+    run_capture(src).unwrap_or_else(|e| panic!("script failed: {e}\n{src}"))
 }
 
 pub fn assert_output(src: &str, expected: &[&str]) {
     assert_eq!(capture(src), expected, "script: {src}");
 }
 
+/// Runs `src` in a fresh VM, printing to stdout.
+pub fn run(src: &str) -> Result<(), umbra::Error> {
+    Umbra::new().eval(src).map(drop)
+}
+
 /// Runs `src`, which must fail to compile or run, and returns the error message.
 pub fn run_err(src: &str) -> String {
-    umbra::run(src).expect_err(src)
+    Umbra::new().eval(src).expect_err(src).to_string()
 }
 
 /// A VM whose `print` output is collected into the returned log.
-pub fn logging_vm() -> (Vm, Arc<Mutex<Vec<String>>>) {
+pub fn logging_vm() -> (Umbra, Arc<Mutex<Vec<String>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let sink = log.clone();
-    (Vm::new_with_print(move |l| sink.lock().unwrap().push(l)), log)
+    (Umbra::with_print(move |l| sink.lock().unwrap().push(l.to_owned())), log)
 }
 
 fn unique(tag: &str) -> String {

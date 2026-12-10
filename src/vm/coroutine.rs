@@ -71,7 +71,7 @@ impl Vm {
         let setup: VmResult<()> = if !co.started {
             co.started = true;
             if let Some(cfn) = get_cfn(co.fn_val) {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cfn.call(args))) {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cfn.call(self, args))) {
                     Ok(Ok(vals)) => { self.top_level_results = vals; Ok(()) }
                     Ok(Err(e)) => Err(e),
                     Err(payload) => {
