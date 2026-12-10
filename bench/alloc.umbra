@@ -1,0 +1,9 @@
+let live = {}
+for i = 1, 100000 { live[i] = {i} }
+var sum = 0
+for i = 1, 5000000 {
+    let t = {x = i, y = i + 1}
+    sum += t.x + t.y
+    if i % 50 == 0 { live[(i // 50) % 100000 + 1] = t }
+}
+print(sum)

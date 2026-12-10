@@ -1,0 +1,8 @@
+let parts = {}
+for i = 1, 200000 { parts[#parts + 1] = "w" .. i .. " " }
+let s = table.concat(parts)
+var n = 0
+for w in string.gmatch(s, "%a%d+") { n += #w }
+var acc = ""
+for i = 1, 20000 { acc = acc .. "x" }
+print(n, #acc)

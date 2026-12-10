@@ -1,0 +1,7 @@
+fn counter() { var c = 0 return || { c += 1 return c } }
+var total = 0
+for i = 1, 200000 {
+    let f = counter()
+    for j = 1, 10 { total += f() }
+}
+print(total)

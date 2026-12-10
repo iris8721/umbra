@@ -1,0 +1,7 @@
+let t = {}
+var sum = 0
+for rep = 1, 5 {
+    for i = 1, 2000000 { t[i] = i * 2 }
+    for i = 1, 2000000 { sum += t[i] }
+}
+print(sum)

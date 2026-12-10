@@ -1,0 +1,9 @@
+let m = {}
+for i = 1, 200000 { m["key" .. i] = i }
+var sum = 0
+for rep = 1, 10 {
+    for i = 1, 200000, 7 { sum += m["key" .. i] }
+}
+var cnt = 0
+for k, v in pairs(m) { cnt += 1 }
+print(sum, cnt)
