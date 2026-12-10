@@ -142,7 +142,11 @@ pub(crate) fn open(vm: &mut Vm) {
                 return Ok(vec![Value::bool(false), alloc_string_val("no VM context")]);
             }
             let vm = unsafe { &mut *vm_ptr };
-            match vm.call_value_isolated(fn_val, &call_args) {
+            let result = vm.call_value_isolated(fn_val, &call_args);
+            // The error is handled here: a later debug.traceback must not
+            // report this call's stale stack.
+            vm.last_traceback = None;
+            match result {
                 Ok(results) => {
                     let mut ret = vec![Value::bool(true)];
                     ret.extend(results);
@@ -167,7 +171,8 @@ pub(crate) fn open(vm: &mut Vm) {
                 return Ok(vec![Value::bool(false), alloc_string_val("no VM context")]);
             }
             let vm = unsafe { &mut *vm_ptr };
-            match vm.call_value_isolated(fn_val, &call_args) {
+            let result = vm.call_value_isolated(fn_val, &call_args);
+            match result {
                 Ok(results) => {
                     let mut ret = vec![Value::bool(true)];
                     ret.extend(results);
@@ -188,6 +193,9 @@ pub(crate) fn open(vm: &mut Vm) {
                         Err(VmError::Thrown(v)) => vec![v],
                         Err(e) => vec![vm.intern_pub(&format!("error in error handling: {e}"))],
                     };
+                    // Cleared only now: the handler itself may call
+                    // debug.traceback to see the failing stack.
+                    vm.last_traceback = None;
                     let mut ret = vec![Value::bool(false)];
                     ret.extend(handled);
                     Ok(ret)
@@ -304,6 +312,13 @@ pub(crate) fn open(vm: &mut Vm) {
                 return Err(VmError::RuntimeError("next: expected table".into()));
             }
             let t = unsafe { &*(tbl.as_table().unwrap() as *const Table) };
+            // Keys are stored normalized: an integral float names the same
+            // slot as the integer, so next(t, 1.0) resumes after key 1.
+            let key = match key.as_float() {
+                Some(f) if f.fract() == 0.0 && (-9223372036854775808.0..9223372036854775808.0).contains(&f) =>
+                    make_int_via_current_vm(f as i64),
+                _ => key,
+            };
             // Resume by position instead of rescanning: an int key inside
             // the array part continues at that index; anything else probes
             // the hash for its slot and continues after it. A deleted or

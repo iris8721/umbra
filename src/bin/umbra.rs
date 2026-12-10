@@ -7,7 +7,22 @@ use std::process::ExitCode;
 use umbra::value::Value;
 use umbra::vm::{RtString, Table, Vm};
 
+// Each nested Rust-level re-entry (pcall, metamethods, tostring, ...) costs
+// a few KiB of native stack, up to the VM's 200-level limit; the VM runs on
+// a thread with room to spare regardless of the platform's main-thread
+// default (1 MiB on Windows) or build profile.
+const VM_THREAD_STACK: usize = 16 * 1024 * 1024;
+
 fn main() -> ExitCode {
+    std::thread::Builder::new()
+        .stack_size(VM_THREAD_STACK)
+        .spawn(run_main)
+        .expect("umbra: cannot spawn the VM thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn run_main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
     let mut evals: Vec<String> = Vec::new();
     let mut script: Option<String> = None;
@@ -92,7 +107,7 @@ fn install_arg(vm: &mut Vm, prog: &str, script: Option<&str>, args: &[String]) {
     let t = unsafe { &mut *ptr };
     t.raw_set(vm.make_int(-1), vm.intern_pub(prog));
     if let Some(s) = script {
-        t.raw_set(Value::int(0), vm.intern_pub(s));
+        t.raw_set(vm.make_int(0), vm.intern_pub(s));
     }
     for (i, a) in args.iter().enumerate() {
         let v = vm.intern_pub(a);

@@ -20,7 +20,13 @@ typedef enum {
     UMBRA_ERR_SYNTAX   = 2,
 } umbra_Status;
 
-/** Create a new state with the standard library loaded. */
+/** Create a new state with the standard library loaded.
+    Native stack: each nested re-entry (pcall, metamethod, tostring, require,
+    sort comparator, coroutine resume, umbra_pcall from a C function) uses a
+    few KiB of the calling thread's stack, and nesting is capped at 200 levels
+    (deeper is a catchable "C stack overflow" error): about 600 KiB in a
+    release build, several times that in a debug build. Run the VM on a thread
+    with at least 1 MiB of stack (more for debug builds or deep host frames). */
 umbra_State *umbra_newstate(void);
 /** Destroy a state and free everything it owns. */
 void         umbra_close(umbra_State *U);

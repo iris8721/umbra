@@ -9,9 +9,14 @@
 ///   [47..0]                     payload         (48 bits)
 ///
 /// Floats that are not NaN pass through bit-for-bit unchanged (infinities
-/// have bit 51 clear, so they never enter tag space). Heap pointers are
+/// have bit 51 clear, so they never enter tag space). Every NaN is
+/// canonicalized to CANON_NAN, a signaling-NaN pattern (bit 51 clear,
+/// mantissa 1) that lies outside tag space: no float bit pattern can ever
+/// be mistaken for a tagged value, and NaN stays a real float (is_float,
+/// type "number", all comparisons false). It prints as "nan" whatever the
+/// sign of the NaN that produced it. Heap pointers are
 /// assumed to fit in 48 bits (a 4-level paging user-space address; bit 47
-/// is used to tag C functions, see Vm::make_cfn_val). Integers outside
+/// is used to tag native functions, see Vm::make_cfn_val). Integers outside
 /// INLINE_INT_MIN..=INLINE_INT_MAX don't fit the 48-bit payload; those are
 /// heap-boxed as a plain i64 under TAG_BIGINT instead (see Vm::make_int),
 /// so the full i64 range round-trips correctly.
@@ -24,6 +29,9 @@ const NAN_MASK:     u64 = 0x7FF8_0000_0000_0000;
 const NAN_BITS:     u64 = 0xFFF8_0000_0000_0000;
 const TAG_SHIFT:    u32 = 48;
 const PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// The one bit pattern every NaN float is stored as (see the layout notes).
+pub const CANON_NAN: u64 = 0x7FF0_0000_0000_0001;
 
 // The tag is 4 bits: the sign bit (63) sits above the low 3 bits at 50..48.
 // Sign-set tags (8..15) are the original kinds; sign-clear tags (0..7) are
@@ -61,11 +69,13 @@ impl Value {
         Self::tagged(TAG_MISC, if b { MISC_TRUE } else { MISC_FALSE })
     }
 
-    /// Fast inline path — only valid for INLINE_INT_MIN..=INLINE_INT_MAX;
-    /// callers with an arbitrary i64 must use a GC-aware bigint-boxing
-    /// constructor instead (see Vm::make_int) or values silently truncate.
+    /// Inline integer: only valid for INLINE_INT_MIN..=INLINE_INT_MAX (the
+    /// 48-bit payload). Crate-internal on purpose: an arbitrary i64 must go
+    /// through Vm::make_int (or make_int_via_current_vm), which heap-boxes
+    /// values outside the inline range instead of truncating them.
     #[inline(always)]
-    pub fn int(n: i64) -> Self {
+    pub(crate) fn int(n: i64) -> Self {
+        debug_assert!((INLINE_INT_MIN..=INLINE_INT_MAX).contains(&n), "Value::int({n}) out of inline range");
         Self::tagged(TAG_INT, n as u64)
     }
 
@@ -77,9 +87,12 @@ impl Value {
     #[inline(always)]
     pub fn float(f: f64) -> Self {
         let bits = f.to_bits();
-        // A real NaN's bit pattern would otherwise collide with the tagged-value space.
-        if f.is_nan() { Self::nil() } else { Self(bits) }
+        // A quiet NaN's bit pattern would collide with the tagged-value space.
+        if f.is_nan() { Self(CANON_NAN) } else { Self(bits) }
     }
+
+    #[inline(always)]
+    pub fn is_nan(self) -> bool { self.0 == CANON_NAN }
 
     #[inline(always)]
     pub fn table(ptr: *mut u8) -> Self {
@@ -382,9 +395,13 @@ mod tests {
     }
 
     #[test]
-    fn value_nan_becomes_nil() {
-        let v = Value::float(f64::NAN);
-        assert!(v.is_nil());
+    fn value_nan_is_one_canonical_float() {
+        for f in [f64::NAN, -f64::NAN, f64::from_bits(0x7FF8_0000_DEAD_BEEF)] {
+            let v = Value::float(f);
+            assert!(v.is_float() && v.is_nan() && !v.is_nil());
+            assert!(v.as_float().unwrap().is_nan());
+            assert_eq!(v.raw_bits(), CANON_NAN);
+        }
     }
 
     #[test]

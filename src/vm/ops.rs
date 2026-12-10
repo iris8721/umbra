@@ -14,24 +14,37 @@ pub(crate) fn coerce_num_str(v: Value) -> String {
 
 // __tostring-aware stringification shared by print/tostring/string.format.
 pub(crate) fn tostring_value(v: Value) -> VmResult<String> {
-    if v.is_string() { return Ok(unsafe { string_ref(v) }.to_owned()); }
+    if v.is_table() {
+        if let Some(r) = with_current_vm(|vm| vm.tostring(v)) { return r; }
+    }
+    Ok(plain_tostring(v))
+}
+
+// Stringification without metamethods.
+pub(crate) fn plain_tostring(v: Value) -> String {
+    if v.is_string() { return unsafe { string_ref(v) }.to_owned(); }
     if v.is_bytes() {
         let b = unsafe { &*(v.as_bytes_ptr().unwrap() as *const RtBytes) };
-        return Ok(format!("bytes({})", b.len));
+        return format!("bytes({})", b.len);
     }
-    if v.is_table() {
-        let via_mm = with_current_vm(|vm| -> VmResult<Option<String>> {
-            let mm = vm.get_mm(v, "__tostring");
-            if mm.is_nil() { return Ok(None); }
-            let sv = vm.call_value_isolated(mm, &[v])?.into_iter().next().unwrap_or(Value::nil());
-            // luaL_tolstring: __tostring must return a string or a number.
-            if sv.is_string() { return Ok(Some(unsafe { string_ref(sv) }.to_owned())); }
-            if sv.is_number() { return Ok(Some(format!("{sv}"))); }
-            Err(VmError::RuntimeError("'__tostring' must return a string".into()))
-        });
-        if let Some(s) = via_mm.transpose()?.flatten() { return Ok(s); }
+    format!("{v}")
+}
+
+impl Vm {
+    // Lua's luaL_tolstring: __tostring when the value has one (it must
+    // return a string or a number), else the plain form.
+    pub(crate) fn tostring(&mut self, v: Value) -> VmResult<String> {
+        if v.is_table() {
+            let mm = self.get_mm(v, "__tostring");
+            if !mm.is_nil() {
+                let sv = self.call_value_isolated(mm, &[v])?.into_iter().next().unwrap_or(Value::nil());
+                if sv.is_string() { return Ok(unsafe { string_ref(sv) }.to_owned()); }
+                if sv.is_number() { return Ok(format!("{sv}")); }
+                return Err(VmError::RuntimeError("'__tostring' must return a string".into()));
+            }
+        }
+        Ok(plain_tostring(v))
     }
-    Ok(format!("{v}"))
 }
 
 pub(crate) fn float_to_int_or_float(f: f64) -> Value {
@@ -100,8 +113,11 @@ pub(crate) fn num_cmp(a: Value, b: Value) -> Option<std::cmp::Ordering> {
     }
 }
 
+// Number pairs compare numerically (any comparison with NaN is false);
+// string pairs lexically; anything else is an error.
 pub(crate) fn value_lt(a: Value, b: Value) -> VmResult<bool> {
     if let Some(ord) = num_cmp(a, b) { return Ok(ord.is_lt()); }
+    if a.is_number() && b.is_number() { return Ok(false); } // NaN
     if a.is_string() && b.is_string() {
         return Ok(unsafe { string_ref(a) } < unsafe { string_ref(b) });
     }
@@ -110,6 +126,7 @@ pub(crate) fn value_lt(a: Value, b: Value) -> VmResult<bool> {
 
 pub(crate) fn value_le(a: Value, b: Value) -> VmResult<bool> {
     if let Some(ord) = num_cmp(a, b) { return Ok(ord.is_le()); }
+    if a.is_number() && b.is_number() { return Ok(false); } // NaN
     if a.is_string() && b.is_string() {
         return Ok(unsafe { string_ref(a) } <= unsafe { string_ref(b) });
     }

@@ -1,9 +1,15 @@
 use super::*;
 
+// Normal: the coroutine resumed another one and is waiting for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoStatus { Suspended, Running, Dead }
+pub enum CoStatus { Suspended, Running, Normal, Dead }
 
+// A GC object: reachable only through references (a running or normal
+// coroutine is rooted via Vm::co_stack), its stack traced while reachable,
+// and freed once unreachable.
+#[repr(C)] // gc must stay first: the GC reads the header through the object pointer.
 pub struct Coroutine {
+    pub gc: crate::gc::GcHeader,
     pub regs: Vec<Value>,
     pub frames: Vec<Frame>,
     pub status: CoStatus,
@@ -22,6 +28,7 @@ impl Vm {
             return Err(VmError::RuntimeError(format!("{who}: expected function")));
         }
         let co = Box::new(Coroutine {
+            gc: crate::gc::GcHeader::new(crate::gc::GcKind::Coroutine),
             regs: Vec::new(),
             frames: Vec::with_capacity(8),
             status: CoStatus::Suspended,
@@ -31,9 +38,9 @@ impl Vm {
             yield_nresults: 0,
             tbc: Vec::new(),
         });
-        let ptr = Box::into_raw(co);
-        self.coroutines.push(ptr);
-        Ok(Value::coroutine(ptr as *mut u8))
+        let ptr = Box::into_raw(co) as *mut u8;
+        self.gc.register(ptr);
+        Ok(Value::coroutine(ptr))
     }
 
     // Swaps the coroutine's regs/frames in, runs it until it yields, returns
@@ -42,13 +49,19 @@ impl Vm {
         if self.poisoned {
             return Err(VmError::RuntimeError("VM is poisoned by a previous internal error".into()));
         }
-        let co = unsafe { &mut *(co_val.as_coroutine().unwrap() as *mut Coroutine) };
+        let co_ptr = co_val.as_coroutine().unwrap() as *mut Coroutine;
+        let co = unsafe { &mut *co_ptr };
         match co.status {
             CoStatus::Dead => return Err(VmError::RuntimeError("cannot resume dead coroutine".into())),
-            CoStatus::Running => return Err(VmError::RuntimeError("cannot resume non-suspended coroutine".into())),
+            CoStatus::Running | CoStatus::Normal =>
+                return Err(VmError::RuntimeError("cannot resume non-suspended coroutine".into())),
             CoStatus::Suspended => {}
         }
+        self.enter_c()?;
+        let resumer = self.co_stack.last().copied();
+        if let Some(r) = resumer { unsafe { (*r).status = CoStatus::Normal; } }
         co.status = CoStatus::Running;
+        self.co_stack.push(co_ptr);
         std::mem::swap(&mut self.regs, &mut co.regs);
         std::mem::swap(&mut self.frames, &mut co.frames);
         std::mem::swap(&mut self.tbc, &mut co.tbc);
@@ -60,7 +73,7 @@ impl Vm {
         let setup: VmResult<()> = if !co.started {
             co.started = true;
             if let Some(cfn) = get_cfn(co.fn_val) {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cfn(args))) {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cfn.call(args))) {
                     Ok(Ok(vals)) => { self.top_level_results = vals; Ok(()) }
                     Ok(Err(e)) => Err(e),
                     Err(payload) => {
@@ -71,10 +84,12 @@ impl Vm {
             } else {
                 let cp = get_proto_callable(co.fn_val).unwrap();
                 let base = 1usize;
-                let needed = base + unsafe { &*cp.proto }.max_regs as usize + 8;
-                if self.regs.len() < needed { self.regs.resize(needed + 64, Value::nil()); }
-                for (i, &v) in args.iter().enumerate() { self.regs[base + i] = v; }
-                self.push_frame(cp.proto, cp.upvals_ptr, cp.upvals_len, base, args.len() as u8, 255)
+                let needed = base + args.len() + 8;
+                let placed = if self.regs.len() < needed { self.grow_regs(needed) } else { Ok(()) };
+                placed.and_then(|()| {
+                    self.regs[base..base + args.len()].copy_from_slice(args);
+                    self.push_frame(cp.proto, cp.upvals_ptr, cp.upvals_len, base, args.len(), 255)
+                })
             }
         } else {
             if co.yield_result_base > 0 {
@@ -112,6 +127,9 @@ impl Vm {
         std::mem::swap(&mut self.regs, &mut co.regs);
         std::mem::swap(&mut self.frames, &mut co.frames);
         std::mem::swap(&mut self.tbc, &mut co.tbc);
+        self.co_stack.pop();
+        if let Some(r) = resumer { unsafe { (*r).status = CoStatus::Running; } }
+        self.c_depth -= 1;
 
         match run_result {
             Err(VmError::Yield(values)) => {
@@ -123,6 +141,7 @@ impl Vm {
                 co.status = CoStatus::Dead;
                 co.regs = Vec::new();
                 co.frames = Vec::new();
+                co.fn_val = Value::nil();
                 other.map(|_| co_results)
             }
         }

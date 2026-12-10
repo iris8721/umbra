@@ -132,7 +132,7 @@ fn scan_expr(expr: &Expr, in_closure: bool, depth: u32, out: &mut std::collectio
         Expr::Field { table, .. } => scan_expr(table, in_closure, depth + 1, out, overflow),
         Expr::Unop { operand, .. } => scan_expr(operand, in_closure, depth + 1, out, overflow),
         Expr::Binop { lhs, rhs, .. } => { scan_expr(lhs, in_closure, depth + 1, out, overflow); scan_expr(rhs, in_closure, depth + 1, out, overflow); }
-        Expr::Concat { parts, .. } => for e in parts { scan_expr(e, in_closure, depth + 1, out, overflow); },
+        Expr::Concat { parts, .. } | Expr::Interp { parts, .. } => for e in parts { scan_expr(e, in_closure, depth + 1, out, overflow); },
         Expr::Call(c) => scan_call(c, in_closure, depth + 1, out, overflow),
         Expr::MethodCall(m) => scan_methodcall(m, in_closure, depth + 1, out, overflow),
         Expr::Function(body) => scan_funcbody(body, depth + 1, out, overflow),
@@ -738,10 +738,10 @@ impl FnComp {
     }
 
     // A trailing call or `...` returns all its values (Return b=0). With
-    // <close> locals pending the close calls need scratch registers above the
-    // return values, which a variable-length tail can't guarantee, so a
-    // trailing call is then truncated to one result and `...` is expanded
-    // only after the closes have run.
+    // <close> locals pending, `...` is expanded only after the closes have
+    // run (varargs live in the frame, not in registers the close calls
+    // could reuse), and a trailing call's results are closed over by
+    // Return's C operand, which runs the closes after the values are final.
     //
     // `return f(...)` alone (no other values, no pending <close>) compiles to
     // TailCall: the callee reuses this frame, so recursion in tail position
@@ -762,10 +762,12 @@ impl FnComp {
         if tail_vararg { self.check_vararg(line)?; }
         let last_is_call = matches!(vals[n - 1], Expr::Call(_) | Expr::MethodCall(_));
         // Only a sole trailing call is a real tail call; `return a, f()`
-        // still needs the multi-value Call+Return sequence.
+        // still needs the multi-value Call+Return sequence. With <close>
+        // locals pending the trailing call still returns all its values:
+        // Return's C operand closes them once the results are final.
         let tail_call = !closes && last_is_call && n == 1;
-        let fixed = if tail_vararg || (last_is_call && !closes) { n - 1 } else { n };
-        if n == 1 && !tail_call && !tail_vararg {
+        let fixed = if tail_vararg || last_is_call { n - 1 } else { n };
+        if n == 1 && !last_is_call && !tail_vararg {
             // Single value: return it from wherever it landed — no Move to a
             // fixed base. (The closes path is fine too: close scratch
             // registers sit above free_reg, never below it.)
@@ -786,14 +788,18 @@ impl FnComp {
             self.reserve(base as usize + fixed + 1)?;
             self.emit(enc_abc(Op::Vararg, base + fixed as u8, 0, 0));
             self.emit(enc_abc(Op::Return, base, 0, 0));
-        } else if last_is_call && !closes {
+        } else if last_is_call {
             let tbase = base + fixed as u8;
             match &vals[n - 1] {
                 Expr::Call(c) => self.compile_call(c, tbase, MULTRET, tail_call)?,
                 Expr::MethodCall(m) => self.compile_method_call(m, tbase, MULTRET, tail_call)?,
                 _ => unreachable!(),
             }
-            self.emit(enc_abc(Op::Return, base, 0, 0));
+            let nclose = self.locals.iter().filter(|l| l.close).count();
+            if nclose > u8::MAX as usize {
+                return Err(err("too many to-be-closed variables", line));
+            }
+            self.emit(enc_abc(Op::Return, base, 0, nclose as u8));
         } else {
             if closes { self.emit_closes(0)?; }
             self.emit(enc_abc(Op::Return, base, n as u8 + 1, 0));
@@ -1487,7 +1493,7 @@ impl FnComp {
             Expr::Field { table, .. } => Self::has_incdec(table, d),
             Expr::Unop { operand, .. } => Self::has_incdec(operand, d),
             Expr::Binop { lhs, rhs, .. } => Self::has_incdec(lhs, d) || Self::has_incdec(rhs, d),
-            Expr::Concat { parts, .. } => parts.iter().any(|p| Self::has_incdec(p, d)),
+            Expr::Concat { parts, .. } | Expr::Interp { parts, .. } => parts.iter().any(|p| Self::has_incdec(p, d)),
             Expr::Call(c) => Self::has_incdec(&c.callee, d) || args(&c.args),
             Expr::MethodCall(m) => Self::has_incdec(&m.receiver, d) || args(&m.args),
             Expr::Table(tc) => Self::table_has_incdec(tc, d),
@@ -1588,7 +1594,8 @@ impl FnComp {
                 Ok(Expr2::reg(dst, *line))
             }
             Expr::Binop { op, lhs, rhs, line } => self.compile_binop(*op, lhs, rhs, *line),
-            Expr::Concat { parts, line } => {
+            Expr::Concat { parts, line } | Expr::Interp { parts, line } => {
+                let op = if matches!(expr, Expr::Interp { .. }) { Op::Interp } else { Op::Concat };
                 self.line = *line;
                 let base = self.free_reg;
                 for (i, p) in parts.iter().enumerate() {
@@ -1604,7 +1611,7 @@ impl FnComp {
                 }
                 let top = base + parts.len() as u8 - 1;
                 let dst = base;
-                self.emit(enc_abc(Op::Concat, dst, base, top));
+                self.emit(enc_abc(op, dst, base, top));
                 self.free_reg = base + 1;
                 Ok(Expr2::reg(dst, *line))
             }

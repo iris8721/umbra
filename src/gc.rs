@@ -13,7 +13,7 @@ use crate::vm::FxMap;
 pub enum GcColor { WhiteA, WhiteB, Gray, Black }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum GcKind { Str, Bytes, Table, Closure, BigInt }
+pub enum GcKind { Str, Bytes, Table, Closure, BigInt, Native, Coroutine }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GcPhase { Pause, Propagate, Atomic, Sweep }
@@ -95,9 +95,17 @@ pub struct Gc {
     // Live bytes accumulated by the in-progress sweep; becomes
     // live_bytes_after_collect when the sweep finishes.
     live_bytes:  usize,
-    // Weak tables marked this cycle; their entry cleanup is deferred to the
+    // Weak tables marked this cycle, with the (weak keys, weak values) mode
+    // they were traversed under; their entry cleanup is deferred to the
     // atomic step (Lua's grayagain) since liveness isn't final until then.
-    weak_tables: Vec<usize>,
+    // The mode is snapshotted at traversal: __mode can change before the
+    // atomic step, and cleaning under the new mode would keep entries that
+    // were never marked.
+    weak_tables: Vec<(usize, bool, bool)>,
+    // Coroutines traversed during propagation. Their stacks change without
+    // a write barrier (resume swaps registers in and out), so the atomic
+    // step traverses them again, like Lua's grayagain list for threads.
+    grayagain:   Vec<usize>,
     // Tables that had a __gc metatable attached; the atomic step resurrects
     // whichever are still white. Entries are removed by the sweep via
     // header.fin_idx, so the list never holds a dangling pointer.
@@ -141,6 +149,7 @@ impl Gc {
             sweep_prev:  std::ptr::null_mut(),
             live_bytes:  0,
             weak_tables: Vec::new(),
+            grayagain:   Vec::new(),
             fin_cands:   Vec::new(),
             threshold:   1024,
             byte_threshold: 1 << 20,
@@ -238,10 +247,11 @@ impl Gc {
 
     fn start_cycle(&mut self, roots: Vec<Value>) {
         debug_assert_eq!(self.phase, GcPhase::Pause);
-        // Stray grays pushed by the barrier during sweep point at objects
-        // that have since been re-whitened; dropping them is harmless.
+        // Empty between cycles (the barrier only marks while a cycle is
+        // marking); cleared defensively.
         self.gray_list.clear();
         self.weak_tables.clear();
+        self.grayagain.clear();
         self.cycle_work = 0;
         self.phase = GcPhase::Propagate;
         // The trigger counts allocations since the last cycle STARTED, not
@@ -265,11 +275,7 @@ impl Gc {
                 h.kind
             };
             done += object_bytes(ptr, kind).max(1);
-            match kind {
-                GcKind::Str | GcKind::Bytes | GcKind::BigInt => {}
-                GcKind::Table   => self.propagate_table(ptr),
-                GcKind::Closure => self.propagate_closure(ptr),
-            }
+            self.traverse(ptr, kind);
             if done >= budget { break; }
         }
         done
@@ -284,6 +290,12 @@ impl Gc {
         debug_assert_eq!(self.phase, GcPhase::Atomic);
         let mut done = 0usize;
         for v in roots { done += self.mark_value(v); }
+        done += self.propagate_step(usize::MAX / 4);
+        // Coroutines traversed earlier may have run since; re-traverse
+        // their current stacks (phase is Atomic, so this doesn't requeue).
+        for co in std::mem::take(&mut self.grayagain) {
+            self.traverse_coroutine(co);
+        }
         done += self.propagate_step(usize::MAX / 4);
         self.mark_ephemerons();
 
@@ -324,9 +336,8 @@ impl Gc {
         {
             use crate::vm::{Table, TableKey};
             for i in 0..self.weak_tables.len() {
-                let ptr = self.weak_tables[i];
+                let (ptr, weak_keys, weak_values) = self.weak_tables[i];
                 let t = unsafe { &mut *(ptr as *mut Table) };
-                let (weak_keys, weak_values) = table_weak_mode(t);
                 if weak_values {
                     for slot in t.array.iter_mut() {
                         if self.is_white_value(*slot) { *slot = Value::nil(); }
@@ -426,10 +437,20 @@ impl Gc {
                 h.color = GcColor::Black;
                 h.kind
             };
-            match kind {
-                GcKind::Str | GcKind::Bytes | GcKind::BigInt => {}
-                GcKind::Table   => self.propagate_table(ptr),
-                GcKind::Closure => self.propagate_closure(ptr),
+            self.traverse(ptr, kind);
+        }
+    }
+
+    #[inline(always)]
+    fn traverse(&mut self, ptr: usize, kind: GcKind) {
+        match kind {
+            GcKind::Str | GcKind::Bytes | GcKind::BigInt => {}
+            GcKind::Table     => self.propagate_table(ptr),
+            GcKind::Closure   => self.propagate_closure(ptr),
+            GcKind::Native    => self.propagate_native(ptr),
+            GcKind::Coroutine => {
+                if self.phase != GcPhase::Atomic { self.grayagain.push(ptr); }
+                self.traverse_coroutine(ptr);
             }
         }
     }
@@ -447,6 +468,7 @@ impl Gc {
         self.count = 0;
         self.gray_list.clear();
         self.weak_tables.clear();
+        self.grayagain.clear();
         self.fin_cands.clear();
         self.pending_finalizers.clear();
         self.running_finalizers.clear();
@@ -468,6 +490,8 @@ impl Gc {
         else if v.is_table() { v.as_table() }
         else if v.is_closure() { v.as_closure() }
         else if v.is_bigint() { v.as_bigint() }
+        else if v.is_userdata() { crate::vm::native_ptr(v).map(|p| p as *mut u8) }
+        else if v.is_coroutine() { v.as_coroutine() }
         else if v.is_bytes() { v.as_bytes_ptr() }
         else { None }
     }
@@ -508,10 +532,19 @@ impl Gc {
     // array, the globals table) marks the value now instead of letting the
     // sweep free a live object. Cheap when idle: callers gate this behind a
     // single GC_ACTIVE/color check, and it early-outs unless a cycle is
-    // actually in progress.
+    // actually marking. During the sweep it does nothing: every value a
+    // program can store then is live (a survivor or a newborn of the
+    // current white), and marking would leave objects gray/black past the
+    // sweep cursor — never traversed next cycle, so their children could
+    // be freed under them.
+    #[inline(always)]
+    fn marking(&self) -> bool {
+        matches!(self.phase, GcPhase::Propagate | GcPhase::Atomic)
+    }
+
     #[inline(always)]
     pub(crate) fn barrier_val(&mut self, v: Value) {
-        if self.phase != GcPhase::Pause && self.is_white_value(v) {
+        if self.marking() && self.is_white_value(v) {
             self.mark_value(v);
         }
     }
@@ -522,7 +555,7 @@ impl Gc {
     // the sweep just like a white value would.
     #[inline(never)]
     pub(crate) fn barrier_store(&mut self, key: Value, val: Value) {
-        if self.phase == GcPhase::Pause { return; }
+        if !self.marking() { return; }
         if self.is_white_value(key) { self.mark_value(key); }
         if self.is_white_value(val) { self.mark_value(val); }
     }
@@ -545,6 +578,25 @@ impl Gc {
         for &v in c.upvals.iter() { self.mark_value(v); }
     }
 
+    fn propagate_native(&mut self, ptr: usize) {
+        use crate::vm::NativeFn;
+        let n = unsafe { &*(ptr as *const NativeFn) };
+        for &v in n.upvals.iter() { self.mark_value(v); }
+    }
+
+    // A coroutine's struct holds its own stack while suspended, and the
+    // resumer's parked stack while it runs; either way it's live state.
+    fn traverse_coroutine(&mut self, ptr: usize) {
+        use crate::vm::Coroutine;
+        let co = unsafe { &*(ptr as *const Coroutine) };
+        self.mark_value(co.fn_val);
+        for &v in co.regs.iter() { self.mark_value(v); }
+        for f in co.frames.iter() {
+            for &v in f.varargs.iter() { self.mark_value(v); }
+            self.mark_value(f.callable);
+        }
+    }
+
     fn propagate_table(&mut self, ptr: usize) {
         use crate::vm::{Table, TableKey};
         let t = unsafe { &*(ptr as *const Table) };
@@ -553,7 +605,7 @@ impl Gc {
             // Weak entries are resolved at atomic, when liveness is final;
             // record the table so it gets cleaned (and, for weak keys, its
             // ephemeron values marked) there.
-            self.weak_tables.push(ptr);
+            self.weak_tables.push((ptr, weak_keys, weak_values));
         }
         if !weak_values {
             for &v in t.array.iter() { self.mark_value(v); }
@@ -583,9 +635,8 @@ impl Gc {
         loop {
             let mut marked_any = false;
             for i in 0..self.weak_tables.len() {
-                let ptr = self.weak_tables[i];
+                let (ptr, weak_keys, weak_values) = self.weak_tables[i];
                 let t = unsafe { &*(ptr as *const Table) };
-                let (weak_keys, weak_values) = table_weak_mode(t);
                 if !weak_keys || weak_values { continue; }
                 let pending: Vec<Value> = t.hash.iter()
                     .filter(|(k, v)| {
@@ -610,7 +661,7 @@ impl Gc {
 }
 
 fn free_object(ptr: usize, kind: GcKind) {
-    use crate::vm::{GcBigInt, LuaClosure, RtBytes, RtString, Table};
+    use crate::vm::{Coroutine, GcBigInt, LuaClosure, NativeFn, RtBytes, RtString, Table};
     unsafe {
         match kind {
             GcKind::Str     => drop(Box::from_raw(ptr as *mut RtString)),
@@ -618,6 +669,8 @@ fn free_object(ptr: usize, kind: GcKind) {
             GcKind::Table   => drop(Box::from_raw(ptr as *mut Table)),
             GcKind::Closure => drop(Box::from_raw(ptr as *mut LuaClosure)),
             GcKind::BigInt  => drop(Box::from_raw(ptr as *mut GcBigInt)),
+            GcKind::Native  => drop(Box::from_raw(ptr as *mut NativeFn)),
+            GcKind::Coroutine => drop(Box::from_raw(ptr as *mut Coroutine)),
         }
     }
 }
@@ -627,7 +680,7 @@ fn free_object(ptr: usize, kind: GcKind) {
 // vec) plus the struct itself. Capacities, not lengths — the pacing question
 // is how much memory is outstanding, not how full each buffer is.
 fn object_bytes(ptr: usize, kind: GcKind) -> usize {
-    use crate::vm::{GcBigInt, LuaClosure, RtBytes, RtString, Table};
+    use crate::vm::{Coroutine, GcBigInt, LuaClosure, NativeFn, RtBytes, RtString, Table};
     unsafe {
         match kind {
             GcKind::Str => {
@@ -650,6 +703,16 @@ fn object_bytes(ptr: usize, kind: GcKind) -> usize {
                     + c.upvals.capacity() * std::mem::size_of::<Value>()
             }
             GcKind::BigInt => std::mem::size_of::<GcBigInt>(),
+            GcKind::Native => {
+                let n = &*(ptr as *const NativeFn);
+                std::mem::size_of::<NativeFn>() + n.upvals.len() * std::mem::size_of::<Value>()
+            }
+            GcKind::Coroutine => {
+                let co = &*(ptr as *const Coroutine);
+                std::mem::size_of::<Coroutine>()
+                    + co.regs.capacity() * std::mem::size_of::<Value>()
+                    + co.frames.capacity() * std::mem::size_of::<crate::vm::Frame>()
+            }
         }
     }
 }

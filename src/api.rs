@@ -79,6 +79,12 @@ unsafe fn cstr<'a>(s: *const c_char) -> Option<std::borrow::Cow<'a, str>> {
 }
 
 /// Create a new state with the standard library loaded.
+/// Native stack: each nested re-entry (pcall, metamethod, tostring, require,
+/// sort comparator, coroutine resume, umbra_pcall from a C function) uses a
+/// few KiB of the calling thread's stack, and nesting is capped at 200 levels
+/// (deeper is a catchable "C stack overflow" error): about 600 KiB in a
+/// release build, several times that in a debug build. Run the VM on a thread
+/// with at least 1 MiB of stack (more for debug builds or deep host frames).
 #[unsafe(no_mangle)]
 pub extern "C" fn umbra_newstate() -> *mut UmbraState {
     Box::into_raw(Box::new(UmbraState::new_inner()))
@@ -327,7 +333,10 @@ pub unsafe extern "C" fn umbra_pcall(U: *mut UmbraState, nargs: c_int, nres: c_i
     }
     let fn_idx = state.stack().len() - nargs - 1;
     let fn_val = state.stack()[fn_idx];
-    let args: Vec<Value> = state.stack_mut().drain(fn_idx..).skip(1).collect();
+    // The function and its arguments stay on the (rooted) host stack for the
+    // whole call: a native callee only sees this copy, which the collector
+    // can't reach.
+    let args: Vec<Value> = state.stack()[fn_idx + 1..].to_vec();
 
     // An unwind must never reach this extern "C" boundary uncaught.
     let result: VmResult<Vec<Value>> = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -339,6 +348,7 @@ pub unsafe extern "C" fn umbra_pcall(U: *mut UmbraState, nargs: c_int, nres: c_i
             Err(VmError::RuntimeError(format!("internal error (panic): {}", crate::vm::panic_message(&*payload))))
         }
     };
+    state.stack_mut().truncate(fn_idx);
     match result {
         Ok(results) => {
             let fill = if nres < 0 { results.len() } else { (nres as usize).min(crate::vm::MAX_ALLOC_LEN) };

@@ -31,15 +31,25 @@ pub(crate) fn with_current_vm<T>(f: impl FnOnce(&mut Vm) -> T) -> Option<T> {
     })
 }
 
-// For plain cfn closures with no direct &mut Vm; falls back to the truncating
-// fast path only if there's truly no VM context, which shouldn't happen
-// while a script is running.
+// For plain cfn closures with no direct &mut Vm. Without a VM context (which
+// shouldn't happen while a script is running) an out-of-range value is
+// boxed unregistered: it leaks rather than truncates.
 pub(crate) fn make_int_via_current_vm(n: i64) -> Value {
     CURRENT_VM.with(|c| {
         let ptr = c.get();
-        if ptr.is_null() { Value::int(n) } else { unsafe { &mut *ptr }.make_int(n) }
+        if !ptr.is_null() { return unsafe { &mut *ptr }.make_int(n); }
+        if (crate::value::INLINE_INT_MIN..=crate::value::INLINE_INT_MAX).contains(&n) {
+            Value::int(n)
+        } else {
+            Value::bigint(alloc_bigint_raw(n))
+        }
     })
 }
+
+// Process-wide VM identities: per-Proto caches are tagged with the id of
+// the VM that filled them. An address would be reused by a later VM
+// allocated in the same place and hand it the dead VM's heap pointers.
+static NEXT_VM_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 // print/io.write go through the VM's hook when one is set, else stdout.
 pub(crate) fn emit_line(line: String, newline: bool) {
@@ -93,11 +103,23 @@ pub struct Vm {
     pub(crate) const_strings: Vec<Value>,
     pub top_level_results: Vec<Value>,
     pub gc: Gc,
-    pub coroutines: Vec<*mut Coroutine>,
+    // Every Proto this VM runs is owned here for the VM's lifetime: script
+    // functions are raw pointers into their Proto tree.
     pub owned_protos: Vec<Box<crate::chunk::Proto>>,
     pub string_lib: Value,
     pub bytes_lib: Value,
-    pub(crate) cfns: Vec<*mut CFunction>,
+    // Unique id (never reused, unlike the VM's address) keying per-Proto caches.
+    pub(crate) id: usize,
+    // Natives created while the stdlib is being opened are pinned (rooted
+    // for the VM's lifetime): stdlib functions may hold each other in Rust
+    // captures, which the collector can't see.
+    pub(crate) pin_natives: bool,
+    pub(crate) pinned: Vec<Value>,
+    // Coroutines currently resumed (innermost last): status running or
+    // normal. Rooted; suspended coroutines are reachable only by reference.
+    pub(crate) co_stack: Vec<*mut Coroutine>,
+    // Nested Rust-level re-entries in progress (see MAX_C_DEPTH).
+    pub(crate) c_depth: u32,
     // Values the embedding host holds on its API stack; rooted like registers.
     pub host_stack: Vec<Value>,
     pub(crate) print_hook: Option<Box<dyn Fn(String)>>,
@@ -127,13 +149,7 @@ pub struct Vm {
 impl Drop for Vm {
     fn drop(&mut self) {
         CURRENT_VM.with(|c| if c.get() == self as *mut Vm { c.set(std::ptr::null_mut()) });
-        for &ptr in &self.coroutines {
-            unsafe { drop(Box::from_raw(ptr)); }
-        }
         self.gc.free_all();
-        for &ptr in &self.cfns {
-            unsafe { drop(Box::from_raw(ptr)); }
-        }
     }
 }
 
@@ -155,9 +171,12 @@ impl Vm {
             const_strings: Vec::new(),
             top_level_results: Vec::new(),
             gc: Gc::new(),
-            coroutines: Vec::new(),
             owned_protos: Vec::new(),
-            cfns: Vec::new(),
+            id: NEXT_VM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            pin_natives: false,
+            pinned: Vec::new(),
+            co_stack: Vec::new(),
+            c_depth: 0,
             string_lib: Value::nil(),
             bytes_lib: Value::nil(),
             host_stack: Vec::with_capacity(32),
@@ -200,15 +219,21 @@ impl Vm {
     // resume() swaps a coroutine's regs into self.regs for its run, so the live
     // state at any moment is split between self.regs and every other coroutine's
     // parked regs — missing the latter frees values a suspended coroutine still holds.
-
-    pub(crate) fn gc_roots(&self) -> Vec<Value> {
-        // Registers are rooted up to the deepest frame's extent; frame.top can
-        // reach past base + max_regs after a multi-value call or `...` spill,
-        // and those results are still live until the next instruction consumes
-        // them.
+    //
+    // Registers are rooted up to the deepest frame's extent; frame.top can
+    // reach past base + max_regs after a multi-value call or `...` spill,
+    // and those results are still live until the next instruction consumes
+    // them. Everything above that extent is dead and is cleared here (like
+    // Lua clearing the unused part of a thread's stack): a stale register
+    // that isn't scanned may point at an object this cycle frees, and a
+    // later, deeper frame layout (an isolated call's scratch gap, a parked
+    // coroutine stack, which is traced whole) would then hand the collector
+    // a dangling pointer.
+    pub(crate) fn gc_roots(&mut self) -> Vec<Value> {
         let reg_top = self.frames.iter().map(|f| {
             (f.base + unsafe { &*f.proto }.max_regs as usize).max(f.top)
         }).max().unwrap_or(0).min(self.regs.len());
+        self.regs[reg_top..].fill(Value::nil());
         let mut roots: Vec<Value> = self.regs[..reg_top].to_vec();
         // Varargs are copied out of the register window into the frame, so
         // they need their own scan — nothing else references them. The
@@ -237,15 +262,10 @@ impl Vm {
         roots.extend(self.loaded_modules.values().copied());
         roots.push(self.string_lib);
         roots.push(self.bytes_lib);
-        for &ptr in &self.coroutines {
-            let co = unsafe { &*ptr };
-            if co.status == CoStatus::Dead { continue; }
-            roots.extend(co.regs.iter().copied());
-            roots.push(co.fn_val);
-            for f in &co.frames {
-                roots.extend(f.varargs.iter().copied());
-                roots.push(f.callable);
-            }
+        roots.extend(self.pinned.iter().copied());
+        // A running coroutine's struct holds its resumer's parked stack.
+        for &ptr in &self.co_stack {
+            roots.push(Value::coroutine(ptr as *mut u8));
         }
         for &(ptr, gc_fn) in self.gc.pending_finalizers.iter().chain(&self.gc.running_finalizers) {
             roots.push(Value::table(ptr as *mut u8));
@@ -303,10 +323,11 @@ impl Vm {
     }
 
     // Chunks run in an isolated frame too, so a host calling back into the VM
-    // from inside a registered C function can't collide with the running script.
+    // from inside a registered C function can't collide with the running
+    // script. The VM keeps its own copy of the Proto: functions the chunk
+    // creates point into it and may outlive the caller's borrow.
     pub fn exec(&mut self, proto: &Proto) -> VmResult<()> {
-        self.run_isolated(proto, std::ptr::null_mut(), 0, &[])
-            .map(|_| ()).map_err(thrown_to_runtime)
+        self.exec_owned(proto.clone()).map(|_| ())
     }
 
     // Proto must be owned here (not borrowed) so raw closure pointers into it
@@ -315,8 +336,10 @@ impl Vm {
         let boxed = Box::new(proto);
         let ptr: *const Proto = &*boxed;
         self.owned_protos.push(boxed);
-        self.run_isolated(ptr, std::ptr::null_mut(), 0, &[])
-            .map_err(thrown_to_runtime)
+        self.enter_c().map_err(thrown_to_runtime)?;
+        let r = self.run_isolated(ptr, std::ptr::null_mut(), 0, &[]);
+        self.c_depth -= 1;
+        r.map_err(thrown_to_runtime)
     }
 
     pub fn run(&mut self) -> VmResult<()> {
@@ -341,6 +364,7 @@ impl Vm {
     }
 
     pub(crate) fn register_stdlib(&mut self) {
+        self.pin_natives = true;
         crate::stdlib::base::open(self);
         crate::stdlib::coroutine::open(self);
         crate::stdlib::string::open(self);
@@ -351,6 +375,7 @@ impl Vm {
         crate::stdlib::os::open(self);
         crate::stdlib::utf8::open(self);
         crate::stdlib::debug::open(self);
+        self.pin_natives = false;
     }
 
     pub fn set_global_cfn(&mut self, name: &str, f: impl Fn(&[Value]) -> VmResult<Vec<Value>> + 'static) {
@@ -360,15 +385,27 @@ impl Vm {
         self.globals_gen += 1;
     }
 
-    // Not GC-tracked (a cfn box lives until the VM is dropped); bit 47 of the
-    // payload marks it as a cfn rather than a bare Proto pointer.
+    // A GC-managed native function (see NativeFn); bit 47 of the payload
+    // marks it as native rather than a bare Proto pointer.
     pub fn make_cfn_val(&mut self, f: impl Fn(&[Value]) -> VmResult<Vec<Value>> + 'static) -> Value {
-        let boxed: CFunction = Box::new(f);
-        let outer: Box<CFunction> = Box::new(boxed);
-        let ptr = Box::into_raw(outer);
-        self.cfns.push(ptr);
-        let tagged = ptr as u64 | (1u64 << 47);
-        Value::userdata(tagged as *mut u8)
+        self.make_native_closure(Vec::new(), move |_, args| f(args))
+    }
+
+    /// A native closure: `f(upvals, args)`. Values the function needs to
+    /// keep belong in `upvals` (traced by the collector), never in `f`'s
+    /// own captures. The result is collectable like any other function, so
+    /// it must be stored somewhere reachable before the next collection.
+    pub fn make_native_closure(&mut self, upvals: Vec<Value>, f: impl Fn(&[Value], &[Value]) -> VmResult<Vec<Value>> + 'static) -> Value {
+        let obj = Box::new(NativeFn {
+            gc: crate::gc::GcHeader::new(crate::gc::GcKind::Native),
+            upvals: upvals.into_boxed_slice(),
+            f: Box::new(f),
+        });
+        let ptr = Box::into_raw(obj) as *mut u8;
+        self.gc.register(ptr);
+        let v = Value::userdata((ptr as u64 | NATIVE_BIT) as *mut u8);
+        if self.pin_natives { self.pinned.push(v); }
+        v
     }
 
     pub fn intern_pub(&mut self, s: &str) -> Value { self.intern(s) }
@@ -386,7 +423,7 @@ impl Vm {
     }
 
     pub fn call_cfn(v: Value, args: &[Value]) -> Option<VmResult<Vec<Value>>> {
-        get_cfn(v).map(|f| f(args))
+        get_cfn(v).map(|f| f.call(args))
     }
 
     pub fn set_global(&mut self, name: &str, v: Value) {

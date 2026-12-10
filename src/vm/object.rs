@@ -220,9 +220,10 @@ impl TableKey {
         if v.is_int_like() { return Some(TableKey::Int(v.as_int().unwrap())); }
         if v.is_float() {
             let f = v.as_float().unwrap();
-            if f.fract() == 0.0 && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
-                return Some(TableKey::Int(f as i64));
-            }
+            if let Some(i) = float_key_int(f) { return Some(TableKey::Int(i)); }
+            // NaN is never a key: reads miss, raw writes are dropped (the
+            // VM raises "table index is NaN" before a script store).
+            if f.is_nan() { return None; }
             return Some(TableKey::Ptr(f.to_bits()));
         }
         if v.is_bool() { return Some(TableKey::Bool(v.as_bool().unwrap())); }
@@ -230,6 +231,17 @@ impl TableKey {
             return Some(TableKey::Str(v.as_string().unwrap()));
         }
         Some(TableKey::Ptr(v.raw_bits()))
+    }
+}
+
+// The integer an integral float key stands for (t[1.0] is t[1]); None for
+// fractional, infinite, NaN or out-of-i64-range floats.
+#[inline]
+pub(crate) fn float_key_int(f: f64) -> Option<i64> {
+    if f.fract() == 0.0 && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+        Some(f as i64)
+    } else {
+        None
     }
 }
 
@@ -387,6 +399,16 @@ impl Table {
             return self.hash.get(&TableKey::Str(key.as_string().unwrap()))
                 .copied().unwrap_or(Value::nil());
         }
+        // An integral float is the same key as the integer (t[1.0] is t[1]),
+        // array part included.
+        if key.is_float() {
+            if let Some(i) = float_key_int(key.as_float().unwrap()) {
+                if i >= 1 && (i as usize) <= self.array.len() {
+                    return self.array[(i - 1) as usize];
+                }
+                return self.hash.get(&TableKey::Int(i)).copied().unwrap_or(Value::nil());
+            }
+        }
         if let Some(k) = TableKey::from_value(key) {
             return self.hash.get(&k).copied().unwrap_or(Value::nil());
         }
@@ -415,25 +437,37 @@ impl Table {
                 }
             });
         }
-        if key.is_int() {
-            let i = key.as_int().unwrap();
-            if i >= 1 && i <= (self.array.len() + 1) as i64 {
-                // The key may already live in the hash part (inserted before
-                // the array grew this far); drop it so the key exists in
-                // exactly one place and next() can't yield it twice.
-                if self.hash.len > 0 { self.hash.remove(&TableKey::Int(i)); }
-                let idx = (i - 1) as usize;
-                if idx == self.array.len() {
-                    self.array.push(val);
-                } else {
-                    self.array[idx] = val;
-                }
-                return;
+        if key.is_int() && self.set_array(key.as_int().unwrap(), val) { return; }
+        // Integral float keys store as the integer key (array part too;
+        // from_value maps the rest to TableKey::Int as well).
+        if key.is_float() {
+            if let Some(i) = float_key_int(key.as_float().unwrap()) {
+                if self.set_array(i, val) { return; }
             }
         }
         if let Some(k) = TableKey::from_value(key) {
             if val.is_nil() { self.hash.remove(&k); } else { self.hash.insert(k, val); }
         }
+    }
+
+    // Stores into the array part when `i` is in it or appends to it; false
+    // when the key belongs in the hash part.
+    #[inline(always)]
+    fn set_array(&mut self, i: i64, val: Value) -> bool {
+        if i >= 1 && i <= (self.array.len() + 1) as i64 {
+            // The key may already live in the hash part (inserted before
+            // the array grew this far); drop it so the key exists in
+            // exactly one place and next() can't yield it twice.
+            if self.hash.len > 0 { self.hash.remove(&TableKey::Int(i)); }
+            let idx = (i - 1) as usize;
+            if idx == self.array.len() {
+                self.array.push(val);
+            } else {
+                self.array[idx] = val;
+            }
+            return true;
+        }
+        false
     }
 
     pub fn length(&self) -> i64 {

@@ -76,7 +76,9 @@ pub(crate) fn open(vm: &mut Vm) {
             let handle = Value::table(ft_ptr);
 
             let f = file.clone();
-            let v_write = vm.make_cfn_val(move |args| {
+            // The handle is an upvalue (traced), not a Rust capture: the
+            // handle table and this method reference each other.
+            let v_write = vm.make_native_closure(vec![handle], move |up, args| {
                 let mut guard = f.borrow_mut();
                 let file = guard.as_mut()
                     .ok_or_else(|| VmError::RuntimeError("attempt to use a closed file".into()))?;
@@ -90,7 +92,7 @@ pub(crate) fn open(vm: &mut Vm) {
                 }
                 file.write_all(&out)
                     .map_err(|e| VmError::RuntimeError(format!("file:write: {e}")))?;
-                Ok(vec![handle])
+                Ok(vec![up[0]])
             });
 
             let f = file.clone();

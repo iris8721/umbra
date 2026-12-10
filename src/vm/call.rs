@@ -1,5 +1,20 @@
 use super::*;
 
+// Script call depth limit per frame stack (LUAI_MAXSTACK-like: frames and
+// registers live on the heap, so this bounds memory, not the Rust stack).
+// Frames parked below an isolated call share the register stack, which is
+// capped at MAX_STACK_SLOTS, so nesting can't multiply the total.
+pub(crate) const MAX_FRAMES: usize = 200_000;
+// Register-stack ceiling in slots (Lua's LUAI_MAXSTACK).
+pub(crate) const MAX_STACK_SLOTS: usize = 1_000_000;
+// Nested Rust-level re-entries (isolated calls: metamethods, pcall,
+// tostring, require, sort comparators, __gc, coroutine resumes), like Lua's
+// LUAI_MAXCCALLS. Each level costs real Rust stack (see README: embedding).
+pub(crate) const MAX_C_DEPTH: u32 = 200;
+// `__call` chains (a __call that is itself a table with __call) longer than
+// this are treated as a loop.
+const MAX_CALL_CHAIN: usize = 100;
+
 impl Vm {
     // Runs close() on every to-be-closed register of the frames an error is
     // about to discard: innermost frame first, innermost local first, each
@@ -17,65 +32,107 @@ impl Vm {
             VmError::Thrown(v) => v,
             ref other => self.intern(&other.to_string()),
         };
-        let close_key = self.intern("close");
-        // The close calls can collect; the error object and key must stay
-        // reachable across them.
+        // The close calls can collect; the error object must stay reachable.
         self.host_stack.push(err_val);
-        self.host_stack.push(close_key);
-        macro_rules! replace_err {
-            ($e:expr) => {{
-                err = $e;
+        while self.tbc.len() > floor {
+            let (reg, boxed) = self.tbc.pop().unwrap();
+            if self.poisoned { break; }
+            if let Err(e) = self.close_one(reg, boxed, err_val) {
+                err = e;
                 err_val = match err {
                     VmError::Thrown(v) => v,
                     ref other => self.intern(&other.to_string()),
                 };
-                let n = self.host_stack.len();
-                self.host_stack[n - 2] = err_val;
-            }};
-        }
-        while self.tbc.len() > floor {
-            let (reg, boxed) = self.tbc.pop().unwrap();
-            if self.poisoned { break; }
-            let mut v = self.regs[reg];
-            if boxed && v.is_table() {
-                v = unsafe { &*(v.as_table().unwrap() as *const Table) }.raw_get(Value::int(1));
-            }
-            let close = if v.is_table() {
-                let t = unsafe { &*(v.as_table().unwrap() as *const Table) };
-                let raw = t.raw_get(close_key);
-                if !raw.is_nil() || t.metatable.is_none() {
-                    raw
-                } else {
-                    match self.table_index_chain(v, close_key) {
-                        Ok(r) => r,
-                        Err(e) => { replace_err!(e); continue; }
-                    }
-                }
-            } else if v.is_string() {
-                if self.string_lib.is_table() {
-                    unsafe { &*(self.string_lib.as_table().unwrap() as *const Table) }.raw_get(close_key)
-                } else {
-                    Value::nil()
-                }
-            } else {
-                replace_err!(VmError::RuntimeError(
-                    format!("attempt to index a {} value", v.type_name())));
-                continue;
-            };
-            if let Err(e) = self.call_value_isolated(close, &[v, err_val]) {
-                replace_err!(e);
+                *self.host_stack.last_mut().unwrap() = err_val;
             }
         }
         self.tbc.truncate(floor);
         self.host_stack.pop();
-        self.host_stack.pop();
         err
     }
+
+    // `close(v, err)` for the to-be-closed value in `reg` (behind its box
+    // when `boxed`). none/false values have nothing to close and are
+    // skipped, as in Lua; the `close` method is looked up like v.close.
+    pub(crate) fn close_one(&mut self, reg: usize, boxed: bool, err_val: Value) -> VmResult<()> {
+        let mut v = self.regs[reg];
+        if boxed && v.is_table() {
+            v = unsafe { &*(v.as_table().unwrap() as *const Table) }.raw_get(Value::int(1));
+        }
+        if !v.is_truthy() { return Ok(()); }
+        let close_key = self.intern("close");
+        let close = if v.is_table() {
+            let t = unsafe { &*(v.as_table().unwrap() as *const Table) };
+            let raw = t.raw_get(close_key);
+            if !raw.is_nil() || t.metatable.is_none() { raw } else { self.table_index_chain(v, close_key)? }
+        } else if v.is_string() {
+            if self.string_lib.is_table() {
+                unsafe { &*(self.string_lib.as_table().unwrap() as *const Table) }.raw_get(close_key)
+            } else {
+                Value::nil()
+            }
+        } else {
+            return Err(VmError::RuntimeError(format!("attempt to index a {} value", v.type_name())));
+        };
+        self.call_value_isolated(close, &[v, err_val]).map(|_| ())
+    }
+
+    // Return with C pending <close> marks: the results (R[start..start+nv])
+    // are saved and rooted first — the close calls run in scratch space that
+    // may overlap results sitting above max_regs — then the newest `n` marks
+    // are closed with a none error (an error propagates normally and the
+    // remaining marks unwind), and the saved values are written back.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn return_closes(&mut self, start: usize, nv: usize, n: usize) -> VmResult<()> {
+        let mark = self.host_stack.len();
+        self.host_stack.extend_from_slice(&self.regs[start..start + nv]);
+        let mut result = Ok(());
+        for _ in 0..n {
+            let Some((reg, boxed)) = self.tbc.pop() else { break };
+            if let Err(e) = self.close_one(reg, boxed, Value::nil()) { result = Err(e); break; }
+        }
+        if result.is_ok() {
+            self.regs[start..start + nv].copy_from_slice(&self.host_stack[mark..]);
+        }
+        self.host_stack.truncate(mark);
+        result
+    }
+
     // First register above every live frame; scratch space for calls that
-    // must not clobber the running function's registers.
+    // must not clobber the running function's registers. Bases strictly
+    // increase up the stack and no frame spans more than 255 registers, so
+    // the scan stops once a base sits that far below the running maximum —
+    // O(1) instead of O(depth) for deep stacks. The innermost frame's top
+    // also counts: multiple results may sit above its max_regs until the
+    // next instruction consumes them.
     pub(crate) fn scratch_base(&self) -> usize {
-        self.frames.iter().map(|f| f.base + unsafe { &*f.proto }.max_regs as usize)
-            .max().map(|top| top + 8).unwrap_or(0)
+        let Some(last) = self.frames.last() else { return 0 };
+        let mut top = last.top;
+        for f in self.frames.iter().rev() {
+            if f.base + 256 <= top { break; }
+            top = top.max(f.base + unsafe { &*f.proto }.max_regs as usize);
+        }
+        top + 8
+    }
+
+    #[inline]
+    pub(crate) fn enter_c(&mut self) -> VmResult<()> {
+        if self.c_depth >= MAX_C_DEPTH {
+            return Err(VmError::RuntimeError("C stack overflow".into()));
+        }
+        self.c_depth += 1;
+        Ok(())
+    }
+
+    // Grows the register stack to at least `needed` slots, or fails with a
+    // stack overflow past MAX_STACK_SLOTS.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn grow_regs(&mut self, needed: usize) -> VmResult<()> {
+        if needed > MAX_STACK_SLOTS { return Err(VmError::StackOverflow); }
+        self.regs.resize(needed + 64, Value::nil());
+        Ok(())
     }
 
     // Runs `fn_val` in an isolated frame above the active call stack, so a
@@ -85,12 +142,14 @@ impl Vm {
         if self.poisoned {
             return Err(VmError::RuntimeError("VM is poisoned by a previous internal error".into()));
         }
+        self.enter_c()?;
         // The frame stores raw pointers into the closure's upvalue vector, not
         // the closure itself, and callers (e.g. umbra_pcall) may hold fn_val
         // nowhere the collector can see — root it for the duration of the call.
         self.host_stack.push(fn_val);
         let result = self.call_value_isolated_inner(fn_val, args);
         self.host_stack.pop();
+        self.c_depth -= 1;
         result
     }
 
@@ -99,7 +158,7 @@ impl Vm {
             // Same save/restore as run(): the cfn may reenter the API on a
             // different state and leave CURRENT_VM pointing at it.
             let prev_vm = CURRENT_VM.with(|c| c.replace(self as *mut Vm));
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cfn(args)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cfn.call(args)));
             CURRENT_VM.with(|c| c.set(prev_vm));
             return match result {
                 Ok(r) => r,
@@ -110,15 +169,31 @@ impl Vm {
             };
         }
         if fn_val.is_table() {
-            // Op::Call honors __call on tables; pcall/metamethod dispatch must too.
-            let mm = self.get_mm(fn_val, "__call");
-            if mm.is_nil() {
-                return Err(VmError::RuntimeError("attempt to call a table value".into()));
+            // Op::Call honors __call on tables; pcall/metamethod dispatch must
+            // too. The handler gets the table as an extra first argument; a
+            // handler that is itself a table repeats the step.
+            let mut f = fn_val;
+            let mut call_args = Vec::with_capacity(args.len() + 1);
+            call_args.extend_from_slice(args);
+            let mark = self.host_stack.len();
+            while f.is_table() {
+                let mm = self.get_mm(f, "__call");
+                if mm.is_nil() || call_args.len() - args.len() >= MAX_CALL_CHAIN {
+                    self.host_stack.truncate(mark);
+                    return Err(VmError::RuntimeError(if mm.is_nil() {
+                        "attempt to call a table value".into()
+                    } else {
+                        "'__call' chain too long; possible loop".into()
+                    }));
+                }
+                call_args.insert(0, f);
+                // Rooted: the metatable could drop the handler mid-call.
+                self.host_stack.push(mm);
+                f = mm;
             }
-            let mut mm_args = Vec::with_capacity(args.len() + 1);
-            mm_args.push(fn_val);
-            mm_args.extend_from_slice(args);
-            return self.call_value_isolated_inner(mm, &mm_args);
+            let r = self.call_value_isolated_inner(f, &call_args);
+            self.host_stack.truncate(mark);
+            return r;
         }
         if let Some(cp) = get_proto_callable(fn_val) {
             self.run_isolated(cp.proto, cp.upvals_ptr, cp.upvals_len, args)
@@ -130,16 +205,17 @@ impl Vm {
     // The scratch base must be computed before frames are saved, since saving
     // swaps `self.frames` out to empty. A yield can't cross this boundary: the
     // isolated frames are discarded on return, so there'd be nothing to resume.
+    // Callers account for the C-call depth (enter_c).
     pub(crate) fn run_isolated(&mut self, proto: *const Proto, upvals_ptr: *mut Value, upvals_len: usize, args: &[Value]) -> VmResult<Vec<Value>> {
         let base = self.scratch_base();
         // Marks below the floor belong to the parked frames; only the
         // isolated run's own <close> locals unwind here.
         let tbc_floor = self.tbc.len();
+        let needed = base + args.len() + 8;
+        if needed > self.regs.len() { self.grow_regs(needed)?; }
+        self.regs[base..base + args.len()].copy_from_slice(args);
         self.saved_frames.push(std::mem::take(&mut self.frames));
-        let needed = base + unsafe { &*proto }.max_regs as usize + 8;
-        if needed > self.regs.len() { self.regs.resize(needed + 64, Value::nil()); }
-        for (i, &v) in args.iter().enumerate() { self.regs[base + i] = v; }
-        if let Err(e) = self.push_frame(proto, upvals_ptr, upvals_len, base, args.len() as u8, 255) {
+        if let Err(e) = self.push_frame(proto, upvals_ptr, upvals_len, base, args.len(), 255) {
             self.frames = self.saved_frames.pop().unwrap();
             return Err(e);
         }
@@ -162,16 +238,20 @@ impl Vm {
     }
 
     #[inline(always)]
-    pub fn push_frame(&mut self, proto: *const Proto, upvals_ptr: *mut Value, upvals_len: usize, base: usize, nargs: u8, expected: u8) -> VmResult<()> {
-        if self.frames.len() >= 200 { return Err(VmError::StackOverflow); }
+    pub fn push_frame(&mut self, proto: *const Proto, upvals_ptr: *mut Value, upvals_len: usize, base: usize, nargs: usize, expected: u8) -> VmResult<()> {
+        if self.frames.len() >= MAX_FRAMES { return Err(VmError::StackOverflow); }
         let p = unsafe { &*proto };
         let needed = base + p.max_regs as usize + 8;
-        if needed > self.regs.len() {
-            self.regs.resize(needed + 64, Value::nil());
+        if needed > self.regs.len() { self.grow_regs(needed)?; }
+        let params = p.params as usize;
+        if nargs < params {
+            // Parameters the caller didn't pass are none, not whatever an
+            // earlier call left in those registers.
+            for r in &mut self.regs[base + nargs..base + params] { *r = Value::nil(); }
         }
-        let varargs: Box<[Value]> = if p.is_vararg && nargs as usize > p.params as usize {
-            let lo = base + p.params as usize;
-            let hi = (base + nargs as usize).min(self.regs.len());
+        let varargs: Box<[Value]> = if p.is_vararg && nargs > params {
+            let lo = base + params;
+            let hi = (base + nargs).min(self.regs.len());
             self.regs[lo..hi].to_vec().into_boxed_slice()
         } else {
             Box::new([])
@@ -188,22 +268,78 @@ impl Vm {
         }
         Ok(())
     }
+
+    // `R[func](args...)` where R[func] is a table: Lua's __call protocol.
+    // The table moves into the first argument slot (args shift up one) and
+    // its __call handler takes the function slot, repeating while the
+    // handler is itself a table. Returns the new argument count, or None
+    // when a table in the chain has no __call.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unwrap_call_mm(&mut self, func: usize, nargs: usize) -> VmResult<Option<usize>> {
+        let mut nargs = nargs;
+        let mut f = self.regs[func];
+        let mut chain = 0;
+        while f.is_table() {
+            let mm = self.get_mm(f, "__call");
+            if mm.is_nil() { return Ok(None); }
+            chain += 1;
+            if chain > MAX_CALL_CHAIN {
+                return Err(VmError::RuntimeError("'__call' chain too long; possible loop".into()));
+            }
+            let needed = func + nargs + 2 + 8;
+            if needed > self.regs.len() { self.grow_regs(needed)?; }
+            self.regs.copy_within(func + 1..func + 1 + nargs, func + 2);
+            self.regs[func + 1] = f;
+            self.regs[func] = mm;
+            nargs += 1;
+            f = mm;
+        }
+        Ok(Some(nargs))
+    }
 }
 
-pub type CFunction = Box<dyn Fn(&[Value]) -> VmResult<Vec<Value>>>;
+// A host/stdlib function as a GC object. `upvals` are values the function
+// keeps (like Lua C-closure upvalues): traced by the collector and handed
+// to `f` on every call, so a native closure never hides a Value from the
+// GC inside its Rust captures. Rust-only state (files, cursors) may still be
+// captured by `f`; it's dropped when the object is collected.
+#[repr(C)] // gc must stay first: the GC reads the header through the object pointer.
+pub struct NativeFn {
+    pub gc: crate::gc::GcHeader,
+    pub upvals: Box<[Value]>,
+    pub(crate) f: Box<NativeFnImpl>,
+}
 
-pub(crate) fn get_cfn(v: Value) -> Option<&'static dyn Fn(&[Value]) -> VmResult<Vec<Value>>> {
+pub type NativeFnImpl = dyn Fn(&[Value], &[Value]) -> VmResult<Vec<Value>>;
+
+impl NativeFn {
+    #[inline(always)]
+    pub fn call(&self, args: &[Value]) -> VmResult<Vec<Value>> {
+        (self.f)(&self.upvals, args)
+    }
+}
+
+// Native functions are userdata-tagged with payload bit 47 set (a bare
+// script Proto pointer has it clear; see get_proto_callable).
+pub(crate) const NATIVE_BIT: u64 = 1u64 << 47;
+
+#[inline(always)]
+pub(crate) fn native_ptr(v: Value) -> Option<*mut NativeFn> {
     if !v.is_userdata() { return None; }
     let raw = v.as_userdata().unwrap() as u64;
-    if raw & (1u64 << 47) == 0 { return None; }
-    let ptr = (raw & !(1u64 << 47)) as *const CFunction;
-    Some(unsafe { (*ptr).as_ref() })
+    if raw & NATIVE_BIT == 0 { return None; }
+    Some((raw & !NATIVE_BIT) as *mut NativeFn)
+}
+
+pub(crate) fn get_cfn(v: Value) -> Option<&'static NativeFn> {
+    native_ptr(v).map(|p| unsafe { &*p })
 }
 
 pub fn get_closure(v: Value) -> Option<*const Proto> {
     if v.is_userdata() {
         let raw = v.as_userdata().unwrap() as u64;
-        if raw & (1u64 << 47) != 0 { return None; }
+        if raw & NATIVE_BIT != 0 { return None; }
         return Some(raw as *const Proto);
     }
     if v.is_closure() {
@@ -222,7 +358,7 @@ pub(crate) struct CallableProto {
 pub(crate) fn get_proto_callable(v: Value) -> Option<CallableProto> {
     if v.is_userdata() {
         let raw = v.as_userdata().unwrap() as u64;
-        if raw & (1u64 << 47) != 0 { return None; }
+        if raw & NATIVE_BIT != 0 { return None; }
         return Some(CallableProto { proto: raw as *const Proto, upvals_ptr: std::ptr::null_mut(), upvals_len: 0 });
     }
     if v.is_closure() {
@@ -233,6 +369,8 @@ pub(crate) fn get_proto_callable(v: Value) -> Option<CallableProto> {
     None
 }
 
-pub fn get_cfn_pub(v: Value) -> Option<&'static dyn Fn(&[Value]) -> VmResult<Vec<Value>>> {
+/// The native function behind `v`, if it is one. The reference is valid
+/// while `v` stays reachable (natives are garbage-collected).
+pub fn get_cfn_pub(v: Value) -> Option<&'static NativeFn> {
     get_cfn(v)
 }

@@ -22,6 +22,10 @@ pub enum Expr {
     Binop { op: Binop, lhs: Box<Expr>, rhs: Box<Expr>, line: u32 },
 
     Concat { parts: Vec<Expr>, line: u32 },
+    // Interpolated string "a${x}b": each part is stringified like tostring
+    // (any value, __tostring honored), unlike `..` which only takes
+    // strings and numbers.
+    Interp { parts: Vec<Expr>, line: u32 },
 
     Call(CallExpr),
     MethodCall(MethodCallExpr),
@@ -43,7 +47,7 @@ impl Expr {
             Expr::Ident(i) => i.line,
             Expr::Index { line, .. } | Expr::Field { line, .. } => *line,
             Expr::Unop { line, .. } | Expr::Binop { line, .. } => *line,
-            Expr::Concat { line, .. } => *line,
+            Expr::Concat { line, .. } | Expr::Interp { line, .. } => *line,
             Expr::Call(c) => c.line,
             Expr::MethodCall(m) => m.line,
             Expr::Function(f) => f.line,

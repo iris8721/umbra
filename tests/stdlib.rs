@@ -195,3 +195,24 @@ print(os.time({ year = 1970, month = 1, day = 2, hour = 0 }))
     assert!(out[1].starts_with("false") && out[1].contains("out-of-bound"), "{out:?}");
     assert_eq!(out[2], "86400");
 }
+
+#[test]
+fn next_accepts_integral_float_key() {
+    let out = run(r#"
+let t = {10, 20, 30}
+print(next(t, 1.0))
+print(next(t, 3.0))
+"#);
+    assert_eq!(out, ["2\t20", "nil"]);
+}
+
+#[test]
+fn traceback_not_stale_after_pcall() {
+    let out = run(r#"
+let function_that_fails = fn() { error("x") }
+pcall(function_that_fails)
+xpcall(function_that_fails, fn(m) { return m })
+print(string.find(debug.traceback(), "in main chunk", 1, true) != none)
+"#);
+    assert_eq!(out, ["true"]);
+}

@@ -42,6 +42,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let s = match co.status {
             CoStatus::Suspended => "suspended",
             CoStatus::Running   => "running",
+            CoStatus::Normal    => "normal",
             CoStatus::Dead      => "dead",
         };
         Ok(vec![alloc_string_val(s)])
@@ -51,7 +52,9 @@ pub(crate) fn open(vm: &mut Vm) {
         let fn_val = args.first().copied().unwrap_or(Value::nil());
         with_current_vm(|vm| {
             let co_val = vm.new_coroutine(fn_val, "coroutine.wrap")?;
-            let wrapper = vm.make_cfn_val(move |wargs| {
+            // The coroutine is an upvalue: the wrapper keeps it reachable.
+            let wrapper = vm.make_native_closure(vec![co_val], |up, wargs| {
+                let co_val = up[0];
                 with_current_vm(|vm| vm.resume_coroutine(co_val, wargs))
                     .unwrap_or_else(|| Err(VmError::RuntimeError("no VM context".into())))
             });

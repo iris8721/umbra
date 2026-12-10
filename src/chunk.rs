@@ -60,6 +60,9 @@ pub enum Op {
     SetGlobal,
 
     Call,
+    // Return A B C: B-1 values from R[A] (B=0: up to top). C > 0 closes the
+    // newest C to-be-closed marks after the values are final (`return f()`
+    // with <close> locals in scope), each as close(v, none).
     Return,
 
     ForPrep,
@@ -104,6 +107,10 @@ pub enum Op {
     // Method-call setup: R[A+1] = R[B]; R[A] = R[B][K[C]] — fuses the
     // receiver move and the method lookup that a `obj:name(...)` call needs.
     SelfOp,
+
+    // Interp A B C: R[A] = tostring(R[B]) .. ... .. tostring(R[C]) — string
+    // interpolation; same register layout as Concat.
+    Interp,
 
     // `return f(...)`: reuses the current frame instead of pushing one.
     // Operands match Call; the compiler only emits it when no <close> local
@@ -183,7 +190,8 @@ pub struct LocVar {
     pub boxed: bool,
 }
 
-#[derive(Debug)]
+// Clone deep-copies the function tree (per-VM caches stay keyed by VM id).
+#[derive(Debug, Clone)]
 pub struct Proto {
     pub code: Vec<u32>,
     pub consts: Vec<Const>,

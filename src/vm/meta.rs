@@ -110,7 +110,7 @@ impl Vm {
     }
 
     pub(crate) fn values_eq_mm(&mut self, a: Value, b: Value) -> VmResult<bool> {
-        if a.raw_bits() == b.raw_bits() { return Ok(true); }
+        if a.raw_bits() == b.raw_bits() { return Ok(!a.is_nan()); }
         if a.is_table() && b.is_table() {
             let mm = self.get_mm2(a, b, "__eq");
             if !mm.is_nil() {
@@ -150,5 +150,52 @@ impl Vm {
         }
         Err(VmError::RuntimeError(format!(
             "attempt to compare {} with {}", a.type_name(), b.type_name())))
+    }
+
+    // Op::Interp over the registers lo..=hi. Values are re-read from
+    // self.regs each step: a __tostring call can move the register stack
+    // (the operands stay rooted in their registers meanwhile).
+    pub(crate) fn interp_concat(&mut self, lo: usize, hi: usize) -> VmResult<Value> {
+        let cap: usize = self.regs[lo..=hi].iter()
+            .map(|v| if v.is_string() { unsafe { (*(v.as_string().unwrap() as *const RtString)).len } } else { 8 })
+            .sum();
+        let mut buf: Vec<u8> = Vec::with_capacity(cap + 1);
+        for i in lo..=hi {
+            let v = self.regs[i];
+            if v.is_string() {
+                buf.extend_from_slice(unsafe { string_ref(v) }.as_bytes());
+            } else if v.is_number() {
+                buf.extend_from_slice(coerce_num_str(v).as_bytes());
+            } else {
+                buf.extend_from_slice(self.tostring(v)?.as_bytes());
+            }
+        }
+        let len = buf.len();
+        let raw = alloc_string_owned(buf, len);
+        self.gc.register(raw);
+        Ok(Value::string(raw))
+    }
+
+    // Bitwise op slow path: integral floats convert (others error, like
+    // Lua), non-numbers go to the `mm_name` metamethod. `rb`/`rc` name the
+    // operands in errors (usize::MAX: unnamed).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bitwise_slow(&mut self, bv: Value, cv: Value, op: fn(i64, i64) -> i64, mm_name: &str,
+                               proto: &Proto, pc: usize, rb: usize, rc: usize) -> VmResult<Value> {
+        if bv.is_number() && cv.is_number() {
+            let x = int_val(bv)?;
+            let y = int_val(cv)?;
+            return Ok(self.make_int(op(x, y)));
+        }
+        let mm = self.get_mm2(bv, cv, mm_name);
+        if mm.is_nil() {
+            let (bad, reg) = if !bv.is_number() { (bv, rb) } else { (cv, rc) };
+            return Err(VmError::RuntimeError(format!(
+                "attempt to perform bitwise operation on a {} value{}",
+                bad.type_name(), rk_varinfo(proto, pc, reg))));
+        }
+        Ok(self.call_value_isolated(mm, &[bv, cv])?.into_iter().next().unwrap_or(Value::nil()))
     }
 }

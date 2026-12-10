@@ -723,11 +723,11 @@ impl<'src> Parser<'src> {
         }
     }
 
-    // Builds "a${expr}b" into Expr::Concat["a", expr, "b"], reusing the
-    // existing .. concatenation semantics (including its number->string
-    // coercion) rather than inventing separate stringification rules. Each
-    // ${...} is parsed as its own isolated expression whose lexer starts at
-    // the snippet's real line; errors also name the snippet's column.
+    // Builds "a${expr}b" into Expr::Interp["a", expr, "b"]: every part is
+    // stringified with tostring semantics (so "${true}", "${none}" and
+    // __tostring work), compiled to Op::Interp. Each ${...} is parsed as its
+    // own isolated expression whose lexer starts at the snippet's real
+    // line; errors also name the snippet's column.
     fn build_interp_expr(&mut self, parts: Vec<InterpPart>, line: u32) -> PResult<Expr> {
         let mut out = Vec::new();
         for part in parts {
@@ -753,7 +753,7 @@ impl<'src> Parser<'src> {
             }
         }
         if out.is_empty() { out.push(Expr::String(String::new(), line)); }
-        Ok(Expr::Concat { parts: out, line })
+        Ok(Expr::Interp { parts: out, line })
     }
 
     fn parse_simple_expr(&mut self) -> PResult<Expr> {

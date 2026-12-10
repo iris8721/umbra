@@ -138,9 +138,17 @@ pub(crate) fn name_order_err(e: VmError, proto: &Proto, pc: usize, a: Value, b: 
     }
 }
 
+// Like luaL_traceback, a deep stack shows its 10 innermost and 11 outermost
+// levels around a "(skipping N levels)" marker.
 pub(crate) fn build_traceback(frames: &[Frame]) -> String {
-    let mut out = Vec::with_capacity(frames.len());
+    let n = frames.len();
+    let skip = if n > 21 { 11..n - 10 } else { 0..0 };
+    let mut out = Vec::with_capacity(n.min(22));
     for (i, f) in frames.iter().enumerate().rev() {
+        if skip.contains(&i) {
+            if i == skip.end - 1 { out.push(format!("\t...\t(skipping {} levels)", skip.len())); }
+            continue;
+        }
         let proto = unsafe { &*f.proto };
         let line = proto.lines.get(f.pc.saturating_sub(1)).copied().unwrap_or(0);
         let src = chunk_name(proto);
@@ -165,6 +173,11 @@ pub(crate) fn build_traceback(frames: &[Frame]) -> String {
 
 impl Vm {
     pub(crate) fn enrich_error_line(&mut self, e: VmError) -> VmError {
+        // A frame-limit overflow is reported like any positioned error.
+        let e = match e {
+            VmError::StackOverflow => VmError::RuntimeError("stack overflow".into()),
+            e => e,
+        };
         match &e {
             VmError::RuntimeError(msg) => {
                 self.last_traceback = Some(build_traceback(&self.frames));

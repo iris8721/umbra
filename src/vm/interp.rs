@@ -9,7 +9,7 @@ impl Vm {
         let c = unsafe { proto.consts.get_unchecked(idx) };
         if let Const::Str(sc) = c {
             let (owner, bits) = sc.cached();
-            if bits != 0 && owner == self as *const Vm as usize {
+            if bits != 0 && owner == self.id {
                 return Value::from_raw(bits);
             }
             return self.intern_const_str(sc);
@@ -30,7 +30,7 @@ impl Vm {
     #[cold]
     pub(crate) fn intern_const_str(&mut self, sc: &StrConst) -> Value {
         let v = self.intern(&sc.s);
-        sc.set_cached(self as *const Vm as usize, v.raw_bits());
+        sc.set_cached(self.id, v.raw_bits());
         self.const_strings.push(v);
         v
     }
@@ -117,6 +117,24 @@ impl Vm {
                     }
                 }}
             }
+            // Bitwise ops: integers (inline or boxed) take the fast path;
+            // integral floats, metamethods and errors go out of line, and
+            // since a metamethod can move the registers, that path stores
+            // through self.regs and re-enters 'outer.
+            macro_rules! bit_op {
+                ($dst:expr, $bv:expr, $cv:expr, $rb:expr, $rc:expr, $op:expr, $mm_name:expr) => {{
+                    let bv = $bv;
+                    let cv = $cv;
+                    if let (Some(x), Some(y)) = (bv.as_int(), cv.as_int()) {
+                        let res = self.make_int($op(x, y));
+                        R!($dst) = res;
+                    } else {
+                        let res = self.bitwise_slow(bv, cv, $op, $mm_name, proto, frame.pc - 1, $rb, $rc)?;
+                        self.regs[base + $dst] = res;
+                        continue 'outer;
+                    }
+                }}
+            }
             // The compiler always emits a Jmp right after a conditional op;
             // consume it inline so a compare+branch costs one dispatch.
             // The consumed Jmp still counts as a step, and a backward target
@@ -151,7 +169,6 @@ impl Vm {
                             proto = unsafe { &*frame.proto };
                             base = frame.base;
                             regs = self.regs.as_mut_ptr();
-                            ck!();
                             result
                         }
                     } else if tv.is_string() {
@@ -361,35 +378,15 @@ impl Vm {
                             continue 'outer;
                         }
                     }
-                    Op::BAnd => {
-                        let bv = int_val(RK!(b()))?; let cv = int_val(RK!(c()))?;
-                        let res = self.make_int(bv & cv);
-                        R!(a()) = res;
-                    }
-                    Op::BOr  => {
-                        let bv = int_val(RK!(b()))?; let cv = int_val(RK!(c()))?;
-                        let res = self.make_int(bv | cv);
-                        R!(a()) = res;
-                    }
-                    Op::BXor => {
-                        let bv = int_val(RK!(b()))?; let cv = int_val(RK!(c()))?;
-                        let res = self.make_int(bv ^ cv);
-                        R!(a()) = res;
-                    }
-                    Op::Shl  => {
-                        let bv = int_val(RK!(b()))?; let cv = int_val(RK!(c()))?;
-                        let res = self.make_int(lua_shl(bv, cv));
-                        R!(a()) = res;
-                    }
-                    Op::Shr  => {
-                        let bv = int_val(RK!(b()))?; let cv = int_val(RK!(c()))?;
-                        let res = self.make_int(lua_shl(bv, cv.wrapping_neg()));
-                        R!(a()) = res;
-                    }
+                    Op::BAnd => bit_op!(a(), RK!(b()), RK!(c()), b(), c(), |x: i64, y: i64| x & y, "__band"),
+                    Op::BOr  => bit_op!(a(), RK!(b()), RK!(c()), b(), c(), |x: i64, y: i64| x | y, "__bor"),
+                    Op::BXor => bit_op!(a(), RK!(b()), RK!(c()), b(), c(), |x: i64, y: i64| x ^ y, "__bxor"),
+                    Op::Shl  => bit_op!(a(), RK!(b()), RK!(c()), b(), c(), |x: i64, y: i64| lua_shl(x, y), "__shl"),
+                    Op::Shr  => bit_op!(a(), RK!(b()), RK!(c()), b(), c(), |x: i64, y: i64| lua_shl(x, y.wrapping_neg()), "__shr"),
+                    // Unary: the metamethod gets the operand twice, like Lua.
                     Op::BNot => {
-                        let v = int_val(R!(b()))?;
-                        let res = self.make_int(!v);
-                        R!(a()) = res;
+                        let v = R!(b());
+                        bit_op!(a(), v, v, b(), usize::MAX, |x: i64, _y: i64| !x, "__bnot")
                     }
                     Op::Not  => R!(a()) = Value::bool(!R!(b()).is_truthy()),
                     Op::Len  => {
@@ -450,18 +447,28 @@ impl Vm {
                         self.regs[base + a()] = acc;
                         continue 'outer;
                     }
+                    // String interpolation: R[A] = tostring(R[B]) .. ... ..
+                    // tostring(R[C]), Lua tostring semantics per operand
+                    // (strings as-is, numbers formatted, __tostring honored,
+                    // none/booleans by name), built in one buffer.
+                    Op::Interp => {
+                        let v = self.interp_concat(base + b(), base + c())?;
+                        self.regs[base + a()] = v;
+                        continue 'outer;
+                    }
 
                     Op::Eq => {
                         let bv = RK!(b()); let cv = RK!(c());
+                        // Equal bits mean equal values, except NaN (one
+                        // canonical pattern, never equal to itself).
                         let eq = if bv.raw_bits() == cv.raw_bits() {
-                            true
+                            !bv.is_nan()
                         } else {
                             let eq = self.values_eq_mm(bv, cv)?;
                             frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
                             proto = unsafe { &*frame.proto };
                             base = frame.base;
                             regs = self.regs.as_mut_ptr();
-                            ck!();
                             eq
                         };
                         fused_jmp!(eq == (a() != 0));
@@ -483,7 +490,6 @@ impl Vm {
                             proto = unsafe { &*frame.proto };
                             base = frame.base;
                             regs = self.regs.as_mut_ptr();
-                            ck!();
                             lt
                         };
                         fused_jmp!(lt == (a() != 0));
@@ -501,7 +507,6 @@ impl Vm {
                             proto = unsafe { &*frame.proto };
                             base = frame.base;
                             regs = self.regs.as_mut_ptr();
-                            ck!();
                             le
                         };
                         fused_jmp!(le == (a() != 0));
@@ -526,7 +531,6 @@ impl Vm {
                             proto = unsafe { &*frame.proto };
                             base = frame.base;
                             regs = self.regs.as_mut_ptr();
-                            ck!();
                             lt
                         };
                         fused_jmp!(lt == (a() != 0));
@@ -545,7 +549,6 @@ impl Vm {
                             proto = unsafe { &*frame.proto };
                             base = frame.base;
                             regs = self.regs.as_mut_ptr();
-                            ck!();
                             le
                         };
                         fused_jmp!(le == (a() != 0));
@@ -564,7 +567,6 @@ impl Vm {
                             proto = unsafe { &*frame.proto };
                             base = frame.base;
                             regs = self.regs.as_mut_ptr();
-                            ck!();
                             gt
                         };
                         fused_jmp!(gt == (a() != 0));
@@ -583,7 +585,6 @@ impl Vm {
                             proto = unsafe { &*frame.proto };
                             base = frame.base;
                             regs = self.regs.as_mut_ptr();
-                            ck!();
                             ge
                         };
                         fused_jmp!(ge == (a() != 0));
@@ -599,7 +600,6 @@ impl Vm {
                             proto = unsafe { &*frame.proto };
                             base = frame.base;
                             regs = self.regs.as_mut_ptr();
-                            ck!();
                             eq
                         };
                         fused_jmp!(eq == (a() != 0));
@@ -630,7 +630,11 @@ impl Vm {
                         R!(a()) = v;
                     }
                     Op::SetTable => {
-                        set_table!(R!(a()), RK!(b()), RK!(c()), a());
+                        let kv = RK!(b());
+                        if kv.is_nan() {
+                            return Err(VmError::RuntimeError("table index is NaN".into()));
+                        }
+                        set_table!(R!(a()), kv, RK!(c()), a());
                     }
                     Op::GetField => {
                         let kv = self.resolve_const(proto, c());
@@ -663,7 +667,7 @@ impl Vm {
                         let bi = bx();
                         let cached = proto.global_cache.get(bi).map(|c| c.get());
                         if let Some((owner, g, bits)) = cached {
-                            if bits != 0 && owner == self as *const Vm as usize
+                            if bits != 0 && owner == self.id
                                 && g == self.globals_gen
                             {
                                 unsafe { *regs.add(base + a()) = Value::from_raw(bits); }
@@ -676,7 +680,7 @@ impl Vm {
                         }
                         let v = self.globals.raw_get(k);
                         if let Some(c) = proto.global_cache.get(bi) {
-                            c.set((self as *const Vm as usize, self.globals_gen, v.raw_bits()));
+                            c.set((self.id, self.globals_gen, v.raw_bits()));
                         }
                         unsafe { *regs.add(base + a()) = v; }
                     }
@@ -692,7 +696,7 @@ impl Vm {
 
                     Op::Call => {
                         let fn_val = R!(a());
-                        let nargs = if b() == 0 { frame.top.saturating_sub(base + a() + 1) as u8 } else { (b() - 1) as u8 };
+                        let nargs = if b() == 0 { frame.top.saturating_sub(base + a() + 1) } else { b() - 1 };
                         let nresults = if c() == 0 { 255 } else { (c() - 1) as u8 };
 
                         // Proto-callables (script functions/closures) are the
@@ -709,27 +713,36 @@ impl Vm {
                             continue;
                         } else if let Some(cfn) = get_cfn(fn_val) {
                             let args_base = base + a() + 1;
-                            let args: Vec<Value> = (0..nargs as usize)
+                            let args: Vec<Value> = (0..nargs)
                                 .map(|i| unsafe { *regs.add(args_base + i) })
                                 .collect();
-                            let results = cfn(&args)?;
+                            let results = cfn.call(&args)?;
                             // `continue 'outer` re-fetches `frame`/`proto` from self.frames;
                             // a CFunction may have swapped frames (e.g. coroutine.resume),
                             // so the old references must not be touched past this point.
                             self.place_results(base + a(), results, nresults);
                             continue 'outer;
                         } else if fn_val.is_table() {
-                            let mm = self.get_mm(fn_val, "__call");
-                            if mm.is_nil() {
+                            // __call: the handler takes the function slot and
+                            // the table becomes its first argument, so the
+                            // handler runs as an ordinary frame (a script
+                            // handler's own `return self(...)` is a real tail
+                            // call, no Rust recursion).
+                            let func = base + a();
+                            let Some(n) = self.unwrap_call_mm(func, nargs)? else {
                                 return Err(VmError::RuntimeError(format!("attempt to call a table value{}",
                                     varinfo(proto, frame.pc - 1, a()))));
+                            };
+                            let f = self.regs[func];
+                            if let Some(cp) = get_proto_callable(f) {
+                                self.push_frame(cp.proto, cp.upvals_ptr, cp.upvals_len, func + 1, n, nresults)?;
+                            } else if let Some(cfn) = get_cfn(f) {
+                                let args = self.regs[func + 1..func + 1 + n].to_vec();
+                                let results = cfn.call(&args)?;
+                                self.place_results(func, results, nresults);
+                            } else {
+                                return Err(VmError::RuntimeError(format!("attempt to call a {} value", f.type_name())));
                             }
-                            let args_base = base + a() + 1;
-                            let mut mm_args = Vec::with_capacity(nargs as usize + 1);
-                            mm_args.push(fn_val);
-                            for i in 0..nargs as usize { mm_args.push(unsafe { *regs.add(args_base + i) }); }
-                            let results = self.call_value_isolated(mm, &mm_args)?;
-                            self.place_results(base + a(), results, nresults);
                             continue 'outer;
                         } else {
                             return Err(VmError::RuntimeError(format!("attempt to call a {} value{}",
@@ -743,14 +756,25 @@ impl Vm {
                     // The compiler only emits it when no <close> mark is
                     // pending in this frame, so nothing here needs unwinding.
                     Op::TailCall => {
-                        let fn_val = R!(a());
-                        let nargs = if b() == 0 { frame.top.saturating_sub(base + a() + 1) } else { b() - 1 };
+                        let mut fn_val = R!(a());
+                        let mut nargs = if b() == 0 { frame.top.saturating_sub(base + a() + 1) } else { b() - 1 };
+                        if fn_val.is_table() {
+                            // __call: rewrite R[A..] into a call of the
+                            // handler, then tail-call it like any function.
+                            match self.unwrap_call_mm(base + a(), nargs)? {
+                                Some(n) => nargs = n,
+                                None => return Err(VmError::RuntimeError(format!("attempt to call a table value{}",
+                                    varinfo(proto, frame.pc - 1, a())))),
+                            }
+                            regs = self.regs.as_mut_ptr();
+                            fn_val = R!(a());
+                        }
 
                         if let Some(cp) = get_proto_callable(fn_val) {
                             let p = unsafe { &*cp.proto };
                             let needed = base + (p.max_regs as usize).max(nargs) + 8;
                             if needed > self.regs.len() {
-                                self.regs.resize(needed + 64, Value::nil());
+                                self.grow_regs(needed)?;
                                 regs = self.regs.as_mut_ptr();
                             }
                             unsafe {
@@ -759,6 +783,10 @@ impl Vm {
                                     regs.add(base),
                                     nargs,
                                 );
+                            }
+                            let params = p.params as usize;
+                            if nargs < params {
+                                for r in &mut self.regs[base + nargs..base + params] { *r = Value::nil(); }
                             }
                             let varargs: Box<[Value]> = if p.is_vararg && nargs > p.params as usize {
                                 self.regs[base + p.params as usize..base + nargs].to_vec().into_boxed_slice()
@@ -783,31 +811,11 @@ impl Vm {
                                 .collect();
                             let expected = frame.expected_results;
                             let base_save = base;
-                            let results = cfn(&args)?;
+                            let results = cfn.call(&args)?;
                             // A yield propagates with the frame still live:
                             // resume() drops the results at base+a() and the
                             // compiler-emitted Return after this op sends
                             // them to the original caller.
-                            self.frames.pop();
-                            if self.frames.is_empty() {
-                                self.top_level_results = results;
-                                return Ok(());
-                            }
-                            self.place_results(base_save - 1, results, expected);
-                            continue 'outer;
-                        } else if fn_val.is_table() {
-                            let mm = self.get_mm(fn_val, "__call");
-                            if mm.is_nil() {
-                                return Err(VmError::RuntimeError(format!("attempt to call a table value{}",
-                                    varinfo(proto, frame.pc - 1, a()))));
-                            }
-                            let args_base = base + a() + 1;
-                            let mut mm_args = Vec::with_capacity(nargs + 1);
-                            mm_args.push(fn_val);
-                            for i in 0..nargs { mm_args.push(unsafe { *regs.add(args_base + i) }); }
-                            let expected = frame.expected_results;
-                            let base_save = base;
-                            let results = self.call_value_isolated(mm, &mm_args)?;
                             self.frames.pop();
                             if self.frames.is_empty() {
                                 self.top_level_results = results;
@@ -823,6 +831,12 @@ impl Vm {
 
                     Op::Return => {
                         let nv = if b() == 0 { frame.top.saturating_sub(base + a()) } else { b() - 1 };
+                        // C > 0: `return f()` with <close> locals in scope;
+                        // close them now that the results are final.
+                        if c() != 0 {
+                            self.return_closes(base + a(), nv, c())?;
+                            frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                        }
                         let expected = frame.expected_results;
                         let base_save = base;
                         self.frames.pop();
@@ -885,7 +899,12 @@ impl Vm {
                         let ctrl   = R!(a() + 2);
                         let nresults = c() as u8;
                         if let Some(cfn) = get_cfn(fn_val) {
-                            let results = cfn(&[state, ctrl])?;
+                            let results = cfn.call(&[state, ctrl])?;
+                            self.place_results(base + a() + 4, results, nresults);
+                            continue 'outer;
+                        } else if fn_val.is_table() {
+                            // A callable table iterator (__call).
+                            let results = self.call_value_isolated(fn_val, &[state, ctrl])?;
                             self.place_results(base + a() + 4, results, nresults);
                             continue 'outer;
                         } else {
@@ -895,7 +914,7 @@ impl Vm {
                                     fn_val.type_name())))?;
                             let new_base = base + a() + 5;
                             let needed = new_base + unsafe { &*cp.proto }.max_regs as usize + 8;
-                            if needed > self.regs.len() { self.regs.resize(needed, Value::nil()); }
+                            if needed > self.regs.len() { self.grow_regs(needed)?; }
                             self.regs[new_base] = state;
                             self.regs[new_base + 1] = ctrl;
                             self.push_frame(cp.proto, cp.upvals_ptr, cp.upvals_len, new_base, 2, nresults)?;
