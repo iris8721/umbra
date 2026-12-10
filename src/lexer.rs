@@ -3,7 +3,9 @@ pub enum InterpPart {
     Str(String),
     // Raw source text of a ${...} embedded expression, parsed lazily by the
     // parser rather than here, so the lexer doesn't need to know about Expr.
-    Expr(String),
+    // `line`/`col` locate the text's first byte in the enclosing source so
+    // errors inside the embedded expression point at the real position.
+    Expr { src: String, line: u32, col: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,6 +20,7 @@ pub enum TokenKind {
     Break,
     Case,
     Continue,
+    Do,
     Else,
     Goto,
     Repeat,
@@ -91,6 +94,94 @@ pub enum TokenKind {
     Eof,
 }
 
+// Source spelling of a token, for error messages.
+impl std::fmt::Display for TokenKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            TokenKind::Int(n) => return write!(f, "{n}"),
+            TokenKind::Float(x) => return write!(f, "{x:?}"),
+            TokenKind::String(s) => return write!(f, "{s:?}"),
+            TokenKind::InterpString(_) => "interpolated string",
+            TokenKind::Ident(s) => s,
+            TokenKind::And => "and",
+            TokenKind::Break => "break",
+            TokenKind::Case => "case",
+            TokenKind::Continue => "continue",
+            TokenKind::Do => "do",
+            TokenKind::Else => "else",
+            TokenKind::Goto => "goto",
+            TokenKind::Repeat => "repeat",
+            TokenKind::Until => "until",
+            TokenKind::False => "false",
+            TokenKind::Fn => "fn",
+            TokenKind::For => "for",
+            TokenKind::If => "if",
+            TokenKind::In => "in",
+            TokenKind::Let => "let",
+            TokenKind::None => "none",
+            TokenKind::Not => "not",
+            TokenKind::Or => "or",
+            TokenKind::Return => "return",
+            TokenKind::Switch => "switch",
+            TokenKind::True => "true",
+            TokenKind::Var => "var",
+            TokenKind::While => "while",
+            TokenKind::Yield => "yield",
+            TokenKind::Plus => "+",
+            TokenKind::Minus => "-",
+            TokenKind::Star => "*",
+            TokenKind::Slash => "/",
+            TokenKind::SlashSlash => "//",
+            TokenKind::Percent => "%",
+            TokenKind::Caret => "^",
+            TokenKind::Hash => "#",
+            TokenKind::Question => "?",
+            TokenKind::Amp => "&",
+            TokenKind::Tilde => "~",
+            TokenKind::Pipe => "|",
+            TokenKind::LtLt => "<<",
+            TokenKind::GtGt => ">>",
+            TokenKind::BangEq => "!=",
+            TokenKind::Eq => "==",
+            TokenKind::LtEq => "<=",
+            TokenKind::GtEq => ">=",
+            TokenKind::Lt => "<",
+            TokenKind::Gt => ">",
+            TokenKind::Assign => "=",
+            TokenKind::PlusEq => "+=",
+            TokenKind::MinusEq => "-=",
+            TokenKind::PlusPlus => "++",
+            TokenKind::MinusMinus => "--",
+            TokenKind::StarEq => "*=",
+            TokenKind::SlashEq => "/=",
+            TokenKind::SlashSlashEq => "//=",
+            TokenKind::PercentEq => "%=",
+            TokenKind::CaretEq => "^=",
+            TokenKind::AmpEq => "&=",
+            TokenKind::PipeEq => "|=",
+            TokenKind::TildeEq => "~=",
+            TokenKind::LtLtEq => "<<=",
+            TokenKind::GtGtEq => ">>=",
+            TokenKind::DotDotEq => "..=",
+            TokenKind::LParen => "(",
+            TokenKind::RParen => ")",
+            TokenKind::LBrace => "{",
+            TokenKind::RBrace => "}",
+            TokenKind::LBracket => "[",
+            TokenKind::RBracket => "]",
+            TokenKind::ColonColon => "::",
+            TokenKind::Semicolon => ";",
+            TokenKind::Colon => ":",
+            TokenKind::Comma => ",",
+            TokenKind::Dot => ".",
+            TokenKind::DotDot => "..",
+            TokenKind::DotDotDot => "...",
+            TokenKind::Eof => "<eof>",
+        };
+        f.write_str(s)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Token {
     pub kind: TokenKind,
@@ -106,7 +197,13 @@ pub struct Lexer<'src> {
 
 impl<'src> Lexer<'src> {
     pub fn new(src: &'src str) -> Self {
-        Self { src: src.as_bytes(), pos: 0, line: 1 }
+        Self::at_line(src, 1)
+    }
+
+    // Lexes `src` as if it began on `line` of a larger source (used for the
+    // embedded expressions of interpolated strings).
+    pub fn at_line(src: &'src str, line: u32) -> Self {
+        Self { src: src.as_bytes(), pos: 0, line }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -122,6 +219,12 @@ impl<'src> Lexer<'src> {
         if b == Some(b'\n') { self.line += 1; }
         self.pos += 1;
         b
+    }
+
+    // 1-based column of `pos` on the current line, in bytes.
+    fn column(&self) -> u32 {
+        let line_start = self.src[..self.pos].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        (self.pos - line_start) as u32 + 1
     }
 
     fn eat(&mut self, b: u8) -> bool {
@@ -235,7 +338,9 @@ impl<'src> Lexer<'src> {
                     has_interp = true;
                     parts.push(InterpPart::Str(String::from_utf8_lossy(&out).into_owned()));
                     out.clear();
-                    parts.push(InterpPart::Expr(self.read_interp_expr_src()?));
+                    let (line, col) = (self.line, self.column());
+                    let src = self.read_interp_expr_src()?;
+                    parts.push(InterpPart::Expr { src, line, col });
                 }
                 Some(b'\\') => {
                     match self.advance() {
@@ -483,6 +588,7 @@ fn keyword_or_ident(s: &str) -> TokenKind {
         "break"    => TokenKind::Break,
         "case"     => TokenKind::Case,
         "continue" => TokenKind::Continue,
+        "do"       => TokenKind::Do,
         "else"   => TokenKind::Else,
         "false"  => TokenKind::False,
         "fn"     => TokenKind::Fn,

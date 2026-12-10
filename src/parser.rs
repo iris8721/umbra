@@ -6,6 +6,10 @@ pub enum ParseError {
     Lex(LexError),
     Expected { what: &'static str, line: u32 },
     Unexpected { tok: String, line: u32 },
+    // An error inside the `${...}` of an interpolated string; `col` is the
+    // column where the embedded expression starts (the inner error already
+    // carries the real line).
+    Interp { inner: Box<ParseError>, col: u32 },
 }
 
 impl From<LexError> for ParseError {
@@ -18,6 +22,7 @@ impl std::fmt::Display for ParseError {
             ParseError::Lex(e) => write!(f, "{e}"),
             ParseError::Expected { what, line } => write!(f, "line {line}: expected {what}"),
             ParseError::Unexpected { tok, line } => write!(f, "line {line}: unexpected '{tok}'"),
+            ParseError::Interp { inner, col } => write!(f, "{inner} (in string interpolation at column {col})"),
         }
     }
 }
@@ -32,11 +37,6 @@ fn build_case_cond(subject: &Expr, mut values: Vec<Expr>, line: u32) -> Expr {
         cond = Expr::Binop { op: Binop::Or, lhs: Box::new(cond), rhs: Box::new(eq), line };
     }
     cond
-}
-
-enum StmtResult {
-    Stmt(Stmt),
-    Expr(Expr),
 }
 
 pub struct Parser<'src> {
@@ -64,11 +64,13 @@ pub(crate) const MAX_DEPTH: u32 = 100;
 
 impl<'src> Parser<'src> {
     pub fn new(src: &'src str) -> PResult<Self> {
-        Self::at_depth(src, 0)
+        Self::at(src, 0, 1)
     }
 
-    fn at_depth(src: &'src str, depth: u32) -> PResult<Self> {
-        let mut lexer = Lexer::new(src);
+    // A parser over `src` starting at nesting `depth`, with line numbers
+    // counted from `line` (embedded interpolation snippets).
+    fn at(src: &'src str, depth: u32, line: u32) -> PResult<Self> {
+        let mut lexer = Lexer::at_line(src, line);
         let current = lexer.next_token()?;
         Ok(Self { lexer, current, lookahead: None, lookahead2: None, errors: Vec::new(), switch_counter: 0, depth, ternary_depth: 0 })
     }
@@ -158,6 +160,7 @@ impl<'src> Parser<'src> {
                 | TokenKind::If
                 | TokenKind::While
                 | TokenKind::For
+                | TokenKind::Do
                 | TokenKind::Let
                 | TokenKind::Var
                 | TokenKind::Fn
@@ -237,18 +240,7 @@ impl<'src> Parser<'src> {
             }
 
             match self.parse_stmt() {
-                Ok(StmtResult::Stmt(s)) => stmts.push(s),
-                Ok(StmtResult::Expr(e)) => {
-                    if stop_at_brace && matches!(self.peek(), TokenKind::RBrace) {
-                        ret = Some(vec![e]);
-                    } else {
-                        self.record(ParseError::Unexpected {
-                            tok: "expression".to_owned(),
-                            line: e.line(),
-                        });
-                    }
-                    break;
-                }
+                Ok(s) => stmts.push(s),
                 Err(e) => {
                     self.record(e);
                     // A stray `}`/`else` is a sync point sync_to_stmt won't
@@ -271,76 +263,93 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn parse_stmt(&mut self) -> PResult<StmtResult> {
+    fn parse_stmt(&mut self) -> PResult<Stmt> {
         let line = self.line();
         match self.peek() {
             TokenKind::Break => {
                 self.advance()?;
-                Ok(StmtResult::Stmt(Stmt::Break(line)))
+                Ok(Stmt::Break(line))
             }
             TokenKind::Continue => {
                 self.advance()?;
-                Ok(StmtResult::Stmt(Stmt::Continue(line)))
+                Ok(Stmt::Continue(line))
+            }
+            TokenKind::Do => {
+                self.advance()?;
+                let body = self.parse_braced_block()?;
+                Ok(Stmt::Do { body, line })
+            }
+            // A statement can't start with a table constructor (a bare table
+            // is never a statement), so a leading '{' is rejected outright
+            // rather than guessed at; nested blocks are spelled `do { ... }`.
+            // The braces are still parsed as a block so recovery resumes
+            // after them.
+            TokenKind::LBrace => {
+                self.record(ParseError::Expected {
+                    what: "statement ('{' cannot start a statement; use 'do { ... }' for a nested block)",
+                    line,
+                });
+                let body = self.parse_braced_block()?;
+                Ok(Stmt::Do { body, line })
             }
             TokenKind::While => {
                 self.advance()?;
                 let cond = self.parse_expr()?;
                 let body = self.parse_braced_block()?;
-                Ok(StmtResult::Stmt(Stmt::While { cond, body, line }))
+                Ok(Stmt::While { cond, body, line })
             }
             TokenKind::Repeat => {
                 self.advance()?;
                 let body = self.parse_braced_block()?;
                 self.expect(&TokenKind::Until, "'until'")?;
                 let cond = self.parse_expr()?;
-                Ok(StmtResult::Stmt(Stmt::RepeatUntil { body, cond, line }))
+                Ok(Stmt::RepeatUntil { body, cond, line })
             }
             TokenKind::Goto => {
                 self.advance()?;
                 let name = self.expect_ident()?;
-                Ok(StmtResult::Stmt(Stmt::Goto(name, line)))
+                Ok(Stmt::Goto(name, line))
             }
             TokenKind::ColonColon => {
                 self.advance()?;
                 let name = self.expect_ident()?;
                 self.expect(&TokenKind::ColonColon, "'::'")?;
-                Ok(StmtResult::Stmt(Stmt::Label(name, line)))
+                Ok(Stmt::Label(name, line))
             }
-            TokenKind::If     => Ok(StmtResult::Stmt(self.parse_if()?)),
-            TokenKind::Switch => Ok(StmtResult::Stmt(self.parse_switch()?)),
-            TokenKind::For => Ok(StmtResult::Stmt(self.parse_for()?)),
-            TokenKind::Fn  => Ok(StmtResult::Stmt(self.parse_fn_stmt(line)?)),
+            TokenKind::If     => self.parse_if(),
+            TokenKind::Switch => self.parse_switch(),
+            TokenKind::For => self.parse_for(),
+            TokenKind::Fn  => self.parse_fn_stmt(line),
             TokenKind::Let => {
                 self.advance()?;
-                Ok(StmtResult::Stmt(self.parse_binding(false, line)?))
+                self.parse_binding(false, line)
             }
             TokenKind::Var => {
                 self.advance()?;
-                Ok(StmtResult::Stmt(self.parse_binding(true, line)?))
+                self.parse_binding(true, line)
             }
             _ => {
                 let expr = self.parse_expr()?;
                 if matches!(self.peek(), TokenKind::Assign | TokenKind::Comma) {
-                    Ok(StmtResult::Stmt(self.parse_assign(expr, line)?))
+                    self.parse_assign(expr, line)
                 } else if let Some(op) = self.compound_assign_op() {
                     self.advance()?;
-                    let rhs = self.parse_expr()?;
-                    // Simplification shared with ++/--: a Field/Index target's own
-                    // subexpressions (e.g. an Index key) are evaluated twice — once
-                    // reading the current value, once writing the result back.
-                    let value = if op == Binop::Concat {
-                        Expr::Concat { parts: vec![expr.clone(), rhs], line }
-                    } else {
-                        Expr::Binop { op, lhs: Box::new(expr.clone()), rhs: Box::new(rhs), line }
-                    };
-                    Ok(StmtResult::Stmt(Stmt::Assign { targets: vec![expr], values: vec![value], line }))
-                } else if matches!(expr, Expr::IncrDecr { .. }) {
-                    Ok(StmtResult::Stmt(Stmt::ExprStmt(expr)))
+                    let value = self.parse_expr()?;
+                    Ok(Stmt::CompoundAssign { target: expr, op, value, line })
                 } else {
                     match expr {
-                        Expr::Call(c)       => Ok(StmtResult::Stmt(Stmt::Call(c))),
-                        Expr::MethodCall(m) => Ok(StmtResult::Stmt(Stmt::MethodCall(m))),
-                        other               => Ok(StmtResult::Expr(other)),
+                        // `x++` / `++x` as a statement only needs the write:
+                        // the same single-evaluation update as `x += 1`.
+                        Expr::IncrDecr { target, delta, line, .. } => {
+                            let op = if delta >= 0 { Binop::Add } else { Binop::Sub };
+                            Ok(Stmt::CompoundAssign { target: *target, op, value: Expr::Int(1, line), line })
+                        }
+                        Expr::Call(c)       => Ok(Stmt::Call(c)),
+                        Expr::MethodCall(m) => Ok(Stmt::MethodCall(m)),
+                        other => Err(ParseError::Expected {
+                            what: "statement (an expression's value must be used; functions return values only via 'return')",
+                            line: other.line(),
+                        }),
                     }
                 }
             }
@@ -372,8 +381,8 @@ impl<'src> Parser<'src> {
         Ok(Stmt::If { cond, then, elseifs, else_, line })
     }
 
-    // Desugars at parse time into `do { let __switch_N = subject; if ... }`
-    // over existing AST nodes, so the compiler needs no new support at all.
+    // Desugars at parse time into `Switch { let __switch_N = subject; if ... }`
+    // over existing AST nodes; the Switch block only adds a `break` target.
     // Cases never fall through (each is a mutually exclusive if/elseif arm).
     fn parse_switch(&mut self) -> PResult<Stmt> {
         let line = self.line();
@@ -420,7 +429,7 @@ impl<'src> Parser<'src> {
             line,
         }];
         stmts.extend(acc);
-        Ok(Stmt::Do { body: Block { stmts, ret: None, line }, line })
+        Ok(Stmt::Switch { body: Block { stmts, ret: None, line }, line })
     }
 
     fn parse_for(&mut self) -> PResult<Stmt> {
@@ -464,7 +473,7 @@ impl<'src> Parser<'src> {
             self.advance()?;
             let name = self.expect_ident()?;
             let body = self.parse_funcbody()?;
-            return Ok(Stmt::LocalFunc { name, body, line });
+            return Ok(Stmt::LocalFunc { mutable, name, body, line });
         }
         if self.check(&TokenKind::LBrace) {
             self.advance()?;
@@ -717,9 +726,8 @@ impl<'src> Parser<'src> {
     // Builds "a${expr}b" into Expr::Concat["a", expr, "b"], reusing the
     // existing .. concatenation semantics (including its number->string
     // coercion) rather than inventing separate stringification rules. Each
-    // ${...} is parsed as its own isolated expression, so a syntax error
-    // inside one reports line 1 relative to the embedded snippet, not the
-    // real file line — a known limitation of not tracking source offsets.
+    // ${...} is parsed as its own isolated expression whose lexer starts at
+    // the snippet's real line; errors also name the snippet's column.
     fn build_interp_expr(&mut self, parts: Vec<InterpPart>, line: u32) -> PResult<Expr> {
         let mut out = Vec::new();
         for part in parts {
@@ -727,14 +735,18 @@ impl<'src> Parser<'src> {
                 InterpPart::Str(s) => {
                     if !s.is_empty() { out.push(Expr::String(s, line)); }
                 }
-                InterpPart::Expr(src) => {
-                    let mut sub = Parser::at_depth(&src, self.depth)?;
-                    let e = sub.parse_expr()?;
+                InterpPart::Expr { src, line: eline, col } => {
+                    let wrap = |inner| ParseError::Interp { inner: Box::new(inner), col };
+                    if src.trim().is_empty() {
+                        return Err(wrap(ParseError::Expected { what: "expression inside '${}'", line: eline }));
+                    }
+                    let mut sub = Parser::at(&src, self.depth, eline).map_err(wrap)?;
+                    let e = sub.parse_expr().map_err(wrap)?;
                     if !matches!(sub.peek(), TokenKind::Eof) {
-                        return Err(ParseError::Unexpected {
-                            tok: format!("{:?}", sub.peek()),
-                            line,
-                        });
+                        return Err(wrap(ParseError::Unexpected {
+                            tok: sub.peek().to_string(),
+                            line: sub.line(),
+                        }));
                     }
                     out.push(e);
                 }
@@ -875,7 +887,7 @@ impl<'src> Parser<'src> {
                 Ok(e)
             }
             _ => Err(ParseError::Unexpected {
-                tok: format!("{:?}", self.peek()),
+                tok: self.peek().to_string(),
                 line,
             }),
         }

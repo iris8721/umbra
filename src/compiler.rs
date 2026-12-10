@@ -71,9 +71,13 @@ fn scan_stmt(stmt: &Stmt, in_closure: bool, depth: u32, out: &mut std::collectio
             for e in targets { scan_expr(e, in_closure, depth + 1, out, overflow); }
             for e in values { scan_expr(e, in_closure, depth + 1, out, overflow); }
         }
+        Stmt::CompoundAssign { target, value, .. } => {
+            scan_expr(target, in_closure, depth + 1, out, overflow);
+            scan_expr(value, in_closure, depth + 1, out, overflow);
+        }
         Stmt::Local { values, .. } => for e in values { scan_expr(e, in_closure, depth + 1, out, overflow); },
         Stmt::Destructure { value, .. } => scan_expr(value, in_closure, depth + 1, out, overflow),
-        Stmt::Do { body, .. } => scan_block(body, in_closure, depth + 1, out, overflow),
+        Stmt::Do { body, .. } | Stmt::Switch { body, .. } => scan_block(body, in_closure, depth + 1, out, overflow),
         Stmt::While { cond, body, .. } => { scan_expr(cond, in_closure, depth + 1, out, overflow); scan_block(body, in_closure, depth + 1, out, overflow); }
         Stmt::RepeatUntil { body, cond, .. } => { scan_block(body, in_closure, depth + 1, out, overflow); scan_expr(cond, in_closure, depth + 1, out, overflow); }
         Stmt::If { cond, then, elseifs, else_, .. } => {
@@ -96,7 +100,6 @@ fn scan_stmt(stmt: &Stmt, in_closure: bool, depth: u32, out: &mut std::collectio
         Stmt::LocalFunc { body, .. } => scan_funcbody(body, depth + 1, out, overflow),
         Stmt::Call(c) => scan_call(c, in_closure, depth + 1, out, overflow),
         Stmt::MethodCall(m) => scan_methodcall(m, in_closure, depth + 1, out, overflow),
-        Stmt::ExprStmt(e) => scan_expr(e, in_closure, depth + 1, out, overflow),
         Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto(_, _) | Stmt::Label(_, _) => {}
     }
 }
@@ -177,6 +180,18 @@ impl Expr2 {
     fn k(i: usize, line: u32) -> Self { Self { kind: ExprKind::K(i), line } }
 }
 
+// An assignment target with its subexpressions already evaluated (see
+// resolve_lvalue), so it can be read and written without re-evaluating them.
+#[derive(Debug, Clone, Copy)]
+enum LValue {
+    Local(u8),        // unboxed local's register
+    Boxed(u8),        // register holding the box of a captured local/upvalue
+    Upval(u8),        // unboxed upvalue index
+    Global(u16),      // name constant
+    Field(u8, u8),    // table register, raw string-constant key (GetField/SetField)
+    Index(u8, u8),    // table register, RK key
+}
+
 #[derive(Debug, Clone)]
 struct Local {
     name: String,
@@ -201,12 +216,24 @@ struct UpvalInfo {
     in_stack: bool,
     outer_idx: u8,
     boxed: bool,
+    // False when the captured binding is a `let`: assigning through the
+    // upvalue is the same compile error as assigning the local directly.
+    mutable: bool,
 }
 
+// A `break` target: a loop, or a switch (`switch: true`), which `break`
+// exits but `continue` sees through to the enclosing loop.
 struct LoopScope {
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
     locals_top: usize,
+    switch: bool,
+}
+
+impl LoopScope {
+    fn new(locals_top: usize, switch: bool) -> Self {
+        Self { break_jumps: Vec::new(), continue_jumps: Vec::new(), locals_top, switch }
+    }
 }
 
 // A label records where it sits: the block that owns it, whether that block
@@ -421,10 +448,11 @@ impl FnComp {
         Ok(())
     }
 
-    // Emits one `local:close()` call; the value lives in `reg` (or in the
-    // box `reg` points at when `boxed`). Scratch registers come from
-    // alloc_reg, so the caller must ensure free_reg sits above every live
-    // value and restore it afterwards.
+    // Emits one `local:close(none)` call; the value lives in `reg` (or in
+    // the box `reg` points at when `boxed`). A `none`/`false` value is
+    // skipped, as in Lua. Scratch registers come from alloc_reg, so the
+    // caller must ensure free_reg sits above every live value and restore
+    // it afterwards.
     fn emit_close_one(&mut self, reg: u8, boxed: bool) -> CResult<()> {
         self.emit(enc_abc(Op::TbcPop, 0, 0, 0));
         // A <close> local that's also captured by a nested closure holds
@@ -437,15 +465,19 @@ impl FnComp {
         } else {
             reg
         };
+        self.emit(enc_abc(Op::Test, value_reg, 0, 0));
+        let skip = self.proto.emit_jump(self.line);
         let fn_reg = self.alloc_reg()?;
-        self.reserve(fn_reg as usize + 2)?;
+        self.reserve(fn_reg as usize + 3)?;
         match self.field_key("close") {
             Some(ki) => { self.emit(enc_abc(Op::GetField, fn_reg, value_reg, ki)); },
             None => { let fki = self.rk_str("close")?; self.emit(enc_abc(Op::GetTable, fn_reg, value_reg, fki)); }
         };
         self.emit_move(fn_reg + 1, value_reg);
-        self.emit(enc_abc(Op::Call, fn_reg, 2, 1));
-        Ok(())
+        // Normal exit: the error argument is an explicit none.
+        self.emit_load_nil(fn_reg + 2);
+        self.emit(enc_abc(Op::Call, fn_reg, 3, 1));
+        self.patch_here(skip)
     }
 
     fn has_closes(&self, from_top: usize) -> bool {
@@ -465,17 +497,23 @@ impl FnComp {
         }
         let outer_ptr = self.outer_scope?;
         let outer = unsafe { &mut *outer_ptr };
-        if let Some((reg, boxed)) = outer.resolve_local(name) {
+        if let Some(l) = outer.locals.iter().rev().find(|l| l.name == name) {
+            let (reg, boxed, mutable) = (l.reg, l.boxed, l.mutable);
             let idx = self.upvals.len() as u8;
-            self.upvals.push(UpvalInfo { name: name.to_owned(), in_stack: true, outer_idx: reg, boxed });
+            self.upvals.push(UpvalInfo { name: name.to_owned(), in_stack: true, outer_idx: reg, boxed, mutable });
             return Some((idx, boxed));
         }
         if let Some((outer_uv_idx, boxed)) = outer.resolve_upval(name) {
+            let mutable = outer.upvals[outer_uv_idx as usize].mutable;
             let idx = self.upvals.len() as u8;
-            self.upvals.push(UpvalInfo { name: name.to_owned(), in_stack: false, outer_idx: outer_uv_idx, boxed });
+            self.upvals.push(UpvalInfo { name: name.to_owned(), in_stack: false, outer_idx: outer_uv_idx, boxed, mutable });
             return Some((idx, boxed));
         }
         None
+    }
+
+    fn immutable_err(name: &str, line: u32) -> CompileError {
+        err(format!("cannot assign to immutable 'let' binding '{name}'"), line)
     }
 
     fn emit(&mut self, i: u32) -> usize { self.proto.emit(i, self.line) }
@@ -902,13 +940,20 @@ impl FnComp {
                 self.compile_block(body)?;
             }
 
+            Stmt::Switch { body, .. } => {
+                self.loops.push(LoopScope::new(self.locals_top(), true));
+                self.compile_block(body)?;
+                let scope = self.loops.pop().unwrap();
+                let here = self.pc();
+                for bj in scope.break_jumps { self.patch(bj, here)?; }
+            }
+
             Stmt::While { cond, body, line } => {
                 self.line = *line;
                 let loop_top = self.pc();
                 let exit_jump = self.emit_cond_test(cond)?;
 
-
-                self.loops.push(LoopScope { break_jumps: Vec::new(), continue_jumps: Vec::new(), locals_top: self.locals_top() });
+                self.loops.push(LoopScope::new(self.locals_top(), false));
                 self.compile_block(body)?;
                 let scope = self.loops.pop().unwrap();
 
@@ -929,7 +974,7 @@ impl FnComp {
                 self.line = *line;
                 let loop_top = self.pc();
                 let reg_top = self.free_reg;
-                self.loops.push(LoopScope { break_jumps: Vec::new(), continue_jumps: Vec::new(), locals_top: self.locals_top() });
+                self.loops.push(LoopScope::new(self.locals_top(), false));
                 self.new_block();
                 let locals_top = self.locals_top();
                 let last = body.stmts.len().saturating_sub(1);
@@ -938,21 +983,43 @@ impl FnComp {
                     self.compile_stmt(stmt)?;
                 }
                 if let Some(r) = &body.ret { self.compile_return(r, body.line)?; }
+                let scope = self.loops.pop().unwrap();
 
                 // cond is compiled before popping the body's locals — Lua's repeat-until
                 // scoping rule lets `until` see locals the body just declared.
-                let cond_pos = self.pc();
-                let back = self.emit_cond_test(cond)?;
-                self.patch(back, loop_top)?;
+                if !self.has_closes(locals_top) {
+                    let cond_pos = self.pc();
+                    let back = self.emit_cond_test(cond)?;
+                    self.patch(back, loop_top)?;
+                    for cj in scope.continue_jumps { self.patch(cj, cond_pos)?; }
+                } else {
+                    // Each iteration closes its own <close> locals whichever
+                    // way the condition goes, so the condition's value waits
+                    // in a register above the body's locals while they close.
+                    let r = self.alloc_reg()?;
+                    let e = self.compile_expr(cond)?;
+                    self.to_reg(e, Some(r))?;
+                    self.free_reg = r + 1;
+                    self.emit_closes(locals_top)?;
+                    self.emit(enc_abc(Op::Test, r, 0, 0));
+                    self.emit_back(Op::Jmp, 0, loop_top)?;
+                    if !scope.continue_jumps.is_empty() {
+                        // `continue` already closed everything live at its
+                        // jump, so its path only evaluates the condition.
+                        let exit = self.proto.emit_jump(*line);
+                        let cont_pos = self.pc();
+                        for cj in scope.continue_jumps { self.patch(cj, cont_pos)?; }
+                        let back = self.emit_cond_test(cond)?;
+                        self.patch(back, loop_top)?;
+                        self.patch_here(exit)?;
+                    }
+                }
 
-                self.emit_closes(locals_top)?;
                 self.pop_locals_to(locals_top);
                 self.free_reg_to(reg_top);
                 self.end_block();
-                let scope = self.loops.pop().unwrap();
 
                 let here = self.pc();
-                for cj in scope.continue_jumps { self.patch(cj, cond_pos)?; }
                 for bj in scope.break_jumps { self.patch(bj, here)?; }
             }
 
@@ -1004,15 +1071,17 @@ impl FnComp {
 
                 let loop_top = self.pc();
                 let lv_reg = base + 3;
-                // Never boxed: ForPrep/ForLoop write the raw counter into lv_reg
-                // directly every iteration, which would stomp a box placed here.
-                // A closure capturing the loop variable shares one variable across
-                // all iterations — the classic pre-5.4-Lua for-loop-capture wart,
-                // not something this fix attempts to solve.
-                self.locals.push(Local { name: var.clone(), reg: lv_reg, mutable: true, close: false, boxed: false, start_pc: self.pc() });
+                // ForLoop copies the hidden counter (base) into lv_reg at the
+                // top of every iteration, so body writes never steer the
+                // loop. A captured loop variable is boxed right there: each
+                // iteration gets a fresh box shared by that iteration's
+                // closures (Lua 5.4 semantics); uncaptured ones cost nothing.
+                let boxed = self.captured.contains(var);
+                if boxed { self.box_in_place(lv_reg)?; }
+                self.locals.push(Local { name: var.clone(), reg: lv_reg, mutable: true, close: false, boxed, start_pc: self.pc() });
                 let locals_save = self.locals.len() - 1;
 
-                self.loops.push(LoopScope { break_jumps: Vec::new(), continue_jumps: Vec::new(), locals_top: self.locals_top() });
+                self.loops.push(LoopScope::new(self.locals_top(), false));
                 self.new_block();
                 let inner_locals = self.locals_top();
                 let last = body.stmts.len().saturating_sub(1);
@@ -1081,13 +1150,17 @@ impl FnComp {
                 let loop_top = self.pc();
 
                 let lv_base = self.locals_top();
-                // Never boxed, same reasoning as ForNum: TForCall overwrites these
-                // registers directly every iteration.
+                // TForCall writes fresh values into these registers every
+                // iteration (after TForLoop has copied the control value), so
+                // captured ones are boxed per iteration exactly like ForNum's.
                 for (i, v) in vars.iter().enumerate() {
-                    self.locals.push(Local { name: v.clone(), reg: base + 4 + i as u8, mutable: true, close: false, boxed: false, start_pc: self.pc() });
+                    let reg = base + 4 + i as u8;
+                    let boxed = self.captured.contains(v);
+                    if boxed { self.box_in_place(reg)?; }
+                    self.locals.push(Local { name: v.clone(), reg, mutable: true, close: false, boxed, start_pc: self.pc() });
                 }
 
-                self.loops.push(LoopScope { break_jumps: Vec::new(), continue_jumps: Vec::new(), locals_top: self.locals_top() });
+                self.loops.push(LoopScope::new(self.locals_top(), false));
                 self.new_block();
                 let inner_locals = self.locals_top();
                 let last = body.stmts.len().saturating_sub(1);
@@ -1159,7 +1232,7 @@ impl FnComp {
                 self.free_reg_to(dst);
             }
 
-            Stmt::LocalFunc { name, body, line } => {
+            Stmt::LocalFunc { mutable, name, body, line } => {
                 self.line = *line;
                 // outer_scope is a live pointer back to this FnComp, so a
                 // self-recursive call inside body needs "name" registered as
@@ -1176,7 +1249,7 @@ impl FnComp {
                 let r = self.alloc_reg()?;
                 let boxed = self.captured.contains(name);
                 if boxed { self.emit(enc_abc(Op::NewTable, r, 0, 0)); }
-                self.locals.push(Local { name: name.clone(), reg: r, mutable: true, close: false, boxed, start_pc: self.pc() });
+                self.locals.push(Local { name: name.clone(), reg: r, mutable: *mutable, close: false, boxed, start_pc: self.pc() });
                 let proto = compile_fn(body, self.proto.source.clone(), outer, self.depth)?;
                 let pi = self.proto.protos.len();
                 self.proto.protos.push(proto);
@@ -1196,9 +1269,17 @@ impl FnComp {
                 self.compile_call(c, base, 0, false)?;
                 self.free_reg_to(base);
             }
-            Stmt::ExprStmt(e) => {
+
+            Stmt::CompoundAssign { target, op, value, line } => {
+                self.line = *line;
                 let base = self.free_reg;
-                self.compile_expr(e)?;
+                let lv = self.resolve_lvalue(target, Self::has_incdec(value, 0))?;
+                // An unboxed local's register is both operand and result
+                // (`x += 1` is a single AddI); anything else works in a temp.
+                let cur = self.load_lvalue(lv)?;
+                self.line = *line;
+                self.emit_compound_op(*op, cur, value)?;
+                self.store_lvalue(lv, cur)?;
                 self.free_reg_to(base);
             }
 
@@ -1209,17 +1290,26 @@ impl FnComp {
                 self.free_reg_to(base);
             }
 
-            Stmt::Break(line) | Stmt::Continue(line) => {
+            Stmt::Break(line) => {
                 self.line = *line;
-                let is_break = matches!(stmt, Stmt::Break(_));
-                let locals_top = match self.loops.last() {
-                    Some(scope) => scope.locals_top,
-                    None => return Err(err(if is_break { "'break' outside loop" } else { "'continue' outside loop" }, *line)),
+                let Some(scope) = self.loops.last() else {
+                    return Err(err("'break' outside loop or switch", *line));
                 };
+                let locals_top = scope.locals_top;
                 self.emit_closes(locals_top)?;
                 let j = self.proto.emit_jump(*line);
-                let scope = self.loops.last_mut().unwrap();
-                if is_break { scope.break_jumps.push(j); } else { scope.continue_jumps.push(j); }
+                self.loops.last_mut().unwrap().break_jumps.push(j);
+            }
+            Stmt::Continue(line) => {
+                self.line = *line;
+                // A switch is transparent to `continue`.
+                let Some(i) = self.loops.iter().rposition(|s| !s.switch) else {
+                    return Err(err("'continue' outside loop", *line));
+                };
+                let locals_top = self.loops[i].locals_top;
+                self.emit_closes(locals_top)?;
+                let j = self.proto.emit_jump(*line);
+                self.loops[i].continue_jumps.push(j);
             }
             Stmt::Goto(name, line) => {
                 self.line = *line;
@@ -1248,67 +1338,182 @@ impl FnComp {
     }
 
     fn assign_target(&mut self, tgt: &Expr, src: u8) -> CResult<()> {
+        let reg_top = self.free_reg;
+        let lv = self.resolve_lvalue(tgt, false)?;
+        self.store_lvalue(lv, src)?;
+        self.free_reg_to(reg_top);
+        Ok(())
+    }
+
+    // Evaluates an assignment target's subexpressions (table, key) once,
+    // leaving them in registers/constants for any number of loads and
+    // stores. With `copy_locals`, a table or key that is a named local's
+    // own register is copied to a temp first, so a later `++` in the
+    // right-hand side can't redirect the store.
+    fn resolve_lvalue(&mut self, tgt: &Expr, copy_locals: bool) -> CResult<LValue> {
+        let top = self.free_reg;
         match tgt {
             Expr::Ident(id) => {
-                let local = self.locals.iter().rev().find(|l| l.name == id.name).cloned();
-                if let Some(loc) = local {
-                    if !loc.mutable {
-                        return Err(err(
-                            format!("cannot assign to immutable 'let' binding '{}'", id.name),
-                            id.line,
-                        ));
-                    }
-                    if loc.boxed {
-                        self.set_boxed(loc.reg, src)?;
-                    } else if loc.reg != src {
-                        self.emit_move(loc.reg, src);
-                    }
-                } else if let Some((uv_idx, boxed)) = self.resolve_upval(&id.name) {
+                if let Some(loc) = self.locals.iter().rev().find(|l| l.name == id.name) {
+                    if !loc.mutable { return Err(Self::immutable_err(&id.name, id.line)); }
+                    Ok(if loc.boxed { LValue::Boxed(loc.reg) } else { LValue::Local(loc.reg) })
+                } else if let Some((uv, boxed)) = self.resolve_upval(&id.name) {
+                    if !self.upvals[uv as usize].mutable { return Err(Self::immutable_err(&id.name, id.line)); }
                     if boxed {
-                        let tmp = self.alloc_reg()?;
-                        self.emit(enc_abc(Op::GetUpval, tmp, uv_idx, 0));
-                        self.set_boxed(tmp, src)?;
-                        self.free_reg_to(tmp);
+                        let r = self.alloc_reg()?;
+                        self.emit(enc_abc(Op::GetUpval, r, uv, 0));
+                        Ok(LValue::Boxed(r))
                     } else {
-                        self.emit(enc_abc(Op::SetUpval, src, uv_idx, 0));
+                        Ok(LValue::Upval(uv))
                     }
                 } else {
-                    let ki = self.const_str(&id.name);
-                    self.emit(enc_abx(Op::SetGlobal, src, ki as u16));
+                    Ok(LValue::Global(self.const_str(&id.name) as u16))
                 }
             }
             Expr::Field { table, field, line } => {
                 self.line = *line;
-                let reg_top = self.free_reg;
-                let te = self.compile_expr(table)?;
-                let tr = self.to_reg(te, None)?;
-                match self.field_key(field) {
-                    Some(ki) => { self.emit(enc_abc(Op::SetField, tr, ki, src)); },
-                    None => { let fki = self.rk_str(field)?; self.emit(enc_abc(Op::SetTable, tr, fki, src)); }
-                };
-                self.free_reg_to(reg_top);
+                let tr = self.lvalue_operand(table, top, copy_locals)?;
+                Ok(match self.field_key(field) {
+                    Some(ki) => LValue::Field(tr, ki),
+                    None => LValue::Index(tr, self.rk_str(field)?),
+                })
             }
             Expr::Index { table, key, line } => {
                 self.line = *line;
-                let reg_top = self.free_reg;
-                let te = self.compile_expr(table)?;
-                let tr = self.to_reg(te, None)?;
+                let tr = self.lvalue_operand(table, top, copy_locals)?;
                 if let Expr::String(s, _) = &**key {
                     if let Some(ki) = self.field_key(s) {
                         self.compile_expr(key)?;
-                        self.emit(enc_abc(Op::SetField, tr, ki, src));
-                        self.free_reg_to(reg_top);
-                        return Ok(());
+                        return Ok(LValue::Field(tr, ki));
                     }
                 }
                 let ke = self.compile_expr(key)?;
-                let kr = self.to_rk(ke)?;
-                self.emit(enc_abc(Op::SetTable, tr, kr as u8, src));
-                self.free_reg_to(reg_top);
+                let mut kr = self.to_rk(ke)? as u8;
+                // RK constants have RK_BIT set, so they never compare below top.
+                if copy_locals && kr < top {
+                    let t = self.alloc_reg()?;
+                    self.emit_move(t, kr);
+                    kr = t;
+                }
+                Ok(LValue::Index(tr, kr))
             }
-            other => return Err(err("invalid assignment target", other.line())),
+            other => Err(err("invalid assignment target", other.line())),
+        }
+    }
+
+    fn lvalue_operand(&mut self, e: &Expr, top: u8, copy_locals: bool) -> CResult<u8> {
+        let te = self.compile_expr(e)?;
+        let r = self.to_reg(te, None)?;
+        if copy_locals && r < top {
+            let t = self.alloc_reg()?;
+            self.emit_move(t, r);
+            return Ok(t);
+        }
+        Ok(r)
+    }
+
+    // Current value of `lv`: an unboxed local is read in place, anything
+    // else lands in a fresh temp (the top register).
+    fn load_lvalue(&mut self, lv: LValue) -> CResult<u8> {
+        if let LValue::Local(r) = lv { return Ok(r); }
+        let d = self.alloc_reg()?;
+        match lv {
+            LValue::Local(_) => unreachable!(),
+            LValue::Boxed(b) => self.unbox_into(d, b)?,
+            LValue::Upval(u) => { self.emit(enc_abc(Op::GetUpval, d, u, 0)); }
+            LValue::Global(k) => { self.emit(enc_abx(Op::GetGlobal, d, k)); }
+            LValue::Field(t, k) => { self.emit(enc_abc(Op::GetField, d, t, k)); }
+            LValue::Index(t, k) => { self.emit(enc_abc(Op::GetTable, d, t, k)); }
+        }
+        Ok(d)
+    }
+
+    fn store_lvalue(&mut self, lv: LValue, src: u8) -> CResult<()> {
+        match lv {
+            LValue::Local(r) => if r != src { self.emit_move(r, src); },
+            LValue::Boxed(b) => self.set_boxed(b, src)?,
+            LValue::Upval(u) => { self.emit(enc_abc(Op::SetUpval, src, u, 0)); }
+            LValue::Global(k) => { self.emit(enc_abx(Op::SetGlobal, src, k)); }
+            LValue::Field(t, k) => { self.emit(enc_abc(Op::SetField, t, k, src)); }
+            LValue::Index(t, k) => { self.emit(enc_abc(Op::SetTable, t, k, src)); }
         }
         Ok(())
+    }
+
+    // `R[cur] = R[cur] op rhs` for a compound assignment.
+    fn emit_compound_op(&mut self, op: Binop, cur: u8, rhs: &Expr) -> CResult<()> {
+        if op == Binop::Concat {
+            // Concat reads a contiguous run: the current value, then rhs.
+            let s = if cur + 1 == self.free_reg { cur } else {
+                let s = self.alloc_reg()?;
+                self.emit_move(s, cur);
+                s
+            };
+            let e = self.compile_expr(rhs)?;
+            self.to_reg(e, Some(s + 1))?;
+            self.free_reg = s + 2;
+            self.emit(enc_abc(Op::Concat, cur, s, s + 1));
+            return Ok(());
+        }
+        if let (Binop::Add | Binop::Sub, Some(imm)) = (op, Self::lit_i8(rhs)) {
+            // The literal still compiles (depth parity) but emits nothing.
+            self.compile_expr(rhs)?;
+            let vm_op = if op == Binop::Add { Op::AddI } else { Op::SubI };
+            self.emit(enc_abc(vm_op, cur, cur, imm as u8));
+            return Ok(());
+        }
+        let re = self.compile_expr(rhs)?;
+        let rrk = self.to_rk(re)?;
+        self.emit(enc_abc(Self::arith_op(op), cur, cur, rrk as u8));
+        Ok(())
+    }
+
+    // Whether evaluating `e` can write an unboxed local of this frame —
+    // only `++`/`--` can (nested function bodies reach locals solely
+    // through boxes). Errs toward true past the depth budget.
+    fn has_incdec(e: &Expr, depth: u32) -> bool {
+        if depth >= MAX_DEPTH { return true; }
+        let d = depth + 1;
+        let args = |a: &Args| match a {
+            Args::Exprs(v) => v.iter().any(|e| Self::has_incdec(e, d)),
+            Args::Table(tc) => Self::table_has_incdec(tc, d),
+            Args::String(_) => false,
+        };
+        match e {
+            Expr::IncrDecr { .. } => true,
+            Expr::Nil(_) | Expr::True(_) | Expr::False(_) | Expr::Int(..) | Expr::Float(..)
+            | Expr::String(..) | Expr::Vararg(_) | Expr::Ident(_) | Expr::Function(_) => false,
+            Expr::Index { table, key, .. } => Self::has_incdec(table, d) || Self::has_incdec(key, d),
+            Expr::Field { table, .. } => Self::has_incdec(table, d),
+            Expr::Unop { operand, .. } => Self::has_incdec(operand, d),
+            Expr::Binop { lhs, rhs, .. } => Self::has_incdec(lhs, d) || Self::has_incdec(rhs, d),
+            Expr::Concat { parts, .. } => parts.iter().any(|p| Self::has_incdec(p, d)),
+            Expr::Call(c) => Self::has_incdec(&c.callee, d) || args(&c.args),
+            Expr::MethodCall(m) => Self::has_incdec(&m.receiver, d) || args(&m.args),
+            Expr::Table(tc) => Self::table_has_incdec(tc, d),
+            Expr::Ternary { cond, then, else_, .. } =>
+                Self::has_incdec(cond, d) || Self::has_incdec(then, d) || Self::has_incdec(else_, d),
+        }
+    }
+
+    fn table_has_incdec(tc: &TableConstructor, depth: u32) -> bool {
+        tc.fields.iter().any(|f| match f {
+            TableField::Indexed { key, val } => Self::has_incdec(key, depth) || Self::has_incdec(val, depth),
+            TableField::Named { val, .. } | TableField::Positional(val) => Self::has_incdec(val, depth),
+        })
+    }
+
+    fn arith_op(op: Binop) -> Op {
+        match op {
+            Binop::Add => Op::Add, Binop::Sub => Op::Sub,
+            Binop::Mul => Op::Mul, Binop::Div => Op::Div,
+            Binop::IDiv=> Op::IDiv,Binop::Mod => Op::Mod,
+            Binop::Pow => Op::Pow,
+            Binop::BAnd=> Op::BAnd,Binop::BOr => Op::BOr,
+            Binop::BXor=> Op::BXor,Binop::Shl => Op::Shl,
+            Binop::Shr => Op::Shr,
+            _ => unreachable!("not an arithmetic operator: {op:?}"),
+        }
     }
 
     fn compile_expr(&mut self, expr: &Expr) -> CResult<Expr2> {
@@ -1485,24 +1690,27 @@ impl FnComp {
             }
             Expr::IncrDecr { target, delta, prefix, line } => {
                 self.line = *line;
-                let base = self.free_reg;
-                let te = self.compile_expr(target)?;
-                let old_reg = self.to_reg(te, Some(base))?;
-                if self.free_reg <= old_reg { self.free_reg = old_reg + 1; }
-
-                let new_reg = self.alloc_reg()?;
+                // The target's subexpressions are evaluated once for both
+                // the read and the write-back.
+                let lv = self.resolve_lvalue(target, false)?;
+                let cur = self.load_lvalue(lv)?;
                 let vm_op = if *delta >= 0 { Op::AddI } else { Op::SubI };
-                self.emit(enc_abc(vm_op, new_reg, old_reg, 1));
-
-                // Re-evaluates target's own subexpressions (e.g. an Index's key)
-                // a second time for the write-back — a double-evaluation that only
-                // matters if that subexpression has side effects, same simplification
-                // already accepted for compound assignment.
-                self.assign_target(target, new_reg)?;
-
-                let result_reg = if *prefix { new_reg } else { old_reg };
-                self.free_reg = new_reg + 1;
-                Ok(Expr2::reg(result_reg, *line))
+                let result = if let LValue::Local(r) = lv {
+                    // Bumped in place; postfix keeps a copy of the old value.
+                    let old = if *prefix { r } else {
+                        let o = self.alloc_reg()?;
+                        self.emit_move(o, r);
+                        o
+                    };
+                    self.emit(enc_abc(vm_op, r, r, 1));
+                    old
+                } else {
+                    let new = self.alloc_reg()?;
+                    self.emit(enc_abc(vm_op, new, cur, 1));
+                    self.store_lvalue(lv, new)?;
+                    if *prefix { new } else { cur }
+                };
+                Ok(Expr2::reg(result, *line))
             }
         }
     }
@@ -1602,13 +1810,6 @@ impl FnComp {
         let dst = self.alloc_reg()?;
 
         let vm_op = match op {
-            Binop::Add => Op::Add, Binop::Sub => Op::Sub,
-            Binop::Mul => Op::Mul, Binop::Div => Op::Div,
-            Binop::IDiv=> Op::IDiv,Binop::Mod => Op::Mod,
-            Binop::Pow => Op::Pow,
-            Binop::BAnd=> Op::BAnd,Binop::BOr => Op::BOr,
-            Binop::BXor=> Op::BXor,Binop::Shl => Op::Shl,
-            Binop::Shr => Op::Shr,
             Binop::Eq  => {
                 self.emit(enc_abc(Op::Eq, 1, lrk as u8, rrk as u8));
                 return self.emit_bool_from_cmp(dst, line);
@@ -1633,7 +1834,7 @@ impl FnComp {
                 self.emit(enc_abc(Op::Le, 1, rrk as u8, lrk as u8));
                 return self.emit_bool_from_cmp(dst, line);
             }
-            Binop::Concat | Binop::And | Binop::Or => unreachable!(),
+            _ => Self::arith_op(op),
         };
         self.emit(enc_abc(vm_op, dst, lrk as u8, rrk as u8));
         Ok(Expr2::reg(dst, line))

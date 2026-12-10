@@ -153,9 +153,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_implicit_return() {
+    fn parse_bare_expression_statement_is_an_error() {
         let (_block, errs) = parse("fn double(x) { x * 2 }");
-        assert!(errs.is_empty(), "{:?}", errs);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].to_string().contains("only via 'return'"), "{}", errs[0]);
     }
 
     #[test]
@@ -836,7 +837,7 @@ mod tests {
     fn require_loads_compiles_and_caches_a_module() {
         let mod_name = "umbra_test_require_module_xyz";
         let path = format!("{mod_name}.umbra");
-        std::fs::write(&path, "let calls = 0\nfn get() { calls = calls + 1; return calls }\nreturn { get = get }").unwrap();
+        std::fs::write(&path, "var calls = 0\nfn get() { calls = calls + 1; return calls }\nreturn { get = get }").unwrap();
 
         let result = run_capture(&format!(
             "let m = require(\"{mod_name}\")
@@ -1290,10 +1291,14 @@ print(pcall(f))"#,
     }
 
     #[test]
-    fn vm_implicit_return() {
+    fn vm_function_returns_only_via_return() {
         assert_output(
-            "fn double(x) { x * 2 } print(double(21))",
-            &["42"],
+            "fn double(x) { return x * 2 } print(double(21))
+             fn noret(x) { var y = x * 2 } print(noret(21))
+             fn branch(x) { if x { return \"yes\" } } print(branch(true), branch(false))
+             let block = |x| { var y = x } print(block(1))
+             let expr = |x| x + 1 print(expr(1))",
+            &["42", "", "yes", "", "2"],
         );
     }
 
@@ -2388,7 +2393,7 @@ f()
         assert_output(
             r#"
 var x = 10
-let add = fn(n) { x + n }
+let add = fn(n) { return x + n }
 print(add(5))
 "#,
             &["15"],
@@ -2746,7 +2751,7 @@ print(table.concat(t, "-"))"#, &["a-b-c"]);
 table.sort(t)
 print(t[1], t[2], t[3], t[8])"#, &["1\t1\t2\t9"]);
         assert_output(r#"let t = {3, 1, 2}
-table.sort(t, fn(a, b) { a > b })
+table.sort(t, fn(a, b) { return a > b })
 print(t[1], t[2], t[3])"#, &["3\t2\t1"]);
     }
 
@@ -4929,5 +4934,232 @@ table.sort(t)
 table.sort(t, fn(a, b) { return a < b })
 print(t[1], t[10000])"#).unwrap();
         assert!(start.elapsed().as_secs() < 10);
+    }
+}
+
+// Language semantics: explicit return, switch/break, do-blocks, single
+// evaluation of compound targets, let immutability, per-iteration loop
+// variables, <close> details, interpolation errors, token spelling.
+#[cfg(test)]
+mod language_semantics_tests {
+    use super::*;
+
+    fn assert_output(src: &str, expected: &[&str]) {
+        assert_eq!(run_capture(src).unwrap(), expected, "script: {src}");
+    }
+
+    fn compile_err(src: &str) -> String {
+        run(src).expect_err(src)
+    }
+
+    #[test]
+    fn trailing_expression_in_a_block_is_not_a_return() {
+        let e = compile_err("fn f() { if true { 1 } return 2 }");
+        assert!(e.contains("line 1: expected statement"), "{e}");
+        let e = compile_err("fn k(x) { if x { \"yes\" } else { \"no\" } }");
+        assert!(e.contains("only via 'return'"), "{e}");
+        let e = compile_err("let f = |x| { x + 1 }");
+        assert!(e.contains("only via 'return'"), "{e}");
+    }
+
+    #[test]
+    fn break_exits_switch_and_continue_targets_the_loop() {
+        assert_output(r#"
+for i = 1, 5 {
+  switch i {
+    case 2 { continue }
+    case 4 { break; print("unreached") }
+    else { print(i) }
+  }
+  print("after", i)
+}
+var n = 0
+while n < 3 {
+  n++
+  switch n { case 2 { break } }
+  print("w", n)
+}
+switch 1 { case 1 { for j = 1, 9 { break } print("inner loop broke") } }
+switch 1 { case 1 { break } }
+print("top-level switch break")
+var log = {}
+switch 1 { case 1 { let c <close> = {close = fn() { log[#log+1] = "closed" }}; break } }
+print(table.concat(log, ","))
+"#, &["1", "after\t1", "3", "after\t3", "after\t4", "5", "after\t5",
+       "w\t1", "w\t2", "w\t3", "inner loop broke", "top-level switch break", "closed"]);
+        assert!(compile_err("switch 1 { case 1 { continue } }").contains("'continue' outside loop"));
+        assert!(compile_err("break").contains("'break' outside loop or switch"));
+    }
+
+    #[test]
+    fn do_block_is_a_scope() {
+        assert_output(r#"
+var a = "outer"
+do { var a = "inner"; print(a) }
+print(a)
+do { let c <close> = {close = fn() { print("closed") }}; print("in") }
+print("out")
+"#, &["inner", "outer", "in", "closed", "out"]);
+        let e = compile_err("{ var a = 1 }\nprint(1)");
+        assert!(e.contains("use 'do { ... }'"), "{e}");
+        assert_eq!(e.lines().count(), 1, "recovery must not cascade: {e}");
+    }
+
+    #[test]
+    fn compound_assignment_evaluates_target_once() {
+        assert_output(r#"
+var a = {10, 20, 30}
+var i = 1
+a[i++] += 100
+print(i, a[1], a[2], a[3])
+var calls = 0
+fn k() { calls++; return "x" }
+var t = {x = 1}
+t[k()] += 5
+t[k()]++
+print(calls, t.x)
+var q = {n = 0}
+fn mk() { calls++; return q }
+calls = 0
+mk().n += 1
+mk().n++
+print(++mk().n, mk().n--, calls, q.n)
+var log = {}
+var store = {v = 1}
+var p = setmetatable({}, {
+  __index = fn(_, key) { log[#log+1] = "get"; return store[key] },
+  __newindex = fn(_, key, v) { log[#log+1] = "set"; store[key] = v },
+})
+p.v += 10
+p.v++
+print(table.concat(log, ","), store.v)
+var s = {str = "a"}
+s.str ..= "b" .. "c"
+var loc = "x"
+loc ..= "y"
+print(s.str, loc)
+var arr = {1, 2, 3}
+var j = 1
+arr[j] += j++
+print(arr[1], arr[2], j)
+g = 1
+g += 2
+g *= 2
+print(g)
+"#, &["2\t110\t20\t30", "2\t7", "3\t3\t4\t2", "get,set,get,set\t12", "abc\txy", "2\t2\t2", "6"]);
+    }
+
+    #[test]
+    fn let_bindings_are_immutable_through_closures() {
+        for src in [
+            "let x = 1 fn f() { x = 2 }",
+            "let x = 1 fn f() { fn g() { x = 2 } }",
+            "let x = 1 fn f() { x += 1 }",
+            "let x = 1 var f = fn() { x++ }",
+            "let fn g() { return 1 } g = 5",
+            "let fn g() { return 1 } fn h() { g = 5 }",
+            "let {p} = {p = 1} fn m() { p = 2 }",
+            "let {p} = {p = 1} p += 1",
+        ] {
+            let e = compile_err(src);
+            assert!(e.contains("cannot assign to immutable 'let' binding"), "{src}: {e}");
+        }
+        assert_output(r#"
+var fn g() { return 1 }
+g = 5
+var {p} = {p = 1}
+fn m() { p = 2 }
+m()
+let fn fact(n) { return n <= 1 ? 1 : n * fact(n - 1) }
+let x = 7
+fn rx() { return x }
+print(g, p, fact(5), rx())
+"#, &["5\t2\t120\t7"]);
+    }
+
+    #[test]
+    fn captured_loop_variables_are_fresh_per_iteration() {
+        assert_output(r#"
+var fs = {}
+for i = 1, 3 { fs[#fs+1] = fn() { return i } }
+print(fs[1](), fs[2](), fs[3]())
+var a, b
+for i = 1, 1 { a = fn() { i += 1; return i }; b = fn() { return i } }
+print(a(), b(), a(), b())
+var seen = {}
+for i = 1, 3 { fn bump() { i += 10 } bump(); seen[#seen+1] = i }
+print(table.concat(seen, ","))
+var gs = {}
+for k, v in ipairs({"a", "b"}) { gs[#gs+1] = fn() { return k .. v } }
+print(gs[1](), gs[2]())
+var c, d
+for _, x in ipairs({5}) { c = fn() { x += 100; return x }; d = fn() { return x } }
+print(c(), d(), c(), d())
+var n = 0
+for i = 1, 3 { i = 10; n++ }
+for i = 1, 3 { var f = fn() { return i }; i = 10; n += f() }
+print(n)
+"#, &["1\t2\t3", "2\t2\t3\t3", "11,12,13", "1a\t2b", "105\t105\t205\t205", "33"]);
+    }
+
+    #[test]
+    fn repeat_until_closes_each_iteration_once() {
+        assert_output(r#"
+var log = {}
+fn mk(n) { return {close = fn() { log[#log+1] = n }} }
+var k = 0
+repeat { let c <close> = mk("c" .. k); k += 1 } until k >= 3
+print(table.concat(log, ","))
+log = {}
+fn g() { var k = 0; repeat { let c <close> = mk("d" .. k); k += 1; if k == 3 { error("x") } } until k >= 5 }
+print(pcall(g) == false, table.concat(log, ","))
+log = {}
+k = 0
+repeat { k += 1; if k == 2 { continue }; let c <close> = mk("e" .. k) } until k >= 3
+print(table.concat(log, ","))
+log = {}
+k = 0
+repeat { let c <close> = mk("f" .. k); let done = k >= 1; k += 1 } until done
+print(table.concat(log, ","))
+"#, &["c0,c1,c2", "true\td0,d1,d2", "e1,e3", "f0,f1"]);
+    }
+
+    #[test]
+    fn close_gets_none_error_and_skips_falsy_values() {
+        assert_output(r#"
+var got = "unset"
+fn noop(...) {}
+do {
+  let c <close> = {close = fn(self, err) { got = err }}
+  noop("x", "y", "z")
+}
+print(got)
+fn f() { let x <close> = none; let y <close> = false; return 1 }
+print(f())
+do { var z <close> = {close = fn() { print("not called") }}; z = false }
+print("done")
+"#, &["nil", "1", "done"]);
+    }
+
+    #[test]
+    fn interpolation_errors_point_at_the_real_position() {
+        let e = compile_err("var n = 1\nprint(\"ok\",\n  \"bad ${n +}\")");
+        assert!(e.starts_with("line 3:") && e.contains("column 10"), "{e}");
+        let e = compile_err("print(\"a${}b\")");
+        assert!(e.contains("expression inside '${}'") && e.contains("column 11"), "{e}");
+        let e = compile_err("print(\"${1 2}\")");
+        assert!(e.contains("unexpected '2'"), "{e}");
+    }
+
+    #[test]
+    fn errors_spell_tokens_as_source() {
+        let e = compile_err("fn f() { return 1 & }");
+        assert!(e.contains("unexpected '}'"), "{e}");
+        let e = compile_err("x = &");
+        assert!(e.contains("unexpected '&'"), "{e}");
+        use lexer::TokenKind;
+        assert_eq!(TokenKind::DotDotEq.to_string(), "..=");
+        assert_eq!(TokenKind::Eof.to_string(), "<eof>");
+        assert_eq!(TokenKind::String("a\"b".into()).to_string(), r#""a\"b""#);
     }
 }
