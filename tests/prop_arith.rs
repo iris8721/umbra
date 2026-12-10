@@ -131,9 +131,9 @@ fn reference(op: &str, a: N, b: N) -> R {
             Some((_, 0)) => R::Err,
             Some((x, y)) => num(N::I(wrap(x - floor_div(x, y) * y))),
             None => {
-                // luai_nummod: m = fmod(a,b); if ((m > 0) ? b < 0 : (m < 0 && b != m)) m += b;
+                // luai_nummod (Lua 5.4.6): m = fmod(a,b); if ((m > 0) ? b < 0 : (m < 0 && b > 0)) m += b;
                 let m = fa % fb;
-                num(N::F(if (m > 0.0 && fb < 0.0) || (m < 0.0 && fb != m) { m + fb } else { m }))
+                num(N::F(if (m > 0.0 && fb < 0.0) || (m < 0.0 && fb > 0.0) { m + fb } else { m }))
             }
         },
         "&" | "|" | "~" | "<<" | ">>" => match (toint(a), toint(b)) {
@@ -228,14 +228,6 @@ impl Ops {
     }
 }
 
-// Cases hitting open bugs, skipped by the passing properties and covered by
-// #[ignore]d tests: float `%` (interp.rs Op::Mod) and `^` with a NaN operand
-// (value.rs stores NaN as a signaling NaN, so pow(NaN, 0) is NaN, not 1).
-fn is_known_bug(op: &str, a: N, b: N) -> bool {
-    let nan = |n| matches!(n, N::F(f) if f.is_nan());
-    (op == "%" && (matches!(a, N::F(_)) || matches!(b, N::F(_)))) || (op == "^" && (nan(a) || nan(b)))
-}
-
 thread_local! {
     static OPS_VM: std::cell::RefCell<Ops> = std::cell::RefCell::new(Ops::new());
 }
@@ -269,7 +261,6 @@ proptest! {
 
     #[test]
     fn register_operands_match_lua(op in 0..OPS.len(), a in num_strategy(), b in num_strategy()) {
-        if is_known_bug(OPS[op], a, b) { return Ok(()); }
         let got = OPS_VM.with(|o| o.borrow_mut().eval(op, a, b));
         check(OPS[op], a, b, got, "registers")?;
     }
@@ -294,7 +285,6 @@ proptest! {
     #[test]
     fn literal_operands_match_lua(op in 0..OPS.len(), a in num_strategy(), b in num_strategy()) {
         let o = OPS[op];
-        if is_known_bug(o, a, b) { return Ok(()); }
         let (la, lb) = (literal(a), literal(b));
         // x op K, K op x, and K op K (which the compiler may fold).
         let src = format!(
@@ -310,7 +300,6 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "open bug: interp.rs Op::Mod float closure is x - floor(x/y)*y, not Lua's fmod rule"]
     fn float_modulo_matches_lua(a in num_strategy(), b in float_strategy()) {
         let op = OPS.iter().position(|&o| o == "%").unwrap();
         for (x, y) in [(a, N::F(b)), (N::F(b), a)] {
