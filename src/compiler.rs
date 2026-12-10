@@ -1648,10 +1648,12 @@ impl FnComp {
                     let slot = base + i as u8;
                     self.free_reg = slot;
                     let e = self.compile_expr(p)?;
-                    match e.kind {
-                        ExprKind::Reg(r) if r == slot => {}
-                        ExprKind::Reg(r) => { self.emit_move(slot, r); }
-                        _ => { self.free_reg = slot; self.to_reg(e, Some(slot))?; }
+                    // to_reg reserves the slot: a part that is already a
+                    // register (a local) is moved up without alloc_reg, so
+                    // nothing else would raise max_regs to cover it.
+                    if !matches!(e.kind, ExprKind::Reg(r) if r == slot) {
+                        self.free_reg = slot;
+                        self.to_reg(e, Some(slot))?;
                     }
                     self.free_reg = slot + 1;
                 }
@@ -2267,7 +2269,54 @@ fn compile_fn(body: &FuncBody, source: Option<String>, outer: Option<*mut FnComp
     fc.proto.locvars = std::mem::take(&mut fc.locvars);
     fc.proto.line_defined = body.line;
 
+    // The VM sizes each frame's window and scans GC roots by max_regs, and
+    // indexes registers unchecked: every register an instruction touches
+    // must lie below it.
+    debug_assert!(reg_overflow(&fc.proto).is_none(),
+        "register {:?} (pc, reg) at or past max_regs {}", reg_overflow(&fc.proto), fc.proto.max_regs);
+
     Ok(fc.proto)
+}
+
+// The first instruction touching a register at or past max_regs, as
+// (pc, register). Ranges follow the VM: Call/TailCall arguments and
+// results, Concat/Interp operand runs, the four for-loop slots, generic-for
+// results at A+4, SetList/Vararg/Return value runs, and the stack slots a
+// Closure captures. Variable-length runs (B=0 / C=0 operands) are exempt:
+// they may reach past max_regs, and frame.top records how far.
+fn reg_overflow(p: &Proto) -> Option<(usize, usize)> {
+    use crate::chunk::{ia, ib, ic, ibx, is_rk};
+    for (pc, &i) in p.code.iter().enumerate() {
+        let Some(op) = Op::from_u8(iop(i)) else { continue };
+        let (a, b, c) = (ia(i), ib(i), ic(i));
+        let rk = |x: usize| if is_rk(x) { 0 } else { x };
+        let top = match op {
+            Op::Jmp | Op::TbcPop => 0,
+            Op::LoadNil | Op::LoadBool | Op::LoadInt | Op::LoadK | Op::NewTable | Op::GetGlobal
+            | Op::SetGlobal | Op::GetUpval | Op::SetUpval | Op::Tbc | Op::NewCell
+            | Op::GetUpvalCell | Op::SetUpvalCell | Op::Test => a,
+            Op::Move | Op::Unm | Op::BNot | Op::Len | Op::Not | Op::TestSet | Op::AddI | Op::SubI
+            | Op::GetField | Op::GetCell | Op::SetCell => a.max(b),
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::BAnd
+            | Op::BOr | Op::BXor | Op::Shl | Op::Shr | Op::GetTable | Op::SetTable => a.max(rk(b)).max(rk(c)),
+            Op::SetField => a.max(rk(c)),
+            Op::Eq | Op::Lt | Op::Le => rk(b).max(rk(c)),
+            Op::LtI | Op::LeI | Op::GtI | Op::GeI | Op::EqI => b,
+            Op::SelfOp => (a + 1).max(b),
+            Op::Concat | Op::Interp => a.max(c),
+            Op::SetList => a + b,
+            Op::Call | Op::TailCall => (a + b.saturating_sub(1)).max(a + c.saturating_sub(2)),
+            Op::Return | Op::Vararg => if b >= 2 { a + b - 2 } else { 0 },
+            Op::ForPrep | Op::ForLoop => a + 3,
+            Op::TForCall => a + 3 + c,
+            Op::TForLoop => a + 4,
+            Op::Closure => p.protos.get(ibx(i)).map_or(a, |inner| {
+                inner.upvals.iter().filter(|u| u.in_stack).map(|u| u.idx as usize).fold(a, usize::max)
+            }),
+        };
+        if top >= p.max_regs as usize { return Some((pc, top)); }
+    }
+    None
 }
 
 pub fn compile(block: Block, source: Option<String>) -> CResult<Proto> {
@@ -2315,5 +2364,19 @@ mod tests {
         assert!(dump.contains("LtI"), "{dump}");
         assert!(dump.contains("SubI"), "{dump}");
         assert!(dump.contains("TailCall"), "{dump}");
+    }
+
+    // Concat parts that are locals are moved into the operand run; those
+    // slots must count toward max_regs like any other register.
+    #[test]
+    fn concat_of_locals_stays_within_max_regs() {
+        let src = "let f = fn(c) { for i = 1, 400 { let x = { \"junk\" .. i .. c } } return c }\n\
+                   let g = fn(a, b) { return a .. b .. a .. \"!\" }";
+        let (block, errs) = crate::parser::parse(src);
+        assert!(errs.is_empty());
+        let proto = compile(block, None).unwrap();
+        for p in &proto.protos {
+            assert_eq!(reg_overflow(p), None, "max_regs {}", p.max_regs);
+        }
     }
 }
