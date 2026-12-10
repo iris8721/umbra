@@ -1,8 +1,7 @@
 use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
-    let bytes_table_ptr = alloc_table_raw();
-    vm.gc.register(bytes_table_ptr);
+    let bytes_table_ptr = vm.gc.new_table();
 
     let v_bytes_new = vm.make_cfn_val(|args| {
         let n = match args.first() { None => 0, Some(&v) => int_arg(v, "bytes.new")? };

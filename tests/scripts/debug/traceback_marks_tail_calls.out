@@ -2,3 +2,4 @@
 stack traceback:
 	[string "..."]:1: in function <[string "..."]:1>
 	(...tail calls...)
+	[string "..."]:3: in main chunk

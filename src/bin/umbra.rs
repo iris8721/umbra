@@ -102,9 +102,8 @@ fn run_src(vm: &mut Vm, src: &str) -> Result<Vec<Value>, String> {
 // Lua's convention: arg[0] is the script path, arg[1..] its arguments, and
 // arg[-1] the interpreter itself.
 fn install_arg(vm: &mut Vm, prog: &str, script: Option<&str>, args: &[String]) {
-    let ptr = Box::into_raw(Box::new(Table::new()));
-    vm.gc.register(ptr as *mut u8);
-    let t = unsafe { &mut *ptr };
+    let tv = vm.new_table();
+    let t = unsafe { &mut *(tv.as_table().unwrap() as *mut Table) };
     t.raw_set(vm.make_int(-1), vm.intern_pub(prog));
     if let Some(s) = script {
         t.raw_set(vm.make_int(0), vm.intern_pub(s));
@@ -113,7 +112,7 @@ fn install_arg(vm: &mut Vm, prog: &str, script: Option<&str>, args: &[String]) {
         let v = vm.intern_pub(a);
         t.raw_set(vm.make_int(i as i64 + 1), v);
     }
-    vm.set_global("arg", Value::table(ptr as *mut u8));
+    vm.set_global("arg", tv);
 }
 
 fn repl() {

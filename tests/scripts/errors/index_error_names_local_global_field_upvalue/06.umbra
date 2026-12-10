@@ -1,0 +1,3 @@
+var y = none
+let g = || y
+return y.f

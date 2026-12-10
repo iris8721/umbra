@@ -1,0 +1,14 @@
+let nan = 0/0
+fn t(x) { print("t", x) return x }
+if t(1) and t(nil) { print("A") } else { print("not A") }
+if t(false) or t(2) { print("B") }
+if not (nan < 1) { print("C") }
+if not (1 < 2 and 2 < 1) { print("D") }
+if (t(nil) or t(false)) and t(3) { print("E") } else { print("not E") }
+while not (t(1) == 1 or t(2)) { print("never") }
+var i = 0
+repeat { i += 1 } until i >= 3 and not (i < 3)
+print(i)
+let x = (nan == nan or nan != nan) ? "F" : "G"
+print(x)
+if not not t(0) { print("H") }

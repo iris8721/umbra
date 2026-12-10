@@ -1,8 +1,7 @@
 use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
-    let os_table_ptr = alloc_table_raw();
-    vm.gc.register(os_table_ptr);
+    let os_table_ptr = vm.gc.new_table();
 
     let v_os_time = vm.make_cfn_val(|args| {
         // lua_isnoneornil: no argument (or nil) means the current time.
@@ -95,8 +94,7 @@ pub(crate) fn open(vm: &mut Vm) {
                 let vm_ptr = c.get();
                 if vm_ptr.is_null() { return Value::nil(); }
                 let vm = unsafe { &mut *vm_ptr };
-                let ptr = alloc_table_raw();
-                vm.gc.register(ptr);
+                let ptr = vm.gc.new_table();
                 let t = unsafe { &mut *(ptr as *mut Table) };
                 let (year, month, day, yday, wday) = civil_fields(secs);
                 let sod = secs.rem_euclid(86400);

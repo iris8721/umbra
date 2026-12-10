@@ -7,6 +7,7 @@ pub mod lexer;
 pub mod pack;
 pub mod parser;
 pub mod pattern;
+mod pool;
 pub mod value;
 pub mod vm;
 mod stdlib;

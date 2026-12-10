@@ -27,7 +27,7 @@ impl Vm {
         if get_closure(fn_val).is_none() && get_cfn(fn_val).is_none() {
             return Err(VmError::RuntimeError(format!("{who}: expected function")));
         }
-        let co = Box::new(Coroutine {
+        let ptr = self.gc.new_obj(Coroutine {
             gc: crate::gc::GcHeader::new(crate::gc::GcKind::Coroutine),
             regs: Vec::new(),
             frames: Vec::with_capacity(8),
@@ -38,8 +38,6 @@ impl Vm {
             yield_nresults: 0,
             tbc: Vec::new(),
         });
-        let ptr = Box::into_raw(co) as *mut u8;
-        self.gc.register(ptr);
         Ok(Value::coroutine(ptr))
     }
 
@@ -100,7 +98,7 @@ impl Vm {
         };
         let run_result = match setup {
             Ok(()) if !self.frames.is_empty() =>
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner())) {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner_floor(0))) {
                     Ok(r) => r.map_err(|e| self.enrich_error_line(e)),
                     Err(payload) => {
                         self.poisoned = true;

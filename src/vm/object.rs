@@ -44,67 +44,91 @@ impl std::hash::BuildHasher for FxBuild {
 
 pub type FxMap<K, V> = HashMap<K, V, FxBuild>;
 
+// Never 0: a zero `RtString::hash` means "not computed yet".
 pub(crate) fn fx_str_hash_bytes(b: &[u8]) -> u64 {
     let mut h = FxHasher::default();
     std::hash::Hasher::write(&mut h, b);
-    std::hash::Hasher::finish(&h)
+    std::hash::Hasher::finish(&h).max(1)
 }
 
+// Strings up to this length are hashed when created; longer ones (Lua's
+// LUAI_MAXSHORTLEN rule) only when first used as a table key, so building
+// long strings by concatenation never pays for hashing them.
+const EAGER_HASH_LEN: usize = 40;
 
-// bytes[..len] is valid UTF-8; bytes[len] == 0. The trailing NUL makes
-// as_c_ptr() safe to hand to a C host expecting a NUL-terminated string
-// (a plain Rust String's buffer has no such guarantee). `hash` is the
-// FxHash of the bytes, precomputed so table-key hashing is O(1).
+// One allocation per string: the header is followed inline by `len` bytes
+// of valid UTF-8 and a NUL. The NUL makes as_c_ptr() safe to hand to a C
+// host expecting a NUL-terminated string. `hash` is the FxHash of the
+// bytes (0 until first needed for long strings), so table-key hashing is
+// O(1) after the first use.
 #[repr(C)] // gc must stay first: the GC reads the header through the object pointer.
 pub struct RtString {
     pub gc: crate::gc::GcHeader,
     pub len: usize,
-    pub hash: u64,
-    pub(crate) bytes: Box<[u8]>,
+    hash: Cell<u64>,
 }
 
 impl RtString {
-    pub fn as_c_ptr(&self) -> *const u8 { self.bytes.as_ptr() }
+    #[inline(always)]
+    pub fn as_c_ptr(&self) -> *const u8 {
+        unsafe { (self as *const Self as *const u8).add(std::mem::size_of::<Self>()) }
+    }
+    #[inline(always)]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.as_c_ptr(), self.len) }
+    }
+    #[inline(always)]
     pub(crate) fn as_str(&self) -> &str {
-        unsafe { std::str::from_utf8_unchecked(&self.bytes[..self.len]) }
+        unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
+    }
+    #[inline(always)]
+    pub fn hash(&self) -> u64 {
+        let h = self.hash.get();
+        if h != 0 { return h; }
+        let h = fx_str_hash_bytes(self.as_bytes());
+        self.hash.set(h);
+        h
     }
 }
 
-pub(crate) fn alloc_string_raw(s: &str) -> *mut u8 {
-    alloc_string_bytes(s.as_bytes())
+// Bytes a string of `len` bytes occupies: header, payload, NUL.
+#[inline(always)]
+pub(crate) fn string_alloc_size(len: usize) -> usize {
+    std::mem::size_of::<RtString>() + len + 1
 }
 
-// Builds an RtString from bytes the caller already owns (or can write
-// directly), avoiding the extra copy alloc_string_raw would make. The
-// caller guarantees the bytes are valid UTF-8; a trailing NUL is appended.
-pub(crate) fn alloc_string_bytes(bytes: &[u8]) -> *mut u8 {
-    let mut buf = Vec::with_capacity(bytes.len() + 1);
-    buf.extend_from_slice(bytes);
-    buf.push(0);
-    let rt = RtString { gc: crate::gc::GcHeader::new(crate::gc::GcKind::Str), len: bytes.len(), hash: fx_str_hash_bytes(bytes), bytes: buf.into_boxed_slice() };
-    Box::into_raw(Box::new(rt)) as *mut u8
-}
-
-// Same as alloc_string_bytes but takes ownership of a buffer that already
-// has spare capacity for the NUL — the concat fast path writes into one
-// of these directly so a `t .. x` chain is a single memcpy per operand.
-pub(crate) fn alloc_string_owned(mut buf: Vec<u8>, len: usize) -> *mut u8 {
-    buf.truncate(len);
-    buf.push(0);
-    let rt = RtString { gc: crate::gc::GcHeader::new(crate::gc::GcKind::Str), len, hash: fx_str_hash_bytes(&buf[..len]), bytes: buf.into_boxed_slice() };
-    Box::into_raw(Box::new(rt)) as *mut u8
+// Builds an unregistered string of `len` bytes in `pool` (null: the global
+// allocator), with `fill` writing the payload — callers that assemble a
+// string (concat, rep, interpolation) write straight into it. The caller
+// guarantees the bytes are valid UTF-8.
+pub(crate) fn new_string_in(pool: *mut crate::pool::Pool, len: usize, fill: impl FnOnce(&mut [u8])) -> *mut u8 {
+    let p = crate::pool::alloc_in(pool, string_alloc_size(len));
+    unsafe {
+        (p as *mut RtString).write(RtString {
+            gc: crate::gc::GcHeader::new(crate::gc::GcKind::Str), len, hash: Cell::new(0),
+        });
+        let data = p.add(std::mem::size_of::<RtString>());
+        let bytes = std::slice::from_raw_parts_mut(data, len);
+        fill(bytes);
+        *data.add(len) = 0;
+        if len <= EAGER_HASH_LEN {
+            (*(p as *mut RtString)).hash.set(fx_str_hash_bytes(bytes));
+        }
+    }
+    p
 }
 
 // GC-registered but not interned/deduplicated by content like Vm::intern —
 // computed/throwaway strings shouldn't pay a cache lookup+clone every call.
+// Without a running VM the string is left unregistered (it leaks rather
+// than dangles).
 pub(crate) fn alloc_string_val(s: &str) -> Value {
     CURRENT_VM.with(|c| {
         let ptr = c.get();
-        if ptr.is_null() { return Value::string(alloc_string_raw(s)); }
-        let vm = unsafe { &mut *ptr };
-        let raw = alloc_string_raw(s);
-        vm.gc.register(raw);
-        Value::string(raw)
+        if ptr.is_null() {
+            return Value::string(new_string_in(std::ptr::null_mut(), s.len(), |d| d.copy_from_slice(s.as_bytes())));
+        }
+        Value::string(unsafe { &mut *ptr }.gc.new_string(s.as_bytes()))
     })
 }
 
@@ -118,32 +142,35 @@ pub struct RtBytes {
     pub data: Box<[u8]>,
 }
 
-pub(crate) fn alloc_bytes_raw(len: usize) -> *mut u8 {
-    let rt = RtBytes { gc: crate::gc::GcHeader::new(crate::gc::GcKind::Bytes), len, data: vec![0u8; len].into_boxed_slice() };
-    Box::into_raw(Box::new(rt)) as *mut u8
+// Registered with the running VM, or leaked unregistered without one.
+fn new_bytes_obj(data: Box<[u8]>) -> Value {
+    let rt = RtBytes { gc: crate::gc::GcHeader::new(crate::gc::GcKind::Bytes), len: data.len(), data };
+    CURRENT_VM.with(|c| {
+        let ptr = c.get();
+        if ptr.is_null() { return Value::bytes(Box::into_raw(Box::new(rt)) as *mut u8); }
+        Value::bytes(unsafe { &mut *ptr }.gc.new_obj(rt))
+    })
 }
 
 pub(crate) fn alloc_bytes_val(bytes: &[u8]) -> Value {
-    CURRENT_VM.with(|c| {
-        let ptr = c.get();
-        let raw = alloc_bytes_raw(bytes.len());
-        unsafe { (*(raw as *mut RtBytes)).data.copy_from_slice(bytes); }
-        if !ptr.is_null() { unsafe { &mut *ptr }.gc.register(raw); }
-        Value::bytes(raw)
-    })
+    new_bytes_obj(bytes.into())
 }
 
 pub(crate) fn alloc_bytes_new(len: usize) -> Value {
-    CURRENT_VM.with(|c| {
-        let ptr = c.get();
-        let raw = alloc_bytes_raw(len);
-        if !ptr.is_null() { unsafe { &mut *ptr }.gc.register(raw); }
-        Value::bytes(raw)
-    })
+    new_bytes_obj(vec![0u8; len].into_boxed_slice())
 }
 
 pub(crate) unsafe fn bytes_ref<'a>(v: Value) -> &'a mut RtBytes {
     unsafe { &mut *(v.as_bytes_ptr().unwrap() as *mut RtBytes) }
+}
+
+// Heap cell for a local captured by a closure: the local's register and
+// every capturing closure's upvalue slot hold the same cell, so writes from
+// any of them are shared.
+#[repr(C)] // gc must stay first: the GC reads the header through the object pointer.
+pub struct UpCell {
+    pub gc: crate::gc::GcHeader,
+    pub v: Value,
 }
 
 // Boxed i64 for values that don't fit the inline int range; the gc header
@@ -159,11 +186,7 @@ pub(crate) fn alloc_bigint_raw(n: i64) -> *mut u8 {
 }
 
 pub(crate) unsafe fn string_ref<'a>(v: Value) -> &'a str {
-    let ptr = v.as_string().unwrap() as *mut RtString;
-    unsafe {
-        let rt = &*ptr;
-        std::str::from_utf8_unchecked(&rt.bytes[..rt.len])
-    }
+    unsafe { (*(v.as_string().unwrap() as *const RtString)).as_str() }
 }
 
 #[repr(C)] // gc must stay first: the GC reads the header through the object pointer.
@@ -207,7 +230,7 @@ impl std::hash::Hash for TableKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
             TableKey::Int(n)  => { state.write_u8(0); state.write_i64(*n); }
-            TableKey::Str(p)  => { state.write_u8(1); state.write_u64(unsafe { (*(*p as *const RtString)).hash }); }
+            TableKey::Str(p)  => { state.write_u8(1); state.write_u64(unsafe { (*(*p as *const RtString)).hash() }); }
             TableKey::Bool(b) => { state.write_u8(2); state.write_u8(*b as u8); }
             TableKey::Ptr(p)  => { state.write_u8(3); state.write_u64(*p); }
         }
@@ -250,17 +273,68 @@ pub(crate) fn float_key_int(f: f64) -> Option<i64> {
 // this keeps the whole lookup in the dispatch loop. Slot tags: 0 = empty,
 // 1 = tombstone, otherwise (hash | 2) so a hit compares one u64 before the key.
 pub struct KeyMap {
-    pub(crate) slots: Vec<(u64, TableKey, Value)>,
+    pub(crate) slots: SlotBuf,
     pub(crate) len: usize,
     pub(crate) used: usize,
 }
 
+pub(crate) type Slot = (u64, TableKey, Value);
+
+// The slot array, allocated from the owning VM's pool (null: the global
+// allocator — the globals table and tables built outside a VM). Derefs to
+// a slice of all `cap` slots.
+pub(crate) struct SlotBuf {
+    ptr: *mut Slot,
+    cap: usize,
+    pool: *mut crate::pool::Pool,
+}
+
+impl SlotBuf {
+    fn empty(pool: *mut crate::pool::Pool) -> Self {
+        SlotBuf { ptr: std::ptr::NonNull::dangling().as_ptr(), cap: 0, pool }
+    }
+
+    fn with_cap(pool: *mut crate::pool::Pool, cap: usize) -> Self {
+        let ptr = crate::pool::alloc_in(pool, cap * std::mem::size_of::<Slot>()) as *mut Slot;
+        for i in 0..cap {
+            unsafe { ptr.add(i).write((0u64, TableKey::Bool(false), Value::nil())); }
+        }
+        SlotBuf { ptr, cap, pool }
+    }
+}
+
+impl std::ops::Deref for SlotBuf {
+    type Target = [Slot];
+    #[inline(always)]
+    fn deref(&self) -> &[Slot] { unsafe { std::slice::from_raw_parts(self.ptr, self.cap) } }
+}
+
+impl std::ops::DerefMut for SlotBuf {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [Slot] { unsafe { std::slice::from_raw_parts_mut(self.ptr, self.cap) } }
+}
+
+impl Drop for SlotBuf {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            unsafe { crate::pool::free_in(self.pool, self.ptr as *mut u8, self.cap * std::mem::size_of::<Slot>()); }
+        }
+    }
+}
+
 impl KeyMap {
-    pub(crate) fn new() -> Self { KeyMap { slots: Vec::new(), len: 0, used: 0 } }
+    pub(crate) fn new_in(pool: *mut crate::pool::Pool) -> Self { KeyMap { slots: SlotBuf::empty(pool), len: 0, used: 0 } }
+
+    // Sized so `n` keys fit without a grow (load factor below 3/4).
+    pub(crate) fn with_keys_in(pool: *mut crate::pool::Pool, n: usize) -> Self {
+        if n == 0 { return Self::new_in(pool); }
+        let cap = (n * 4 / 3 + 1).next_power_of_two().max(4);
+        KeyMap { slots: SlotBuf::with_cap(pool, cap), len: 0, used: 0 }
+    }
 
     // Heap bytes held by the slot array, for the GC's byte-paced trigger.
     pub fn capacity_bytes(&self) -> usize {
-        self.slots.capacity() * std::mem::size_of::<(u64, TableKey, Value)>()
+        self.slots.len() * std::mem::size_of::<Slot>()
     }
 
     #[inline(always)]
@@ -275,7 +349,7 @@ impl KeyMap {
         };
         match k {
             TableKey::Int(n)  => mix(*n as u64),
-            TableKey::Str(p)  => mix(unsafe { (*(*p as *const RtString)).hash }),
+            TableKey::Str(p)  => mix(unsafe { (*(*p as *const RtString)).hash() }),
             TableKey::Bool(b) => mix(*b as u64),
             TableKey::Ptr(p)  => mix(*p),
         }
@@ -293,6 +367,46 @@ impl KeyMap {
             if *tag == h && sk == k { return Some(v); }
             i = (i + 1) & mask;
         }
+    }
+
+    #[inline(always)]
+    pub fn get_mut(&mut self, k: &TableKey) -> Option<&mut Value> {
+        if self.slots.is_empty() { return None; }
+        let mask = self.slots.len() - 1;
+        let h = Self::key_hash(k);
+        let mut i = (h as usize >> 2) & mask;
+        let base = self.slots.as_mut_ptr();
+        loop {
+            let (tag, sk, v) = unsafe { &mut *base.add(i) };
+            if *tag == 0 { return None; }
+            if *tag == h && sk == k { return Some(v); }
+            i = (i + 1) & mask;
+        }
+    }
+
+    // Inline-cache lookup for a string key: try the slot this instruction
+    // hit last time (same key pointer), else probe and remember the slot.
+    // Hints are only ever hints — a stale one just costs the full probe.
+    #[inline(always)]
+    pub fn get_str_hinted(&self, k: *mut u8, hint: &Cell<u32>) -> Option<Value> {
+        let i = hint.get() as usize;
+        if let Some((tag, TableKey::Str(p), v)) = self.slots.get(i) {
+            if *tag > 1 && *p == k { return Some(*v); }
+        }
+        let idx = self.probe_slot(&TableKey::Str(k))?;
+        let s = unsafe { self.slots.get_unchecked(idx) };
+        if s.0 > 1 { hint.set(idx as u32); Some(s.2) } else { None }
+    }
+
+    #[inline(always)]
+    pub fn get_str_hinted_mut(&mut self, k: *mut u8, hint: &Cell<u32>) -> Option<&mut Value> {
+        let i = hint.get() as usize;
+        if let Some((tag, TableKey::Str(p), _)) = self.slots.get(i) {
+            if *tag > 1 && *p == k { return Some(&mut self.slots[i].2); }
+        }
+        let idx = self.probe_slot(&TableKey::Str(k))?;
+        let s = unsafe { self.slots.get_unchecked_mut(idx) };
+        if s.0 > 1 { hint.set(idx as u32); Some(&mut s.2) } else { None }
     }
 
     // Slot index where the probe for `k` stops: the key's own slot on a hit,
@@ -326,22 +440,22 @@ impl KeyMap {
 
     pub(crate) fn grow(&mut self) {
         let cap = (self.slots.len() * 2).max(8);
-        let mut slots = Vec::new();
-        slots.resize(cap, (0u64, TableKey::Bool(false), Value::nil()));
-        let old = std::mem::replace(&mut self.slots, slots);
+        let fresh = SlotBuf::with_cap(self.slots.pool, cap);
+        let old = std::mem::replace(&mut self.slots, fresh);
         self.used = 0;
-        for (tag, k, v) in old {
-            if tag > 1 {
-                let mask = self.slots.len() - 1;
-                let mut i = (tag as usize >> 2) & mask;
+        let mask = cap - 1;
+        for (tag, k, v) in old.iter() {
+            if *tag > 1 {
+                let mut i = (*tag as usize >> 2) & mask;
                 while self.slots[i].0 != 0 { i = (i + 1) & mask; }
-                self.slots[i] = (tag, k, v);
+                self.slots[i] = (*tag, k.clone(), *v);
                 self.used += 1;
             }
         }
     }
 
-    pub fn insert(&mut self, k: TableKey, v: Value) {
+    // Inserts or overwrites; returns the key's slot index.
+    pub fn insert(&mut self, k: TableKey, v: Value) -> usize {
         if self.slots.is_empty() { self.grow(); }
         let h = Self::key_hash(&k);
         'probe: loop {
@@ -362,16 +476,29 @@ impl KeyMap {
                     self.slots[at] = (h, k, v);
                     self.len += 1;
                     if tomb == usize::MAX { self.used += 1; }
-                    return;
+                    return at;
                 }
                 if slot.0 == h && slot.1 == k {
                     slot.2 = v;
-                    return;
+                    return i;
                 }
                 if slot.0 == 1 && tomb == usize::MAX { tomb = i; }
                 i = (i + 1) & mask;
             }
         }
+    }
+
+    // Store of a non-nil value under a string key with an inline-cache
+    // hint: overwrite the hinted slot when it holds the key, else one
+    // insert probe (which also finds an existing key) and remember its slot.
+    #[inline(always)]
+    pub(crate) fn set_str_hinted(&mut self, k: *mut u8, v: Value, hint: &Cell<u32>) {
+        let i = hint.get() as usize;
+        if let Some((tag, TableKey::Str(p), sv)) = self.slots.get_mut(i) {
+            if *tag > 1 && *p == k { *sv = v; return; }
+        }
+        let at = self.insert(TableKey::Str(k), v);
+        hint.set(at as u32);
     }
 
     pub fn remove(&mut self, k: &TableKey) {
@@ -406,8 +533,12 @@ impl KeyMap {
 }
 
 impl Table {
-    pub fn new() -> Self {
-        Table { gc: crate::gc::GcHeader::new(crate::gc::GcKind::Table), array: Vec::new(), hash: KeyMap::new(), metatable: None }
+    // A table whose slot array lives outside any VM pool (the globals
+    // table, host-built tables).
+    pub fn new() -> Self { Self::new_in(std::ptr::null_mut()) }
+
+    pub(crate) fn new_in(pool: *mut crate::pool::Pool) -> Self {
+        Table { gc: crate::gc::GcHeader::new(crate::gc::GcKind::Table), array: Vec::new(), hash: KeyMap::new_in(pool), metatable: None }
     }
     #[inline(always)]
     pub fn raw_get(&self, key: Value) -> Value {
@@ -453,7 +584,7 @@ impl Table {
         // scanned this cycle, so storing a white key/value into it would
         // leave a live object for the sweep to free. One predictable branch
         // when idle — registered objects are white between cycles.
-        if self.gc.color == GcColor::Black {
+        if self.gc.color == GcColor::Black && (val.maybe_gc() || key.maybe_gc()) {
             crate::gc::GC_ACTIVE.with(|a| {
                 if a.get() != 0 {
                     with_current_vm(|vm| vm.gc.barrier_store(key, val));
@@ -522,17 +653,42 @@ impl Table {
     }
 }
 
-pub(crate) fn alloc_table_raw() -> *mut u8 {
-    Box::into_raw(Box::new(Table::new())) as *mut u8
+// A table registered with the running VM, or (no VM) an unregistered one
+// that leaks rather than dangles.
+pub(crate) fn new_table_via_current_vm() -> *mut u8 {
+    CURRENT_VM.with(|c| {
+        let ptr = c.get();
+        if ptr.is_null() { return Box::into_raw(Box::new(Table::new())) as *mut u8; }
+        unsafe { &mut *ptr }.gc.new_table()
+    })
 }
 
 pub(crate) unsafe fn table_ref<'a>(v: Value) -> &'a mut Table {
     unsafe { &mut *(v.as_table().unwrap() as *mut Table) }
 }
 
+// A script closure: header, then `nupvals` upvalue slots inline in the
+// same pool block (one allocation per closure).
 #[repr(C)] // gc must stay first: the GC reads the header through the object pointer.
 pub struct LuaClosure {
     pub gc: crate::gc::GcHeader,
     pub proto: *const Proto,
-    pub upvals: Vec<Value>,
+    pub nupvals: usize,
+}
+
+impl LuaClosure {
+    #[inline(always)]
+    pub fn upvals_ptr(&self) -> *mut Value {
+        unsafe { (self as *const Self as *mut u8).add(std::mem::size_of::<Self>()) as *mut Value }
+    }
+    #[inline(always)]
+    pub fn upvals(&self) -> &[Value] {
+        unsafe { std::slice::from_raw_parts(self.upvals_ptr(), self.nupvals) }
+    }
+}
+
+// Pool bytes a closure with `n` upvalues occupies.
+#[inline(always)]
+pub(crate) fn closure_alloc_size(n: usize) -> usize {
+    std::mem::size_of::<LuaClosure>() + n * std::mem::size_of::<Value>()
 }

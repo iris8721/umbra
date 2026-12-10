@@ -1,8 +1,7 @@
 use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
-    let utf8_table_ptr = alloc_table_raw();
-    vm.gc.register(utf8_table_ptr);
+    let utf8_table_ptr = vm.gc.new_table();
 
     let v_utf8_char = vm.make_cfn_val(|args| {
         let mut s = String::new();

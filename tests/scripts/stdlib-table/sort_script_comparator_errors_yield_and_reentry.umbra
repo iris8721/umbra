@@ -1,0 +1,16 @@
+let t = {3, 1, 2}
+print(pcall(table.sort, t, |a, b| { error("boom") }))
+let cr = coroutine.create(|| { table.sort({3, 1, 2}, |a, b| { yield(1) return a < b }) })
+print(coroutine.resume(cr))
+let u = {5, 4, 3, 2, 1}
+table.sort(u, |a, b| { return a < b })
+print(u[1], u[5])
+fn cmp(a, b) { return math.max(a, b) == b and a != b }
+let w = {9, 8, 7}
+table.sort(w, cmp)
+print(w[1], w[3])
+let x = {3, 2, 1}
+table.sort(x, |a, b| { let ok, r = pcall(|| a < b) return r })
+print(x[1], x[3])
+let y = {1, 2, 3}
+table.sort(y, |a, b| a > b)

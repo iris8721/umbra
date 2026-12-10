@@ -1,0 +1,3 @@
+var x = none
+fn f() { return x.f }
+f()

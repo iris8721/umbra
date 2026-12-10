@@ -1,8 +1,7 @@
 use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
-    let debug_table_ptr = alloc_table_raw();
-    vm.gc.register(debug_table_ptr);
+    let debug_table_ptr = vm.gc.new_table();
     let v_debug_traceback = vm.make_cfn_val(|args| {
         let msg = args.first().filter(|v| v.is_string())
             .map(|&v| unsafe { string_ref(v) }.to_owned());

@@ -1,8 +1,7 @@
 use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
-    let co_table_ptr = alloc_table_raw();
-    vm.gc.register(co_table_ptr);
+    let co_table_ptr = vm.gc.new_table();
 
     let create_val = vm.make_cfn_val(|args| {
         let fn_val = args.first().copied().unwrap_or(Value::nil());

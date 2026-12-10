@@ -1,0 +1,17 @@
+print(5 % math.huge)
+print(-5 % math.huge)
+print(5 % -math.huge)
+print(-5 % -math.huge)
+print(1e17 % 3.0)
+print(1e308 % 1e-308)
+print(-0.0 % 1)
+print(5.5 % 2)
+print(-5.5 % 2)
+print(5.5 % -2)
+print(-5.5 % -2)
+print(3.0 % 0.0)
+print(math.huge % 2)
+print(7 % 2.5)
+var x = -5.0
+x %= math.huge
+print(x)

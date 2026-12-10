@@ -142,7 +142,7 @@ pub(crate) fn open(vm: &mut Vm) {
                 return Ok(vec![Value::bool(false), alloc_string_val("no VM context")]);
             }
             let vm = unsafe { &mut *vm_ptr };
-            let result = vm.call_value_isolated(fn_val, &call_args);
+            let result = vm.call_value_multi(fn_val, &call_args);
             // The error is handled here: a later debug.traceback must not
             // report this call's stale stack.
             vm.last_traceback = None;
@@ -171,7 +171,7 @@ pub(crate) fn open(vm: &mut Vm) {
                 return Ok(vec![Value::bool(false), alloc_string_val("no VM context")]);
             }
             let vm = unsafe { &mut *vm_ptr };
-            let result = vm.call_value_isolated(fn_val, &call_args);
+            let result = vm.call_value_multi(fn_val, &call_args);
             match result {
                 Ok(results) => {
                     let mut ret = vec![Value::bool(true)];
@@ -188,7 +188,7 @@ pub(crate) fn open(vm: &mut Vm) {
                     // A failing handler is reported as such (its own error
                     // object, or a message naming the handler failure), never
                     // passed off as the original error.
-                    let handled = match vm.call_value_isolated(handler, &[msg]) {
+                    let handled = match vm.call_value_multi(handler, &[msg]) {
                         Ok(h) => h,
                         Err(VmError::Thrown(v)) => vec![v],
                         Err(e) => vec![vm.intern_pub(&format!("error in error handling: {e}"))],
@@ -289,7 +289,7 @@ pub(crate) fn open(vm: &mut Vm) {
             // Like Lua 5.4's lua_geti: a missing element goes through __index.
             // Plain tables never leave the raw path.
             if v.is_nil() && t.metatable.is_some() {
-                v = with_current_vm(|vm| vm.table_index_chain(tbl, key))
+                v = with_current_vm(|vm| vm.index_miss(tbl, key))
                     .unwrap_or(Ok(Value::nil()))?;
             }
             if v.is_nil() { Ok(vec![Value::nil()]) }

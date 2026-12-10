@@ -37,7 +37,7 @@ impl Vm {
         if v.is_table() {
             let mm = self.get_mm(v, "__tostring");
             if !mm.is_nil() {
-                let sv = self.call_value_isolated(mm, &[v])?.into_iter().next().unwrap_or(Value::nil());
+                let sv = self.call_value1(mm, &[v])?;
                 if sv.is_string() { return Ok(unsafe { string_ref(sv) }.to_owned()); }
                 if sv.is_number() { return Ok(format!("{sv}")); }
                 return Err(VmError::RuntimeError("'__tostring' must return a string".into()));

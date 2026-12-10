@@ -13,7 +13,7 @@ use crate::vm::FxMap;
 pub enum GcColor { WhiteA, WhiteB, Gray, Black }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum GcKind { Str, Bytes, Table, Closure, BigInt, Native, Coroutine }
+pub enum GcKind { Str, Bytes, Table, Closure, BigInt, Native, Coroutine, Cell }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GcPhase { Pause, Propagate, Atomic, Sweep }
@@ -65,10 +65,9 @@ pub struct Gc {
     count:       usize,
     gray_list:   Vec<usize>,
     // Allocations since the last cycle started; a cycle is due once this
-    // reaches threshold or 1.5x the live count at the end of the previous
-    // cycle. Tighter than the old stop-the-world 2x: an incremental cycle
-    // spans allocations of its own, so the trigger gap shrinks to keep peak
-    // heap at parity.
+    // reaches threshold or 2x the live count at the end of the previous
+    // cycle (Lua's default 200% pause). 1.5x measured slower on
+    // allocation-heavy loops for a modest peak-heap saving.
     alloc_count: usize,
     live_after_collect: usize,
     // Same pacing in bytes: a few huge allocations (multi-KB strings, wide
@@ -129,6 +128,22 @@ pub struct Gc {
     max_step_work: usize,
     cycle_work: usize,
     last_cycle_work: usize,
+    // Step count at which the dispatch loop's next checkpoint must return
+    // to its head: 0 once a GC step is due (set by allocation or a step),
+    // else the host's step budget (u64::MAX when unlimited). The loop head
+    // re-derives it, so a checkpoint is one increment and one compare.
+    pub check_at: u64,
+    // This VM's allocator for GC objects (see pool.rs). Boxed and held as a
+    // raw pointer so its address is stable while the VM moves: tables keep
+    // it for their slot arrays.
+    pool: *mut crate::pool::Pool,
+}
+
+impl Drop for Gc {
+    fn drop(&mut self) {
+        self.free_all();
+        drop(unsafe { Box::from_raw(self.pool) });
+    }
 }
 
 impl Gc {
@@ -159,13 +174,69 @@ impl Gc {
             max_step_work: 0,
             cycle_work: 0,
             last_cycle_work: 0,
+            check_at: 0,
+            pool: Box::into_raw(Box::new(crate::pool::Pool::new())),
         }
+    }
+
+    // Allocates `obj` (a GC object struct with its GcHeader first) from the
+    // pool and registers it.
+    #[inline(always)]
+    pub(crate) fn new_obj<T>(&mut self, obj: T) -> *mut u8 {
+        let p = unsafe { (*self.pool).alloc(std::mem::size_of::<T>()) } as *mut T;
+        unsafe { p.write(obj); }
+        self.register(p as *mut u8);
+        p as *mut u8
+    }
+
+    #[inline(always)]
+    pub(crate) fn new_table(&mut self) -> *mut u8 {
+        self.new_table_sized(0, 0)
+    }
+
+    // A table presized for `narr` array items and `nhash` keys (the
+    // constructor's field counts), so filling it never regrows.
+    #[inline(always)]
+    pub(crate) fn new_table_sized(&mut self, narr: usize, nhash: usize) -> *mut u8 {
+        let mut t = crate::vm::Table::new_in(self.pool);
+        if narr > 0 { t.array.reserve_exact(narr); }
+        if nhash > 0 { t.hash = crate::vm::KeyMap::with_keys_in(self.pool, nhash); }
+        self.new_obj(t)
+    }
+
+    // A registered closure for `proto` with `n` nil upvalue slots inline;
+    // the caller fills them before the next collection step can run.
+    #[inline(always)]
+    pub(crate) fn new_closure(&mut self, proto: *const crate::chunk::Proto, n: usize) -> *mut crate::vm::LuaClosure {
+        use crate::vm::LuaClosure;
+        let p = unsafe { (*self.pool).alloc(crate::vm::closure_alloc_size(n)) } as *mut LuaClosure;
+        unsafe {
+            p.write(LuaClosure { gc: GcHeader::new(GcKind::Closure), proto, nupvals: n });
+            let up = (*p).upvals_ptr();
+            for i in 0..n { up.add(i).write(Value::nil()); }
+        }
+        self.register(p as *mut u8);
+        p
+    }
+
+    // A registered string of `len` bytes written by `fill` (see new_string_in).
+    #[inline(always)]
+    pub(crate) fn new_string_with(&mut self, len: usize, fill: impl FnOnce(&mut [u8])) -> *mut u8 {
+        let p = crate::vm::new_string_in(self.pool, len, fill);
+        self.register(p);
+        p
+    }
+
+    pub(crate) fn new_string(&mut self, bytes: &[u8]) -> *mut u8 {
+        self.new_string_with(bytes.len(), |d| d.copy_from_slice(bytes))
     }
 
     // The allocation functions already filled in the header's kind; this
     // links the object into the heap list, whitens it for the current cycle,
-    // and accounts for it.
-    pub fn register(&mut self, ptr: *mut u8) {
+    // and accounts for it. Only pool-allocated objects may be registered:
+    // the sweep frees them back to the pool.
+    #[inline(always)]
+    pub(crate) fn register(&mut self, ptr: *mut u8) {
         let h = unsafe { &mut *(ptr as *mut GcHeader) };
         h.color = self.cur_white;
         h.next = self.head;
@@ -175,11 +246,12 @@ impl Gc {
         let bytes = object_bytes(ptr as usize, h.kind);
         self.alloc_bytes += bytes;
         self.bytes_since_step += bytes;
+        if self.should_step() { self.check_at = 0; }
     }
 
     pub fn should_collect(&self) -> bool {
-        self.alloc_count >= self.threshold.max(self.live_after_collect * 3 / 2)
-            || self.alloc_bytes >= self.byte_threshold.max(self.live_bytes_after_collect * 3 / 2)
+        self.alloc_count >= self.threshold.max(self.live_after_collect * 2)
+            || self.alloc_bytes >= self.byte_threshold.max(self.live_bytes_after_collect * 2)
             || (self.max_objects != 0 && self.count >= self.max_objects)
     }
 
@@ -242,6 +314,7 @@ impl Gc {
         }
         self.cycle_work += done;
         if !forced { self.max_step_work = self.max_step_work.max(done); }
+        if self.should_step() { self.check_at = 0; }
         done
     }
 
@@ -380,23 +453,29 @@ impl Gc {
     // just moves head forward and prepended newborns are visited in stride.
     fn sweep_step(&mut self, budget: usize) -> usize {
         let mut done = 0usize;
+        // The cursor lives in a local for the batch (written back below);
+        // each object's size is computed once for both the work budget and
+        // the survivors' live-byte total.
+        let mut prev = self.sweep_prev;
+        let dead = self.dead_white;
+        let white = self.cur_white;
         loop {
-            let cur = unsafe {
-                if self.sweep_prev.is_null() { self.head } else { (*self.sweep_prev).next }
-            };
+            let cur = unsafe { if prev.is_null() { self.head } else { (*prev).next } };
             if cur.is_null() {
+                self.sweep_prev = prev;
                 self.finish_cycle();
-                break;
+                return done;
             }
             unsafe {
                 let h = &mut *cur;
                 let kind = h.kind;
-                done += object_bytes(cur as usize, kind).max(1);
-                if h.color == self.dead_white {
-                    if self.sweep_prev.is_null() {
+                let size = object_bytes(cur as usize, kind);
+                done += size.max(1);
+                if h.color == dead {
+                    if prev.is_null() {
                         self.head = h.next;
                     } else {
-                        (*self.sweep_prev).next = h.next;
+                        (*prev).next = h.next;
                     }
                     // Keep fin_cands free of dangling pointers: swap-remove
                     // the freed table's slot and fix the moved entry's index.
@@ -409,15 +488,16 @@ impl Gc {
                         }
                     }
                     self.count -= 1;
-                    free_object(cur as usize, kind);
+                    free_object(self.pool, cur as usize, kind);
                 } else {
-                    h.color = self.cur_white;
-                    self.live_bytes += object_bytes(cur as usize, kind);
-                    self.sweep_prev = cur;
+                    h.color = white;
+                    self.live_bytes += size;
+                    prev = cur;
                 }
             }
             if done >= budget { break; }
         }
+        self.sweep_prev = prev;
         done
     }
 
@@ -448,6 +528,10 @@ impl Gc {
             GcKind::Table     => self.propagate_table(ptr),
             GcKind::Closure   => self.propagate_closure(ptr),
             GcKind::Native    => self.propagate_native(ptr),
+            GcKind::Cell      => {
+                let v = unsafe { (*(ptr as *const crate::vm::UpCell)).v };
+                self.mark_value(v);
+            }
             GcKind::Coroutine => {
                 if self.phase != GcPhase::Atomic { self.grayagain.push(ptr); }
                 self.traverse_coroutine(ptr);
@@ -460,7 +544,7 @@ impl Gc {
         while !h.is_null() {
             unsafe {
                 let next = (*h).next;
-                free_object(h as usize, (*h).kind);
+                free_object(self.pool, h as usize, (*h).kind);
                 h = next;
             }
         }
@@ -493,6 +577,7 @@ impl Gc {
         else if v.is_userdata() { crate::vm::native_ptr(v).map(|p| p as *mut u8) }
         else if v.is_coroutine() { v.as_coroutine() }
         else if v.is_bytes() { v.as_bytes_ptr() }
+        else if v.is_cell() { v.as_cell() }
         else { None }
     }
 
@@ -575,7 +660,7 @@ impl Gc {
     fn propagate_closure(&mut self, ptr: usize) {
         use crate::vm::LuaClosure;
         let c = unsafe { &*(ptr as *const LuaClosure) };
-        for &v in c.upvals.iter() { self.mark_value(v); }
+        for &v in c.upvals() { self.mark_value(v); }
     }
 
     fn propagate_native(&mut self, ptr: usize) {
@@ -660,17 +745,28 @@ impl Gc {
     }
 }
 
-fn free_object(ptr: usize, kind: GcKind) {
-    use crate::vm::{Coroutine, GcBigInt, LuaClosure, NativeFn, RtBytes, RtString, Table};
+// Drops a registered object and returns its block to the pool it came from.
+fn free_object(pool: *mut crate::pool::Pool, ptr: usize, kind: GcKind) {
+    use crate::vm::{Coroutine, GcBigInt, LuaClosure, NativeFn, RtBytes, RtString, Table, UpCell};
+    unsafe fn release<T>(pool: *mut crate::pool::Pool, ptr: usize) {
+        unsafe {
+            std::ptr::drop_in_place(ptr as *mut T);
+            (*pool).free(ptr as *mut u8, std::mem::size_of::<T>());
+        }
+    }
     unsafe {
         match kind {
-            GcKind::Str     => drop(Box::from_raw(ptr as *mut RtString)),
-            GcKind::Bytes   => drop(Box::from_raw(ptr as *mut RtBytes)),
-            GcKind::Table   => drop(Box::from_raw(ptr as *mut Table)),
-            GcKind::Closure => drop(Box::from_raw(ptr as *mut LuaClosure)),
-            GcKind::BigInt  => drop(Box::from_raw(ptr as *mut GcBigInt)),
-            GcKind::Native  => drop(Box::from_raw(ptr as *mut NativeFn)),
-            GcKind::Coroutine => drop(Box::from_raw(ptr as *mut Coroutine)),
+            GcKind::Str => {
+                let size = crate::vm::string_alloc_size((*(ptr as *const RtString)).len);
+                (*pool).free(ptr as *mut u8, size);
+            }
+            GcKind::Bytes   => release::<RtBytes>(pool, ptr),
+            GcKind::Table   => release::<Table>(pool, ptr),
+            GcKind::Closure => (*pool).free(ptr as *mut u8, crate::vm::closure_alloc_size((*(ptr as *const LuaClosure)).nupvals)),
+            GcKind::BigInt  => release::<GcBigInt>(pool, ptr),
+            GcKind::Native  => release::<NativeFn>(pool, ptr),
+            GcKind::Coroutine => release::<Coroutine>(pool, ptr),
+            GcKind::Cell    => release::<UpCell>(pool, ptr),
         }
     }
 }
@@ -699,10 +795,10 @@ fn object_bytes(ptr: usize, kind: GcKind) -> usize {
             }
             GcKind::Closure => {
                 let c = &*(ptr as *const LuaClosure);
-                std::mem::size_of::<LuaClosure>()
-                    + c.upvals.capacity() * std::mem::size_of::<Value>()
+                crate::vm::closure_alloc_size(c.nupvals)
             }
             GcKind::BigInt => std::mem::size_of::<GcBigInt>(),
+            GcKind::Cell => std::mem::size_of::<crate::vm::UpCell>(),
             GcKind::Native => {
                 let n = &*(ptr as *const NativeFn);
                 std::mem::size_of::<NativeFn>() + n.upvals.len() * std::mem::size_of::<Value>()

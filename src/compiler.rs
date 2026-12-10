@@ -185,8 +185,9 @@ impl Expr2 {
 #[derive(Debug, Clone, Copy)]
 enum LValue {
     Local(u8),        // unboxed local's register
-    Boxed(u8),        // register holding the box of a captured local/upvalue
+    Boxed(u8),        // register holding the cell of a captured local
     Upval(u8),        // unboxed upvalue index
+    UpvalCell(u8),    // upvalue index holding a captured local's cell
     Global(u16),      // name constant
     Field(u8, u8),    // table register, raw string-constant key (GetField/SetField)
     Index(u8, u8),    // table register, RK key
@@ -198,7 +199,7 @@ struct Local {
     reg: u8,
     mutable: bool,
     close: bool,
-    // If true, `reg` holds a 1-element table (a heap cell) wrapping the real
+    // If true, `reg` holds a heap cell (vm::UpCell) wrapping the real
     // value instead of the value itself, so every closure that captures this
     // local as an upvalue shares the same cell — a plain copy-by-value
     // upvalue (what non-boxed locals use) can't support a mutation made
@@ -390,28 +391,20 @@ impl FnComp {
         Ok(r)
     }
 
-    // Wraps the value currently sitting in `reg` into a fresh 1-element
-    // table and leaves that table (the "box") in reg instead — see the
-    // `boxed` field doc on Local.
+    // Wraps the value currently sitting in `reg` into a fresh heap cell and
+    // leaves the cell in reg instead — see the `boxed` field doc on Local.
     fn box_in_place(&mut self, reg: u8) -> CResult<()> {
-        let box_reg = self.alloc_reg()?;
-        self.emit(enc_abc(Op::NewTable, box_reg, 0, 0));
-        let key = self.rk_const(Const::Int(1))? as u8;
-        self.emit(enc_abc(Op::SetTable, box_reg, key, reg));
-        self.emit_move(reg, box_reg);
-        self.free_reg_to(box_reg);
+        self.emit(enc_abc(Op::NewCell, reg, 0, 0));
         Ok(())
     }
 
     fn unbox_into(&mut self, dst: u8, box_reg: u8) -> CResult<()> {
-        let key = self.rk_const(Const::Int(1))? as u8;
-        self.emit(enc_abc(Op::GetTable, dst, box_reg, key));
+        self.emit(enc_abc(Op::GetCell, dst, box_reg, 0));
         Ok(())
     }
 
     fn set_boxed(&mut self, box_reg: u8, src: u8) -> CResult<()> {
-        let key = self.rk_const(Const::Int(1))? as u8;
-        self.emit(enc_abc(Op::SetTable, box_reg, key, src));
+        self.emit(enc_abc(Op::SetCell, box_reg, src, 0));
         Ok(())
     }
 
@@ -547,30 +540,66 @@ impl FnComp {
         Ok(())
     }
 
-    // Emits the branch for a condition, returning the jump to patch to the
-    // "condition false" target. Comparisons emit Cmp;Jmp directly — the VM
-    // fuses the pair — instead of materializing a boolean and testing it.
-    fn emit_cond_test(&mut self, cond: &Expr) -> CResult<usize> {
-        if let Expr::Binop { op, lhs, rhs, line } = cond {
-            let cmp = match op {
-                Binop::Eq | Binop::Ne | Binop::Lt | Binop::Le | Binop::Gt | Binop::Ge => true,
-                _ => false,
-            };
-            if cmp {
+    // Emits the branch for a condition, returning the jumps to patch to the
+    // "condition false" target.
+    fn emit_cond_test(&mut self, cond: &Expr) -> CResult<Vec<usize>> {
+        self.cond_jumps(cond, false)
+    }
+
+    // Lua-style jump lists: the returned jumps are taken when the
+    // condition's truthiness equals `jump_if`; otherwise control falls
+    // through. and/or/not never materialize a boolean. Comparisons emit
+    // Cmp;Jmp directly — the VM fuses the pair.
+    fn cond_jumps(&mut self, cond: &Expr, jump_if: bool) -> CResult<Vec<usize>> {
+        if self.depth >= MAX_DEPTH {
+            return Err(err("chunk too deeply nested", cond.line()));
+        }
+        match cond {
+            Expr::Binop { op: op @ (Binop::And | Binop::Or), lhs, rhs, line } => {
+                self.line = *line;
+                // `a and b` jumps-if-false when either fails; `a or b`
+                // jumps-if-true when either holds. The other sense needs a
+                // short-circuit skip over the right operand's test.
+                self.depth += 1;
+                let shortcut = (*op == Binop::And) != jump_if;
+                let r = if shortcut {
+                    let mut j = self.cond_jumps(lhs, jump_if)?;
+                    j.extend(self.cond_jumps(rhs, jump_if)?);
+                    Ok(j)
+                } else {
+                    let skip = self.cond_jumps(lhs, !jump_if)?;
+                    let j = self.cond_jumps(rhs, jump_if)?;
+                    for s in skip { self.patch_here(s)?; }
+                    Ok(j)
+                };
+                self.depth -= 1;
+                r
+            }
+            Expr::Unop { op: Unop::Not, operand, line } => {
+                self.line = *line;
+                self.depth += 1;
+                let r = self.cond_jumps(operand, !jump_if);
+                self.depth -= 1;
+                r
+            }
+            Expr::Binop { op, lhs, rhs, line }
+                if matches!(op, Binop::Eq | Binop::Ne | Binop::Lt | Binop::Le | Binop::Gt | Binop::Ge) =>
+            {
                 self.line = *line;
                 let temp_base = self.free_reg;
                 let invert = matches!(op, Binop::Ne);
-                if self.emit_cmp_imm(*op, lhs, rhs, invert as u8)?.is_some() {
+                // The VM jumps when the raw comparison equals A.
+                let sense = (invert != jump_if) as u8;
+                if self.emit_cmp_imm(*op, lhs, rhs, sense)?.is_some() {
                     self.free_reg = temp_base;
-                    return Ok(self.proto.emit_jump(*line));
+                    return Ok(vec![self.proto.emit_jump(*line)]);
                 }
-                let (vm_op, invert, swap) = match op {
-                    Binop::Eq => (Op::Eq, false, false),
-                    Binop::Ne => (Op::Eq, true,  false),
-                    Binop::Lt => (Op::Lt, false, false),
-                    Binop::Le => (Op::Le, false, false),
-                    Binop::Gt => (Op::Lt, false, true),
-                    Binop::Ge => (Op::Le, false, true),
+                let (vm_op, swap) = match op {
+                    Binop::Eq | Binop::Ne => (Op::Eq, false),
+                    Binop::Lt => (Op::Lt, false),
+                    Binop::Le => (Op::Le, false),
+                    Binop::Gt => (Op::Lt, true),
+                    Binop::Ge => (Op::Le, true),
                     _ => unreachable!(),
                 };
                 let (l, r) = if swap { (rhs, lhs) } else { (lhs, rhs) };
@@ -579,20 +608,20 @@ impl FnComp {
                 let re = self.compile_expr(r)?;
                 let rrk = self.to_rk(re)?;
                 self.free_reg = temp_base;
-                // The VM jumps when the raw comparison equals A; jumping on
-                // false means A = invert.
-                self.emit(enc_abc(vm_op, invert as u8, lrk as u8, rrk as u8));
-                return Ok(self.proto.emit_jump(*line));
+                self.emit(enc_abc(vm_op, sense, lrk as u8, rrk as u8));
+                Ok(vec![self.proto.emit_jump(*line)])
+            }
+            _ => {
+                let base = self.free_reg;
+                let e = self.compile_expr(cond)?;
+                let r = self.to_reg(e, Some(base))?;
+                if self.free_reg <= r { self.free_reg = r + 1; }
+                self.emit(enc_abc(Op::Test, r, 0, jump_if as u8));
+                let j = self.proto.emit_jump(self.line);
+                self.free_reg_to(base);
+                Ok(vec![j])
             }
         }
-        let base = self.free_reg;
-        let e = self.compile_expr(cond)?;
-        let r = self.to_reg(e, Some(base))?;
-        if self.free_reg <= r { self.free_reg = r + 1; }
-        self.emit(enc_abc(Op::Test, r as u8, 0, 0));
-        let j = self.proto.emit_jump(self.line);
-        self.free_reg_to(base);
-        Ok(j)
     }
 
     fn check_vararg(&self, line: u32) -> CResult<()> {
@@ -970,7 +999,7 @@ impl FnComp {
 
                 self.emit_back(Op::Jmp, 0, loop_top)?;
                 let here = self.pc();
-                self.patch(exit_jump, here)?;
+                for j in exit_jump { self.patch(j, here)?; }
                 for bj in scope.break_jumps {
                     self.patch(bj, here)?;
                 }
@@ -996,7 +1025,7 @@ impl FnComp {
                 if !self.has_closes(locals_top) {
                     let cond_pos = self.pc();
                     let back = self.emit_cond_test(cond)?;
-                    self.patch(back, loop_top)?;
+                    for j in back { self.patch(j, loop_top)?; }
                     for cj in scope.continue_jumps { self.patch(cj, cond_pos)?; }
                 } else {
                     // Each iteration closes its own <close> locals whichever
@@ -1016,7 +1045,7 @@ impl FnComp {
                         let cont_pos = self.pc();
                         for cj in scope.continue_jumps { self.patch(cj, cont_pos)?; }
                         let back = self.emit_cond_test(cond)?;
-                        self.patch(back, loop_top)?;
+                        for j in back { self.patch(j, loop_top)?; }
                         self.patch_here(exit)?;
                     }
                 }
@@ -1033,7 +1062,7 @@ impl FnComp {
                 self.line = *line;
                 let mut exit_jumps = Vec::new();
 
-                let test = |fc: &mut Self, cond: &Expr| -> CResult<usize> {
+                let test = |fc: &mut Self, cond: &Expr| -> CResult<Vec<usize>> {
                     fc.emit_cond_test(cond)
                 };
 
@@ -1042,13 +1071,13 @@ impl FnComp {
                 if !elseifs.is_empty() || else_.is_some() {
                     exit_jumps.push(self.proto.emit_jump(*line));
                 }
-                self.patch_here(fail)?;
+                for j in fail { self.patch_here(j)?; }
 
                 for (ei_cond, ei_body) in elseifs {
                     let f2 = test(self, ei_cond)?;
                     self.compile_block(ei_body)?;
                     exit_jumps.push(self.proto.emit_jump(*line));
-                    self.patch_here(f2)?;
+                    for j in f2 { self.patch_here(j)?; }
                 }
                 if let Some(eb) = else_ {
                     self.compile_block(eb)?;
@@ -1212,8 +1241,8 @@ impl FnComp {
                     if let Some((lr, boxed)) = self.resolve_local(&name.parts[0]) {
                         if boxed { self.unbox_into(base_r, lr)?; } else { self.emit_move(base_r, lr); }
                     } else if let Some((uv, boxed)) = self.resolve_upval(&name.parts[0]) {
-                        self.emit(enc_abc(Op::GetUpval, base_r, uv, 0));
-                        if boxed { self.unbox_into(base_r, base_r)?; }
+                        let op = if boxed { Op::GetUpvalCell } else { Op::GetUpval };
+                        self.emit(enc_abc(op, base_r, uv, 0));
                     } else {
                         self.emit(enc_abx(Op::GetGlobal, base_r, ki as u16));
                     }
@@ -1254,7 +1283,10 @@ impl FnComp {
                 let outer = Some(self as *mut FnComp);
                 let r = self.alloc_reg()?;
                 let boxed = self.captured.contains(name);
-                if boxed { self.emit(enc_abc(Op::NewTable, r, 0, 0)); }
+                if boxed {
+                    self.emit_load_nil(r);
+                    self.box_in_place(r)?;
+                }
                 self.locals.push(Local { name: name.clone(), reg: r, mutable: *mutable, close: false, boxed, start_pc: self.pc() });
                 let proto = compile_fn(body, self.proto.source.clone(), outer, self.depth)?;
                 let pi = self.proto.protos.len();
@@ -1365,13 +1397,7 @@ impl FnComp {
                     Ok(if loc.boxed { LValue::Boxed(loc.reg) } else { LValue::Local(loc.reg) })
                 } else if let Some((uv, boxed)) = self.resolve_upval(&id.name) {
                     if !self.upvals[uv as usize].mutable { return Err(Self::immutable_err(&id.name, id.line)); }
-                    if boxed {
-                        let r = self.alloc_reg()?;
-                        self.emit(enc_abc(Op::GetUpval, r, uv, 0));
-                        Ok(LValue::Boxed(r))
-                    } else {
-                        Ok(LValue::Upval(uv))
-                    }
+                    Ok(if boxed { LValue::UpvalCell(uv) } else { LValue::Upval(uv) })
                 } else {
                     Ok(LValue::Global(self.const_str(&id.name) as u16))
                 }
@@ -1427,6 +1453,7 @@ impl FnComp {
             LValue::Local(_) => unreachable!(),
             LValue::Boxed(b) => self.unbox_into(d, b)?,
             LValue::Upval(u) => { self.emit(enc_abc(Op::GetUpval, d, u, 0)); }
+            LValue::UpvalCell(u) => { self.emit(enc_abc(Op::GetUpvalCell, d, u, 0)); }
             LValue::Global(k) => { self.emit(enc_abx(Op::GetGlobal, d, k)); }
             LValue::Field(t, k) => { self.emit(enc_abc(Op::GetField, d, t, k)); }
             LValue::Index(t, k) => { self.emit(enc_abc(Op::GetTable, d, t, k)); }
@@ -1439,6 +1466,7 @@ impl FnComp {
             LValue::Local(r) => if r != src { self.emit_move(r, src); },
             LValue::Boxed(b) => self.set_boxed(b, src)?,
             LValue::Upval(u) => { self.emit(enc_abc(Op::SetUpval, src, u, 0)); }
+            LValue::UpvalCell(u) => { self.emit(enc_abc(Op::SetUpvalCell, src, u, 0)); }
             LValue::Global(k) => { self.emit(enc_abx(Op::SetGlobal, src, k)); }
             LValue::Field(t, k) => { self.emit(enc_abc(Op::SetField, t, k, src)); }
             LValue::Index(t, k) => { self.emit(enc_abc(Op::SetTable, t, k, src)); }
@@ -1556,10 +1584,8 @@ impl FnComp {
                     }
                 } else if let Some((uv, boxed)) = self.resolve_upval(&id.name) {
                     if boxed {
-                        let tmp = self.alloc_reg()?;
-                        self.emit(enc_abc(Op::GetUpval, tmp, uv, 0));
                         let dst = self.alloc_reg()?;
-                        self.unbox_into(dst, tmp)?;
+                        self.emit(enc_abc(Op::GetUpvalCell, dst, uv, 0));
                         Ok(Expr2::reg(dst, line))
                     } else {
                         Ok(Expr2 { kind: ExprKind::Upval(uv), line })
@@ -1685,7 +1711,7 @@ impl FnComp {
                 self.free_reg = dst + 1;
                 let end_jump = self.proto.emit_jump(*line);
 
-                self.patch_here(else_jump)?;
+                for j in else_jump { self.patch_here(j)?; }
                 self.free_reg = dst;
                 let ee = self.compile_expr(else_)?;
                 let er = self.to_reg(ee, Some(dst))?;
@@ -2160,6 +2186,17 @@ fn compile_fn(body: &FuncBody, source: Option<String>, outer: Option<*mut FnComp
     }
 
     fc.proto.global_cache.resize(fc.proto.consts.len(), std::cell::Cell::new((0, 0, 0)));
+    fc.proto.field_cache.resize(2 * fc.proto.code.len(), std::cell::Cell::new(0));
+    fc.proto.kvals = fc.proto.consts.iter().map(|c| {
+        use crate::value::{Value, INLINE_INT_MIN, INLINE_INT_MAX};
+        match c {
+            Const::Nil => Value::nil().raw_bits(),
+            Const::Bool(b) => Value::bool(*b).raw_bits(),
+            Const::Int(n) if (INLINE_INT_MIN..=INLINE_INT_MAX).contains(n) => Value::int(*n).raw_bits(),
+            Const::Float(f) => Value::float(*f).raw_bits(),
+            _ => crate::chunk::KVAL_UNRESOLVED,
+        }
+    }).collect();
 
     fc.proto.upvals = fc.upvals.iter().map(|u| {
         crate::chunk::UpvalDesc { name: u.name.clone(), in_stack: u.in_stack, idx: u.outer_idx }

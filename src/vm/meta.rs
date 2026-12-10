@@ -28,29 +28,29 @@ impl Vm {
         Value::nil()
     }
 
-    pub(crate) fn table_index_chain(&mut self, tbl: Value, key: Value) -> VmResult<Value> {
+    // __index resolution for a table whose own raw lookup of `key` already
+    // missed (the dispatch loop has done that probe; repeating it here was a
+    // measurable share of method-call cost).
+    #[inline(never)]
+    pub(crate) fn index_miss(&mut self, tbl: Value, key: Value) -> VmResult<Value> {
         let mut current = tbl;
         for _ in 0..100 {
-            if !current.is_table() { break; }
-            let (raw, mt_ptr) = {
-                let t = unsafe { &*(current.as_table().unwrap() as *const Table) };
-                (t.raw_get(key), t.metatable)
-            };
-            if !raw.is_nil() { return Ok(raw); }
+            let mt_ptr = unsafe { &*(current.as_table().unwrap() as *const Table) }.metatable;
             let mt_ptr = match mt_ptr { None => return Ok(Value::nil()), Some(p) => p };
-            let idx_key = self.intern("__index");
-            let mm = unsafe { (*mt_ptr).raw_get(idx_key) };
+            let mm = unsafe { (*mt_ptr).raw_get(self.k_index) };
             if mm.is_nil() { return Ok(Value::nil()); }
             if mm.is_table() {
+                let raw = unsafe { &*(mm.as_table().unwrap() as *const Table) }.raw_get(key);
+                if !raw.is_nil() { return Ok(raw); }
                 current = mm;
             } else {
-                let res = self.call_value_isolated(mm, &[current, key])?;
-                return Ok(res.into_iter().next().unwrap_or(Value::nil()));
+                return self.call_value1(mm, &[current, key]);
             }
         }
         Err(VmError::RuntimeError("'__index' chain too long; possible loop".into()))
     }
 
+    #[inline(never)]
     pub(crate) fn table_newindex_chain(&mut self, tbl: Value, key: Value, val: Value) -> VmResult<()> {
         let mut current = tbl;
         for _ in 0..100 {
@@ -67,8 +67,7 @@ impl Vm {
                 None => { unsafe { table_ref(current) }.raw_set(key, val); return Ok(()); }
                 Some(p) => p,
             };
-            let ni_key = self.intern("__newindex");
-            let mm = unsafe { (*mt_ptr).raw_get(ni_key) };
+            let mm = unsafe { (*mt_ptr).raw_get(self.k_newindex) };
             if mm.is_nil() {
                 unsafe { table_ref(current) }.raw_set(key, val);
                 return Ok(());
@@ -76,13 +75,14 @@ impl Vm {
             if mm.is_table() {
                 current = mm;
             } else {
-                let _ = self.call_value_isolated(mm, &[current, key, val])?;
+                let _ = self.call_value_multi(mm, &[current, key, val])?;
                 return Ok(());
             }
         }
         Err(VmError::RuntimeError("'__newindex' chain too long; possible loop".into()))
     }
 
+    #[inline(never)]
     pub(crate) fn concat_two(&mut self, left: Value, right: Value) -> VmResult<Value> {
         if (left.is_string() || left.is_number()) && (right.is_string() || right.is_number()) {
             // Build the RtString in place: one allocation, one memcpy per
@@ -92,11 +92,10 @@ impl Vm {
             let rtmp;
             let ls: &str = if left.is_string() { unsafe { string_ref(left) } } else { ltmp = coerce_num_str(left); &ltmp };
             let rs: &str = if right.is_string() { unsafe { string_ref(right) } } else { rtmp = coerce_num_str(right); &rtmp };
-            let mut buf = Vec::with_capacity(ls.len() + rs.len() + 1);
-            buf.extend_from_slice(ls.as_bytes());
-            buf.extend_from_slice(rs.as_bytes());
-            let raw = alloc_string_owned(buf, ls.len() + rs.len());
-            self.gc.register(raw);
+            let raw = self.gc.new_string_with(ls.len() + rs.len(), |d| {
+                d[..ls.len()].copy_from_slice(ls.as_bytes());
+                d[ls.len()..].copy_from_slice(rs.as_bytes());
+            });
             return Ok(Value::string(raw));
         }
         let mm = self.get_mm2(left, right, "__concat");
@@ -105,22 +104,24 @@ impl Vm {
             return Err(VmError::RuntimeError(format!(
                 "attempt to concatenate a {} value", bad.type_name())));
         }
-        let res = self.call_value_isolated(mm, &[left, right])?;
+        let res = self.call_value_multi(mm, &[left, right])?;
         Ok(res.into_iter().next().unwrap_or(Value::nil()))
     }
 
+    #[inline(never)]
     pub(crate) fn values_eq_mm(&mut self, a: Value, b: Value) -> VmResult<bool> {
         if a.raw_bits() == b.raw_bits() { return Ok(!a.is_nan()); }
         if a.is_table() && b.is_table() {
             let mm = self.get_mm2(a, b, "__eq");
             if !mm.is_nil() {
-                let res = self.call_value_isolated(mm, &[a, b])?;
+                let res = self.call_value_multi(mm, &[a, b])?;
                 return Ok(res.into_iter().next().unwrap_or(Value::nil()).is_truthy());
             }
         }
         Ok(values_equal(a, b))
     }
 
+    #[inline(never)]
     pub(crate) fn value_lt_mm(&mut self, a: Value, b: Value) -> VmResult<bool> {
         if (a.is_number() && b.is_number()) || (a.is_string() && b.is_string()) {
             return value_lt(a, b);
@@ -130,22 +131,23 @@ impl Vm {
             return Err(VmError::RuntimeError(format!(
                 "attempt to compare {} with {}", a.type_name(), b.type_name())));
         }
-        let res = self.call_value_isolated(mm, &[a, b])?;
+        let res = self.call_value_multi(mm, &[a, b])?;
         Ok(res.into_iter().next().unwrap_or(Value::nil()).is_truthy())
     }
 
+    #[inline(never)]
     pub(crate) fn value_le_mm(&mut self, a: Value, b: Value) -> VmResult<bool> {
         if (a.is_number() && b.is_number()) || (a.is_string() && b.is_string()) {
             return value_le(a, b);
         }
         let mm_le = self.get_mm2(a, b, "__le");
         if !mm_le.is_nil() {
-            let res = self.call_value_isolated(mm_le, &[a, b])?;
+            let res = self.call_value_multi(mm_le, &[a, b])?;
             return Ok(res.into_iter().next().unwrap_or(Value::nil()).is_truthy());
         }
         let mm_lt = self.get_mm2(b, a, "__lt");
         if !mm_lt.is_nil() {
-            let res = self.call_value_isolated(mm_lt, &[b, a])?;
+            let res = self.call_value_multi(mm_lt, &[b, a])?;
             return Ok(!res.into_iter().next().unwrap_or(Value::nil()).is_truthy());
         }
         Err(VmError::RuntimeError(format!(
@@ -170,9 +172,7 @@ impl Vm {
                 buf.extend_from_slice(self.tostring(v)?.as_bytes());
             }
         }
-        let len = buf.len();
-        let raw = alloc_string_owned(buf, len);
-        self.gc.register(raw);
+        let raw = self.gc.new_string(&buf);
         Ok(Value::string(raw))
     }
 
@@ -196,6 +196,41 @@ impl Vm {
                 "attempt to perform bitwise operation on a {} value{}",
                 bad.type_name(), rk_varinfo(proto, pc, reg))));
         }
-        Ok(self.call_value_isolated(mm, &[bv, cv])?.into_iter().next().unwrap_or(Value::nil()))
+        Ok(self.call_value1(mm, &[bv, cv])?)
+    }
+
+    // Arithmetic off the int/int and float/float fast paths: mixed or boxed
+    // integers, then the `mm_name` metamethod, else the error naming the
+    // offending operand (`rb`/`rc`; usize::MAX: an unnamed literal).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn arith_slow(&mut self, bv: Value, cv: Value, int_op: fn(i64, i64) -> VmResult<i64>,
+                             float_op: fn(f64, f64) -> f64, mm_name: &str,
+                             proto: &Proto, pc: usize, rb: usize, rc: usize) -> VmResult<Value> {
+        if bv.is_number() && cv.is_number() {
+            return Ok(if bv.is_int_like() && cv.is_int_like() {
+                self.make_int(int_op(bv.as_int().unwrap(), cv.as_int().unwrap())?)
+            } else {
+                Value::float(float_op(bv.to_float().unwrap(), cv.to_float().unwrap()))
+            });
+        }
+        self.arith_mm(bv, cv, mm_name, proto, pc, rb, rc)
+    }
+
+    // Metamethod-or-error tail shared by every arithmetic op.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn arith_mm(&mut self, bv: Value, cv: Value, mm_name: &str,
+                           proto: &Proto, pc: usize, rb: usize, rc: usize) -> VmResult<Value> {
+        let mm = self.get_mm2(bv, cv, mm_name);
+        if mm.is_nil() {
+            let (bad, reg) = if !bv.is_number() { (bv, rb) } else { (cv, rc) };
+            return Err(VmError::RuntimeError(format!(
+                "attempt to perform arithmetic on a {} value{}",
+                bad.type_name(), rk_varinfo(proto, pc, reg))));
+        }
+        Ok(self.call_value1(mm, &[bv, cv])?)
     }
 }

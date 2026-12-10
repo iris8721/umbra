@@ -90,9 +90,12 @@ void umbra_register(umbra_State *U, const char *name, umbra_CFunction f);
 void   umbra_gc_collect(umbra_State *U);
 /** Set the object-count threshold that triggers automatic collection. */
 void   umbra_gc_setstep(umbra_State *U, size_t threshold);
-/** Bounds how many bytecode instructions a script may run before erroring
-    out (0 = unlimited); host-only, resets the count. Call before dostring/
-    pcall-ing a script you don't fully trust to terminate. */
+/** Bounds how many execution steps a script may take before erroring out
+    (0 = unlimited); host-only, resets the count. A step is a loop back-edge,
+    a call or return, or an allocating instruction — not every bytecode
+    instruction — so every unbounded loop or recursion is still caught, at
+    no per-instruction cost. Call before dostring/pcall-ing a script you
+    don't fully trust to terminate. */
 void   umbra_set_step_limit(umbra_State *U, uint64_t limit);
 /** Host-only hard ceiling on live GC-tracked objects (0 = unlimited); exceeding
     it after a collection attempt is a real error, unlike umbra_gc_setstep

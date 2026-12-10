@@ -56,15 +56,15 @@ impl Vm {
     // skipped, as in Lua; the `close` method is looked up like v.close.
     pub(crate) fn close_one(&mut self, reg: usize, boxed: bool, err_val: Value) -> VmResult<()> {
         let mut v = self.regs[reg];
-        if boxed && v.is_table() {
-            v = unsafe { &*(v.as_table().unwrap() as *const Table) }.raw_get(Value::int(1));
+        if boxed && let Some(p) = v.as_cell() {
+            v = unsafe { (*(p as *const UpCell)).v };
         }
         if !v.is_truthy() { return Ok(()); }
         let close_key = self.intern("close");
         let close = if v.is_table() {
             let t = unsafe { &*(v.as_table().unwrap() as *const Table) };
             let raw = t.raw_get(close_key);
-            if !raw.is_nil() || t.metatable.is_none() { raw } else { self.table_index_chain(v, close_key)? }
+            if !raw.is_nil() || t.metatable.is_none() { raw } else { self.index_miss(v, close_key)? }
         } else if v.is_string() {
             if self.string_lib.is_table() {
                 unsafe { &*(self.string_lib.as_table().unwrap() as *const Table) }.raw_get(close_key)
@@ -237,6 +237,96 @@ impl Vm {
         run_result.map(|_| results)
     }
 
+    // run_inner with Return ending the run once the frame stack is back at
+    // `floor` frames (0: run until it empties, the isolated/top-level case).
+    pub(crate) fn run_inner_floor(&mut self, floor: usize) -> VmResult<()> {
+        let saved = std::mem::replace(&mut self.fresh_floor, floor);
+        let r = self.run_inner();
+        self.fresh_floor = saved;
+        r
+    }
+
+    // Calls a script function as a fresh frame on top of the live stack and
+    // runs it to its Return (Lua's luaD_callnoyield): no frame-stack swap,
+    // no result Vec. The results land at regs[slot..slot + fresh_nres],
+    // where `slot` (the returned index) is the callee slot under the frame.
+    // The caller must keep the function rooted and must have a frame on the
+    // stack (callers fall back to call_value_isolated otherwise). Like an
+    // isolated call, a yield can't cross it.
+    #[inline(never)]
+    pub(crate) fn call_fresh(&mut self, cp: &CallableProto, args: &[Value]) -> VmResult<usize> {
+        if self.poisoned {
+            return Err(VmError::RuntimeError("VM is poisoned by a previous internal error".into()));
+        }
+        self.enter_c()?;
+        let base = self.scratch_base() + 1;
+        let needed = base + args.len() + 8;
+        if needed > self.regs.len() {
+            if let Err(e) = self.grow_regs(needed) { self.c_depth -= 1; return Err(e); }
+        }
+        self.regs[base..base + args.len()].copy_from_slice(args);
+        let depth = self.frames.len();
+        let tbc_floor = self.tbc.len();
+        let r = match self.push_frame(cp.proto, cp.upvals_ptr, cp.upvals_len, base, args.len(), 255) {
+            Ok(()) => {
+                unsafe { self.frames.last_mut().unwrap_unchecked() }.fresh = true;
+                self.run_inner_floor(depth)
+            }
+            Err(e) => Err(e),
+        };
+        self.c_depth -= 1;
+        match r {
+            Ok(()) => Ok(base - 1),
+            Err(e) => {
+                let e = if matches!(e, VmError::Yield(_)) && self.coroutine_depth > 0 {
+                    VmError::RuntimeError("attempt to yield across a C-call boundary".into())
+                } else { self.enrich_error_line(e) };
+                let e = self.unwind_closes(e, tbc_floor);
+                self.frames.truncate(depth);
+                Err(e)
+            }
+        }
+    }
+
+    // Metamethods, __index/__newindex functions, pcall targets and gsub
+    // callbacks: a script function runs as a fresh frame on the live stack
+    // (call_fresh) while it is rooted on the host stack; natives, __call
+    // tables, or calls with no running frame take the isolated path.
+    // call_value1 keeps only the first result.
+    #[inline(never)]
+    pub(crate) fn call_value1(&mut self, f: Value, args: &[Value]) -> VmResult<Value> {
+        if !self.frames.is_empty() && let Some(cp) = get_proto_callable(f) {
+            self.host_stack.push(f);
+            let r = self.call_fresh(&cp, args);
+            self.host_stack.pop();
+            let slot = r?;
+            return Ok(if self.fresh_nres > 0 { self.regs[slot] } else { Value::nil() });
+        }
+        Ok(self.call_value_isolated(f, args)?.into_iter().next().unwrap_or(Value::nil()))
+    }
+
+    #[inline(never)]
+    pub(crate) fn call_value_multi(&mut self, f: Value, args: &[Value]) -> VmResult<Vec<Value>> {
+        if !self.frames.is_empty() && let Some(cp) = get_proto_callable(f) {
+            self.host_stack.push(f);
+            let r = self.call_fresh(&cp, args);
+            self.host_stack.pop();
+            let slot = r?;
+            return Ok(self.regs[slot..slot + self.fresh_nres].to_vec());
+        }
+        self.call_value_isolated(f, args)
+    }
+
+    // A native tail-called from a call_fresh frame: its results go to the
+    // callee slot like a script Return's.
+    #[cold]
+    pub(crate) fn set_fresh_results(&mut self, slot: usize, results: &[Value]) {
+        let needed = slot + results.len() + 1;
+        if needed > self.regs.len() { self.regs.resize(needed + 64, Value::nil()); }
+        self.regs[slot..slot + results.len()].copy_from_slice(results);
+        self.fresh_nres = results.len();
+    }
+
     #[inline(always)]
     pub fn push_frame(&mut self, proto: *const Proto, upvals_ptr: *mut Value, upvals_len: usize, base: usize, nargs: usize, expected: u8) -> VmResult<()> {
         if self.frames.len() >= MAX_FRAMES { return Err(VmError::StackOverflow); }
@@ -257,7 +347,7 @@ impl Vm {
             Box::new([])
         };
         // Manual push: Vec::push_mut's grow path never inlines and dominated
-        let f = Frame { proto, pc: 0, base, expected_results: expected, upvals_ptr, upvals_len, varargs, top: base, callable: Value::nil(), tail: false };
+        let f = Frame { proto, pc: 0, base, expected_results: expected, upvals_ptr, upvals_len, varargs, top: base, callable: Value::nil(), tail: false, fresh: false };
         if self.frames.len() == self.frames.capacity() {
             self.frames.reserve(8);
         }
@@ -363,7 +453,7 @@ pub(crate) fn get_proto_callable(v: Value) -> Option<CallableProto> {
     }
     if v.is_closure() {
         let lc = v.as_closure().unwrap() as *mut LuaClosure;
-        let (ptr, len) = unsafe { ((*lc).upvals.as_mut_ptr(), (*lc).upvals.len()) };
+        let (ptr, len) = unsafe { ((*lc).upvals_ptr(), (*lc).nupvals) };
         return Some(CallableProto { proto: unsafe { (*lc).proto }, upvals_ptr: ptr, upvals_len: len });
     }
     None

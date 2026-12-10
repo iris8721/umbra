@@ -1,8 +1,7 @@
 use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
-    let io_table_ptr = alloc_table_raw();
-    vm.gc.register(io_table_ptr);
+    let io_table_ptr = vm.gc.new_table();
 
     let v_io_write = vm.make_cfn_val(|args| {
         let mut out = String::new();
@@ -71,8 +70,7 @@ pub(crate) fn open(vm: &mut Vm) {
 
             // The handle table exists before the method closures so
             // file:write can return it (Lua returns the file for chaining).
-            let ft_ptr = alloc_table_raw();
-            vm.gc.register(ft_ptr);
+            let ft_ptr = vm.gc.new_table();
             let handle = Value::table(ft_ptr);
 
             let f = file.clone();

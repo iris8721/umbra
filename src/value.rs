@@ -35,8 +35,11 @@ pub const CANON_NAN: u64 = 0x7FF0_0000_0000_0001;
 
 // The tag is 4 bits: the sign bit (63) sits above the low 3 bits at 50..48.
 // Sign-set tags (8..15) are the original kinds; sign-clear tags (0..7) are
-// positive-NaN-space kinds, of which only Bytes exists so far.
+// positive-NaN-space kinds: Bytes, and Cell — the heap cell holding a local
+// captured by a closure. A cell only ever sits in the captured local's
+// register or a closure's upvalue list, never in a script-visible value.
 const TAG_BYTES:     u64 = 0;
+const TAG_CELL:      u64 = 1;
 const TAG_INT:       u64 = 8;
 const TAG_MISC:      u64 = 9;
 const TAG_TABLE:     u64 = 10;
@@ -77,6 +80,15 @@ impl Value {
     pub(crate) fn int(n: i64) -> Self {
         debug_assert!((INLINE_INT_MIN..=INLINE_INT_MAX).contains(&n), "Value::int({n}) out of inline range");
         Self::tagged(TAG_INT, n as u64)
+    }
+
+    /// Sum of two inline ints whose result is known to fit inline: the
+    /// 48-bit two's-complement payloads add modulo 2^48, so a raw add plus
+    /// re-tag is exact.
+    #[inline(always)]
+    pub(crate) fn int_add_inline(a: Value, b: Value) -> Self {
+        debug_assert!(a.is_int() && b.is_int());
+        Self((a.0.wrapping_add(b.0) & PAYLOAD_MASK) | (a.0 & !PAYLOAD_MASK))
     }
 
     #[inline(always)]
@@ -125,6 +137,18 @@ impl Value {
     }
 
     #[inline(always)]
+    pub fn cell(ptr: *mut u8) -> Self {
+        Self(NAN_MASK | (TAG_CELL << TAG_SHIFT) | ((ptr as u64) & PAYLOAD_MASK))
+    }
+    #[inline(always)]
+    pub fn is_cell(self) -> bool { self.hi16() == Self::hi(TAG_CELL) }
+    #[inline(always)]
+    pub fn as_cell(self) -> Option<*mut u8> {
+        if !self.is_cell() { return None; }
+        Some((self.0 & PAYLOAD_MASK) as *mut u8)
+    }
+
+    #[inline(always)]
     fn is_nan_boxed(self) -> bool {
         (self.0 & NAN_MASK) == NAN_MASK
     }
@@ -134,14 +158,24 @@ impl Value {
         ((self.0 >> TAG_SHIFT) & 0x7) | ((self.0 >> 60) & 0x8)
     }
 
+    // Top 16 bits of a boxed value with `tag` (sign, NaN exponent, quiet
+    // bit, low tag bits): each type test is one shift and one compare
+    // instead of re-deriving the 4-bit tag.
     #[inline(always)]
-    pub fn is_nil(self)       -> bool { self.is_nan_boxed() && self.tag() == TAG_MISC && (self.0 & PAYLOAD_MASK) == MISC_NIL }
+    const fn hi(tag: u64) -> u64 { if tag & 8 != 0 { 0xFFF8 | (tag & 7) } else { 0x7FF8 | tag } }
     #[inline(always)]
-    pub fn is_bool(self)      -> bool { self.is_nan_boxed() && self.tag() == TAG_MISC && (self.0 & PAYLOAD_MASK) != MISC_NIL }
+    fn hi16(self) -> u64 { self.0 >> 48 }
+    const NIL_BITS: u64 = (Self::hi(TAG_MISC) << 48) | MISC_NIL;
+    const FALSE_BITS: u64 = (Self::hi(TAG_MISC) << 48) | MISC_FALSE;
+
     #[inline(always)]
-    pub fn is_int(self)       -> bool { self.is_nan_boxed() && self.tag() == TAG_INT }
+    pub fn is_nil(self)       -> bool { self.0 == Self::NIL_BITS }
     #[inline(always)]
-    pub fn is_bigint(self)    -> bool { self.is_nan_boxed() && self.tag() == TAG_BIGINT }
+    pub fn is_bool(self)      -> bool { self.hi16() == Self::hi(TAG_MISC) && (self.0 & PAYLOAD_MASK) != MISC_NIL }
+    #[inline(always)]
+    pub fn is_int(self)       -> bool { self.hi16() == Self::hi(TAG_INT) }
+    #[inline(always)]
+    pub fn is_bigint(self)    -> bool { self.hi16() == Self::hi(TAG_BIGINT) }
     /// True for either integer representation — almost always what callers
     /// outside this module actually want ("is this logically an integer"),
     /// as opposed to is_int() which only means "uses the fast inline form".
@@ -150,19 +184,23 @@ impl Value {
     #[inline(always)]
     pub fn is_float(self)     -> bool { !self.is_nan_boxed() }
     #[inline(always)]
-    pub fn is_number(self)    -> bool { self.is_int_like() || self.is_float() }
+    pub fn is_number(self)    -> bool { self.is_float() || self.is_int_like() }
     #[inline(always)]
-    pub fn is_table(self)     -> bool { self.is_nan_boxed() && self.tag() == TAG_TABLE }
+    pub fn is_table(self)     -> bool { self.hi16() == Self::hi(TAG_TABLE) }
     #[inline(always)]
-    pub fn is_string(self)    -> bool { self.is_nan_boxed() && self.tag() == TAG_STRING }
+    pub fn is_string(self)    -> bool { self.hi16() == Self::hi(TAG_STRING) }
     #[inline(always)]
-    pub fn is_userdata(self)  -> bool { self.is_nan_boxed() && self.tag() == TAG_USERDATA }
+    pub fn is_userdata(self)  -> bool { self.hi16() == Self::hi(TAG_USERDATA) }
     #[inline(always)]
-    pub fn is_coroutine(self) -> bool { self.is_nan_boxed() && self.tag() == TAG_COROUTINE }
+    pub fn is_coroutine(self) -> bool { self.hi16() == Self::hi(TAG_COROUTINE) }
     #[inline(always)]
-    pub fn is_closure(self)   -> bool { self.is_nan_boxed() && self.tag() == TAG_CLOSURE }
+    pub fn is_closure(self)   -> bool { self.hi16() == Self::hi(TAG_CLOSURE) }
     #[inline(always)]
-    pub fn is_bytes(self)     -> bool { self.is_nan_boxed() && self.tag() == TAG_BYTES }
+    pub fn is_bytes(self)     -> bool { self.hi16() == Self::hi(TAG_BYTES) }
+    /// May point at a collectable object (write barriers skip the rest:
+    /// floats, inline ints, nil and booleans).
+    #[inline(always)]
+    pub fn maybe_gc(self)     -> bool { self.is_nan_boxed() && !matches!(self.tag(), TAG_INT | TAG_MISC) }
 
     #[inline(always)]
     pub fn as_bool(self) -> Option<bool> {
@@ -173,9 +211,7 @@ impl Value {
 
     #[inline(always)]
     pub fn is_truthy(self) -> bool {
-        if self.is_nil() { return false; }
-        if self.is_bool() { return (self.0 & PAYLOAD_MASK) == MISC_TRUE; }
-        true
+        self.0 != Self::NIL_BITS && self.0 != Self::FALSE_BITS
     }
 
     #[inline(always)]

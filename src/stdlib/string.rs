@@ -2,8 +2,7 @@ use super::*;
 use super::format::string_format;
 
 pub(crate) fn open(vm: &mut Vm) {
-    let str_table_ptr = alloc_table_raw();
-    vm.gc.register(str_table_ptr);
+    let str_table_ptr = vm.gc.new_table();
 
     let v_str_len = vm.make_cfn_val(|args| {
         Ok(vec![Value::int(str_arg(args, 0, "string.len")?.len() as i64)])
@@ -44,13 +43,7 @@ pub(crate) fn open(vm: &mut Vm) {
             if i > 0 { buf.extend_from_slice(sep.as_bytes()); }
             buf.extend_from_slice(s.as_bytes());
         }
-        let len = buf.len();
-        let raw = alloc_string_owned(buf, len);
-        CURRENT_VM.with(|c| {
-            let ptr = c.get();
-            if !ptr.is_null() { unsafe { &mut *ptr }.gc.register(raw); }
-        });
-        Ok(vec![Value::string(raw)])
+        Ok(vec![alloc_string_val(unsafe { std::str::from_utf8_unchecked(&buf) })])
     });
     let v_str_upper = vm.make_cfn_val(|args| {
         // C-locale toupper: ASCII only, like Lua. Byte-wise mapping keeps
@@ -276,8 +269,7 @@ pub(crate) fn open(vm: &mut Vm) {
     }
     let str_table_val = Value::table(str_table_ptr);
     vm.string_lib = str_table_val;
-    let meta_ptr = alloc_table_raw();
-    vm.gc.register(meta_ptr);
+    let meta_ptr = vm.gc.new_table();
     let k_index = vm.intern("__index");
     unsafe { &mut *(meta_ptr as *mut Table) }.raw_set(k_index, str_table_val);
     let string_meta = Value::table(meta_ptr);
@@ -360,7 +352,7 @@ fn apply_gsub_repl(repl: Value, subj: &[u8], m: &pattern::Match, whole: &[u8]) -
         let result = CURRENT_VM.with(|c| {
             let vm_ptr = c.get();
             if vm_ptr.is_null() { return Err(VmError::RuntimeError("no VM context".into())); }
-            unsafe { &mut *vm_ptr }.call_value_isolated(repl, &call_args)
+            unsafe { &mut *vm_ptr }.call_value_multi(repl, &call_args)
         })?;
         let v = result.into_iter().next().unwrap_or(Value::nil());
         return gsub_result_value(v);

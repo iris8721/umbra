@@ -373,9 +373,12 @@ pub unsafe extern "C" fn umbra_gc_setstep(U: *mut UmbraState, threshold: usize) 
     unsafe { (*U).vm.gc.threshold = threshold; }
 }
 
-/// Bounds how many bytecode instructions a script may run before erroring
-/// out (0 = unlimited); host-only, resets the count. Call before dostring/
-/// pcall-ing a script you don't fully trust to terminate.
+/// Bounds how many execution steps a script may take before erroring out
+/// (0 = unlimited); host-only, resets the count. A step is a loop back-edge,
+/// a call or return, or an allocating instruction — not every bytecode
+/// instruction — so every unbounded loop or recursion is still caught, at
+/// no per-instruction cost. Call before dostring/pcall-ing a script you
+/// don't fully trust to terminate.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umbra_set_step_limit(U: *mut UmbraState, limit: u64) {
     unsafe { (*U).vm.set_step_limit(limit); }

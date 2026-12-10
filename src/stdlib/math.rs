@@ -5,8 +5,7 @@ thread_local! {
 }
 
 pub(crate) fn open(vm: &mut Vm) {
-    let math_table_ptr = alloc_table_raw();
-    vm.gc.register(math_table_ptr);
+    let math_table_ptr = vm.gc.new_table();
 
     let v_math_floor = vm.make_cfn_val(|args| {
         let v = args.first().copied().unwrap_or(Value::nil());

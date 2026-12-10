@@ -116,18 +116,35 @@ pub enum Op {
     // Operands match Call; the compiler only emits it when no <close> local
     // is pending and the call is the sole return value.
     TailCall,
+
+    // Heap cells for captured locals (see vm::UpCell):
+    // NewCell A: R[A] = cell(R[A]); GetCell A B: R[A] = R[B].v;
+    // SetCell A B: R[A].v = R[B]; GetUpvalCell A B: R[A] = U[B].v;
+    // SetUpvalCell A B: U[B].v = R[A].
+    NewCell,
+    GetCell,
+    SetCell,
+    GetUpvalCell,
+    SetUpvalCell,
 }
 
 impl Op {
+    // The highest opcode; variants are contiguous from 0.
+    pub const LAST: Op = Op::SetUpvalCell;
+
     #[inline(always)]
     pub fn from_u8(b: u8) -> Option<Self> {
-        if b <= Op::TailCall as u8 {
+        if b <= Op::LAST as u8 {
             Some(unsafe { std::mem::transmute(b) })
         } else {
             None
         }
     }
 }
+
+// A Bytes-tagged null pointer: never a real Value, so it marks a kvals
+// entry the VM must resolve itself.
+pub const KVAL_UNRESOLVED: u64 = 0x7FF8_0000_0000_0000;
 
 pub const RK_BIT: usize = 0x80;
 #[inline(always)] pub fn is_rk(x: usize) -> bool { x & RK_BIT != 0 }
@@ -214,6 +231,15 @@ pub struct Proto {
     // write bumps the generation and invalidates every entry. Sized to
     // consts.len() at compile time; empty for hand-built protos.
     pub global_cache: Vec<Cell<(usize, u64, u64)>>,
+    // Two hash-slot hints per instruction (GetField/SetField/SelfOp inline
+    // caches; SelfOp's second is for the metatable's __index table). Sized
+    // 2 * code.len() by the compiler; a hint is validated before use.
+    pub field_cache: Vec<Cell<u32>>,
+    // Value bits per constant, decoded at compile time for the constants
+    // that don't depend on the VM (nil, booleans, numbers that fit inline);
+    // KVAL_UNRESOLVED for strings and boxed-range integers. Parallel to
+    // `consts`; empty for hand-built protos.
+    pub kvals: Vec<u64>,
 }
 
 impl Proto {
@@ -232,6 +258,8 @@ impl Proto {
             locvars: Vec::new(),
             lines: Vec::new(),
             global_cache: Vec::new(),
+            field_cache: Vec::new(),
+            kvals: Vec::new(),
         }
     }
 

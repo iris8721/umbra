@@ -89,6 +89,9 @@ pub struct Frame {
     // Set when a tail call reused this frame: the traceback prints
     // "(...tail calls...)" for the frames it replaced.
     pub tail: bool,
+    // Pushed by call_fresh (entered from native code, not a call
+    // instruction): tracebacks don't name it after the caller's call site.
+    pub fresh: bool,
 }
 
 pub struct Vm {
@@ -144,6 +147,15 @@ pub struct Vm {
     // discards frames. Kept off Frame so the hot call path stays small.
     pub(crate) tbc: Vec<(usize, bool)>,
     pub(crate) coroutine_depth: usize,
+    // "__index"/"__newindex", interned once (rooted in const_strings) so the
+    // metamethod fallbacks skip a string-cache hash per lookup.
+    pub(crate) k_index: Value,
+    pub(crate) k_newindex: Value,
+    // Frame depth at which a Return ends run_inner (call_fresh); 0 = run
+    // until the frame stack empties. fresh_nres is the returning call's
+    // result count.
+    pub(crate) fresh_floor: usize,
+    pub(crate) fresh_nres: usize,
 }
 
 impl Drop for Vm {
@@ -189,7 +201,15 @@ impl Vm {
             saved_frames: Vec::new(),
             tbc: Vec::new(),
             coroutine_depth: 0,
+            k_index: Value::nil(),
+            k_newindex: Value::nil(),
+            fresh_floor: 0,
+            fresh_nres: 0,
         };
+        vm.k_index = vm.intern("__index");
+        vm.const_strings.push(vm.k_index);
+        vm.k_newindex = vm.intern("__newindex");
+        vm.const_strings.push(vm.k_newindex);
         vm.register_stdlib();
         vm
     }
@@ -197,8 +217,7 @@ impl Vm {
 
     pub(crate) fn intern(&mut self, s: &str) -> Value {
         if let Some(&v) = self.string_cache.get(s) { return v; }
-        let ptr = alloc_string_raw(s);
-        self.gc.register(ptr);
+        let ptr = self.gc.new_string(s.as_bytes());
         let v = Value::string(ptr);
         self.string_cache.insert(s.to_owned(), v);
         v
@@ -211,8 +230,7 @@ impl Vm {
         if (crate::value::INLINE_INT_MIN..=crate::value::INLINE_INT_MAX).contains(&n) {
             return Value::int(n);
         }
-        let ptr = alloc_bigint_raw(n);
-        self.gc.register(ptr);
+        let ptr = self.gc.new_obj(GcBigInt { gc: crate::gc::GcHeader::new(crate::gc::GcKind::BigInt), n });
         Value::bigint(ptr)
     }
 
@@ -351,7 +369,7 @@ impl Vm {
         // at that other VM would register this VM's later allocations on the
         // wrong collector.
         let prev_vm = CURRENT_VM.with(|c| c.replace(self as *mut Vm));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner_floor(0)));
         CURRENT_VM.with(|c| c.set(prev_vm));
         match result {
             Ok(Ok(())) => Ok(()),
@@ -396,16 +414,21 @@ impl Vm {
     /// own captures. The result is collectable like any other function, so
     /// it must be stored somewhere reachable before the next collection.
     pub fn make_native_closure(&mut self, upvals: Vec<Value>, f: impl Fn(&[Value], &[Value]) -> VmResult<Vec<Value>> + 'static) -> Value {
-        let obj = Box::new(NativeFn {
+        let ptr = self.gc.new_obj(NativeFn {
             gc: crate::gc::GcHeader::new(crate::gc::GcKind::Native),
             upvals: upvals.into_boxed_slice(),
             f: Box::new(f),
         });
-        let ptr = Box::into_raw(obj) as *mut u8;
-        self.gc.register(ptr);
         let v = Value::userdata((ptr as u64 | NATIVE_BIT) as *mut u8);
         if self.pin_natives { self.pinned.push(v); }
         v
+    }
+
+    /// A new empty table owned by this VM's collector. Like any fresh
+    /// object it must be stored somewhere reachable before the next
+    /// collection.
+    pub fn new_table(&mut self) -> Value {
+        Value::table(self.gc.new_table())
     }
 
     pub fn intern_pub(&mut self, s: &str) -> Value { self.intern(s) }

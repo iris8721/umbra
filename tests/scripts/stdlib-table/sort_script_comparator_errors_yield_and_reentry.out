@@ -1,0 +1,5 @@
+false	[string "..."]:2: boom
+false	[string "..."]:3: attempt to yield across a C-call boundary
+1	5
+7	9
+1	3

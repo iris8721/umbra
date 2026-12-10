@@ -1,8 +1,7 @@
 use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
-    let tbl_table_ptr = alloc_table_raw();
-    vm.gc.register(tbl_table_ptr);
+    let tbl_table_ptr = vm.gc.new_table();
 
     let v_tbl_insert = vm.make_cfn_val(|args| {
         let t = args.first().copied().unwrap_or(Value::nil());
@@ -91,11 +90,7 @@ pub(crate) fn open(vm: &mut Vm) {
         Ok(vec![])
     });
     let v_tbl_pack = vm.make_cfn_val(|args| {
-        let ptr = alloc_table_raw();
-        CURRENT_VM.with(|c| {
-            let vm_ptr = c.get();
-            if !vm_ptr.is_null() { unsafe { &mut *vm_ptr }.gc.register(ptr); }
-        });
+        let ptr = new_table_via_current_vm();
         let tbl = unsafe { &mut *(ptr as *mut Table) };
         for (i, &v) in args.iter().enumerate() {
             tbl.raw_set(make_int_via_current_vm(i as i64 + 1), v);
@@ -175,14 +170,21 @@ fn sort_table(vm: &mut Vm, t: Value, comp: Option<Value>) -> VmResult<()> {
     vm.host_stack.extend_from_slice(&arr);
     let mut sort_err: Option<VmError> = None;
     let vm_ptr: *mut Vm = vm;
+    // A script comparator runs as a fresh frame on the live stack (no frame
+    // swap or result Vec per comparison); natives and __call tables take the
+    // isolated path.
+    let fresh = comp.and_then(get_proto_callable).filter(|_| !vm.frames.is_empty());
+    let depth = vm.frames.len();
     let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         arr.sort_by(|a, b| {
             if sort_err.is_some() { return std::cmp::Ordering::Equal; }
             let vm = unsafe { &mut *vm_ptr };
-            let lt = match comp {
-                Some(cf) => vm.call_value_isolated(cf, &[*a, *b])
+            let lt = match (&fresh, comp) {
+                (Some(cp), _) => vm.call_fresh(cp, &[*a, *b])
+                    .map(|slot| vm.fresh_nres > 0 && vm.regs[slot].is_truthy()),
+                (None, Some(cf)) => vm.call_value_isolated(cf, &[*a, *b])
                     .map(|res| res.first().is_some_and(|v| v.is_truthy())),
-                None => vm.value_lt_mm(*a, *b),
+                (None, None) => vm.value_lt_mm(*a, *b),
             };
             match lt {
                 Ok(true)  => std::cmp::Ordering::Less,
@@ -192,6 +194,14 @@ fn sort_table(vm: &mut Vm, t: Value, comp: Option<Value>) -> VmResult<()> {
         });
     }));
     let vm = unsafe { &mut *vm_ptr };
+    if vm.frames.len() != depth {
+        // A panic escaped the dispatch loop mid-comparator: the VM state
+        // can't be trusted (same policy as run()).
+        vm.frames.truncate(depth);
+        vm.poisoned = true;
+        vm.host_stack.truncate(root_base);
+        return Err(VmError::RuntimeError("internal error (panic) in sort comparator".into()));
+    }
     let result = match (sorted, sort_err) {
         (_, Some(e)) => Err(e),
         (Err(_), None) => Err(invalid_order()),

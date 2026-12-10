@@ -27,6 +27,7 @@ pub(crate) fn find_set_reg(proto: &Proto, pc: usize, reg: usize) -> Option<usize
             Op::ForLoop => reg == a || reg == a + 3,
             Op::TForLoop => reg == a + 2,
             Op::SetTable | Op::SetField | Op::SetList | Op::SetGlobal | Op::SetUpval
+            | Op::SetCell | Op::SetUpvalCell
             | Op::Jmp | Op::Test | Op::Eq | Op::Lt | Op::Le
             | Op::LtI | Op::LeI | Op::GtI | Op::GeI | Op::EqI
             | Op::ForPrep | Op::Tbc | Op::TbcPop | Op::Return => false,
@@ -63,7 +64,9 @@ pub(crate) fn reg_name(proto: &Proto, pc: usize, reg: usize) -> Option<(&'static
         Op::GetGlobal => const_str(ibx(instr)).map(|s| ("global", s.to_owned())),
         Op::GetField => const_str(ic(instr)).map(|s| ("field", s.to_owned())),
         Op::SelfOp => const_str(ic(instr)).map(|s| ("method", s.to_owned())),
-        Op::GetUpval => proto.upvals.get(ib(instr)).map(|u| ("upvalue", u.name.clone())),
+        Op::GetUpval | Op::GetUpvalCell => proto.upvals.get(ib(instr)).map(|u| ("upvalue", u.name.clone())),
+        // A captured local read out of its cell names the local itself.
+        Op::GetCell => reg_name(proto, set, ib(instr)),
         Op::LoadK => Some(("constant", const_str(ibx(instr)).unwrap_or("?").to_owned())),
         Op::GetTable => {
             let k = ic(instr);
@@ -156,7 +159,10 @@ pub(crate) fn build_traceback(frames: &[Frame]) -> String {
             out.push(format!("\t{src}:{line}: in main chunk"));
             continue;
         }
-        let named = if i == 0 { None } else {
+        // A call_fresh frame was entered from native code (a metamethod,
+        // pcall, sort, gsub...), not by the caller's call instruction, so
+        // the caller's call site doesn't name it.
+        let named = if i == 0 || f.fresh { None } else {
             let caller = &frames[i - 1];
             let cproto = unsafe { &*caller.proto };
             call_site_name(cproto, caller.pc.saturating_sub(1))
