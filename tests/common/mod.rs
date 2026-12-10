@@ -1,9 +1,10 @@
 //! Helpers shared by the Rust-level integration tests.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test crate uses a different subset of these helpers")]
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use umbra::Umbra;
 
@@ -12,7 +13,7 @@ pub fn run_capture(src: &str) -> Result<Vec<String>, umbra::Error> {
     let (mut vm, log) = logging_vm();
     vm.eval(src)?;
     drop(vm);
-    Ok(Arc::try_unwrap(log).unwrap().into_inner().unwrap())
+    Ok(log.take())
 }
 
 /// Runs `src` and returns its printed lines, panicking with the script on failure.
@@ -35,10 +36,10 @@ pub fn run_err(src: &str) -> String {
 }
 
 /// A VM whose `print` output is collected into the returned log.
-pub fn logging_vm() -> (Umbra, Arc<Mutex<Vec<String>>>) {
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let sink = log.clone();
-    (Umbra::with_print(move |l| sink.lock().unwrap().push(l.to_owned())), log)
+pub fn logging_vm() -> (Umbra, Rc<RefCell<Vec<String>>>) {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&log);
+    (Umbra::with_print(move |l| sink.borrow_mut().push(l.to_owned())), log)
 }
 
 fn unique(tag: &str) -> String {

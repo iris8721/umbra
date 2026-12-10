@@ -1,3 +1,5 @@
+//! The public error type returned by the embedding API.
+
 use std::fmt;
 use std::path::PathBuf;
 
@@ -42,6 +44,7 @@ pub enum Error {
 impl Error {
     /// A runtime error with `message` and no traceback: what a host
     /// function returns to raise a script error.
+    #[must_use]
     pub fn runtime(message: impl Into<String>) -> Self {
         Error::Runtime { message: message.into(), traceback: None }
     }

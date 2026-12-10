@@ -1,3 +1,5 @@
+//! Heap object layouts: strings, byte buffers, tables and closures.
+
 use super::*;
 
 // Multiply-rotate hasher for the VM's internal maps; SipHash's DoS resistance
@@ -16,19 +18,18 @@ impl FxHasher {
 impl std::hash::Hasher for FxHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks { self.add(u64::from_ne_bytes(c.try_into().unwrap())); }
-        let rem = chunks.remainder();
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for c in chunks { self.add(u64::from_ne_bytes(*c)); }
         if !rem.is_empty() {
             let mut w = [0u8; 8];
             w[..rem.len()].copy_from_slice(rem);
             self.add(u64::from_ne_bytes(w));
         }
     }
-    #[inline(always)] fn write_u8(&mut self, n: u8)       { self.add(n as u64); }
-    #[inline(always)] fn write_u32(&mut self, n: u32)     { self.add(n as u64); }
+    #[inline(always)] fn write_u8(&mut self, n: u8)       { self.add(u64::from(n)); }
+    #[inline(always)] fn write_u32(&mut self, n: u32)     { self.add(u64::from(n)); }
     #[inline(always)] fn write_u64(&mut self, n: u64)     { self.add(n); }
-    #[inline(always)] fn write_i64(&mut self, n: i64)     { self.add(n as u64); }
+    #[inline(always)] fn write_i64(&mut self, n: i64)     { self.add(n.cast_unsigned()); }
     #[inline(always)] fn write_usize(&mut self, n: usize) { self.add(n as u64); }
     #[inline(always)] fn finish(&self) -> u64 { self.hash }
 }
@@ -71,14 +72,17 @@ pub struct RtString {
 impl RtString {
     #[inline(always)]
     pub fn as_c_ptr(&self) -> *const u8 {
-        unsafe { (self as *const Self as *const u8).add(std::mem::size_of::<Self>()) }
+        // SAFETY: a string's bytes follow its header in the same allocation (new_string_in).
+        unsafe { std::ptr::from_ref::<Self>(self).cast::<u8>().add(std::mem::size_of::<Self>()) }
     }
     #[inline(always)]
     pub(crate) fn as_bytes(&self) -> &[u8] {
+        // SAFETY: new_string_in allocated and filled `len` bytes after the header.
         unsafe { std::slice::from_raw_parts(self.as_c_ptr(), self.len) }
     }
     #[inline(always)]
     pub(crate) fn as_str(&self) -> &str {
+        // SAFETY: strings are built only from valid UTF-8 (new_string_in's contract).
         unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
     }
     #[inline(always)]
@@ -110,8 +114,9 @@ pub(crate) fn string_alloc_size(len: usize) -> usize {
 // guarantees the bytes are valid UTF-8.
 pub(crate) fn new_string_in(pool: *mut crate::pool::Pool, len: usize, fill: impl FnOnce(&mut [u8])) -> *mut u8 {
     let p = crate::pool::alloc_in(pool, string_alloc_size(len));
+    // SAFETY: `p` is a fresh block of string_alloc_size(len) bytes; the payload follows the header.
     unsafe {
-        (p as *mut RtString).write(RtString {
+        p.cast::<RtString>().write(RtString {
             gc: crate::gc::GcHeader::new(crate::gc::GcKind::Str), len, hash: Cell::new(0),
         });
         let data = p.add(std::mem::size_of::<RtString>());
@@ -119,7 +124,7 @@ pub(crate) fn new_string_in(pool: *mut crate::pool::Pool, len: usize, fill: impl
         fill(bytes);
         *data.add(len) = 0;
         if len <= EAGER_HASH_LEN {
-            (*(p as *mut RtString)).hash.set(fx_str_hash_bytes(bytes));
+            (*p.cast::<RtString>()).hash.set(fx_str_hash_bytes(bytes));
         }
     }
     p
@@ -135,8 +140,15 @@ pub struct RtBytes {
     pub data: Box<[u8]>,
 }
 
+/// The byte buffer `v` points at. Panics if `v` is not a bytes value.
+///
+/// # Safety
+/// `v`'s object must be live for all of `'a` (\[live\] in `crate::vm`). The
+/// lifetime is unbounded and the reference exclusive: the caller must not
+/// let it overlap any other reference to the same object (\[excl\]).
 pub(crate) unsafe fn bytes_ref<'a>(v: Value) -> &'a mut RtBytes {
-    unsafe { &mut *(v.as_bytes_ptr().unwrap() as *mut RtBytes) }
+    // SAFETY: a bytes value points at a live RtBytes, per this fn's contract.
+    unsafe { &mut *v.as_bytes_ptr().unwrap().cast::<RtBytes>() }
 }
 
 // Heap cell for a local captured by a closure: the local's register and
@@ -156,7 +168,13 @@ pub struct GcBigInt {
     pub n: i64,
 }
 
+/// The text of the string `v` points at. Panics if `v` is not a string.
+///
+/// # Safety
+/// `v`'s object must be live for all of `'a` (\[live\] in `crate::vm`).
+/// Strings are immutable, so shared references to one never conflict.
 pub(crate) unsafe fn string_ref<'a>(v: Value) -> &'a str {
+    // SAFETY: a string value points at a live RtString, per this fn's contract.
     unsafe { (*(v.as_string().unwrap() as *const RtString)).as_str() }
 }
 
@@ -186,6 +204,7 @@ impl PartialEq for TableKey {
         match (self, other) {
             (TableKey::Int(a), TableKey::Int(b))   => a == b,
             (TableKey::Str(a), TableKey::Str(b))   =>
+                // SAFETY: string keys point at live interned strings [live].
                 a == b || unsafe { (*a as *const RtString).as_ref().unwrap().as_str()
                     == (*b as *const RtString).as_ref().unwrap().as_str() },
             (TableKey::Bool(a), TableKey::Bool(b)) => a == b,
@@ -201,8 +220,9 @@ impl std::hash::Hash for TableKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
             TableKey::Int(n)  => { state.write_u8(0); state.write_i64(*n); }
+            // SAFETY: string keys point at live interned strings [live].
             TableKey::Str(p)  => { state.write_u8(1); state.write_u64(unsafe { (*(*p as *const RtString)).hash() }); }
-            TableKey::Bool(b) => { state.write_u8(2); state.write_u8(*b as u8); }
+            TableKey::Bool(b) => { state.write_u8(2); state.write_u8(u8::from(*b)); }
             TableKey::Ptr(p)  => { state.write_u8(3); state.write_u64(*p); }
         }
     }
@@ -231,8 +251,9 @@ impl TableKey {
 // The integer an integral float key stands for (t[1.0] is t[1]); None for
 // fractional, infinite, NaN or out-of-i64-range floats.
 #[inline]
+#[expect(clippy::cast_possible_truncation, reason = "float-to-int conversions run only on values already checked to be in i64 range")]
 pub(crate) fn float_key_int(f: f64) -> Option<i64> {
-    if f.fract() == 0.0 && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+    if f.fract() == 0.0 && (-9223372036854775808.0..9223372036854775808.0).contains(&f) {
         Some(f as i64)
     } else {
         None
@@ -269,7 +290,7 @@ impl SlotBuf {
     }
 
     fn with_cap(pool: *mut crate::pool::Pool, cap: usize) -> Self {
-        let ptr = crate::pool::alloc_in(pool, cap * std::mem::size_of::<Slot>()) as *mut Slot;
+        let ptr = crate::pool::alloc_in(pool, cap * std::mem::size_of::<Slot>()).cast::<Slot>();
         Self::init(ptr, cap);
         SlotBuf { ptr, cap, pool, inline: false }
     }
@@ -277,6 +298,7 @@ impl SlotBuf {
     #[inline(always)]
     fn init(ptr: *mut Slot, cap: usize) {
         for i in 0..cap {
+            // SAFETY: `ptr` is valid for `cap` slots (with_cap allocated them; inline_at's contract).
             unsafe { ptr.add(i).write((0u64, TableKey::Bool(false), Value::nil())); }
         }
     }
@@ -285,18 +307,25 @@ impl SlotBuf {
 impl std::ops::Deref for SlotBuf {
     type Target = [Slot];
     #[inline(always)]
-    fn deref(&self) -> &[Slot] { unsafe { std::slice::from_raw_parts(self.ptr, self.cap) } }
+    fn deref(&self) -> &[Slot] {
+        // SAFETY: `ptr` holds `cap` initialized slots (init), owned by this buffer.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.cap) }
+    }
 }
 
 impl std::ops::DerefMut for SlotBuf {
     #[inline(always)]
-    fn deref_mut(&mut self) -> &mut [Slot] { unsafe { std::slice::from_raw_parts_mut(self.ptr, self.cap) } }
+    fn deref_mut(&mut self) -> &mut [Slot] {
+        // SAFETY: `ptr` holds `cap` initialized slots (init), owned by this buffer.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.cap) }
+    }
 }
 
 impl Drop for SlotBuf {
     fn drop(&mut self) {
         if self.cap > 0 && !self.inline {
-            unsafe { crate::pool::free_in(self.pool, self.ptr as *mut u8, self.cap * std::mem::size_of::<Slot>()); }
+            // SAFETY: a non-inline buffer was allocated by with_cap with this pool and size.
+            unsafe { crate::pool::free_in(self.pool, self.ptr.cast::<u8>(), self.cap * std::mem::size_of::<Slot>()); }
         }
     }
 }
@@ -317,6 +346,9 @@ impl KeyMap {
 
     // A map over `cap` (a power of two) slots at `ptr`, owned by the
     // enclosing allocation: never freed by the map itself.
+    /// # Safety
+    /// `ptr` must be valid for writes of `cap` slots, suitably aligned, and
+    /// outlive the returned map.
     #[inline(always)]
     pub(crate) unsafe fn inline_at(pool: *mut crate::pool::Pool, ptr: *mut Slot, cap: usize) -> Self {
         SlotBuf::init(ptr, cap);
@@ -343,20 +375,23 @@ impl KeyMap {
     pub(crate) fn key_hash(k: &TableKey) -> u64 {
         let mix = Self::mix;
         match k {
-            TableKey::Int(n)  => mix(*n as u64),
+            TableKey::Int(n)  => mix((*n).cast_unsigned()),
+            // SAFETY: string keys point at live interned strings [live].
             TableKey::Str(p)  => mix(unsafe { (*(*p as *const RtString)).hash() }),
-            TableKey::Bool(b) => mix(*b as u64),
+            TableKey::Bool(b) => mix(u64::from(*b)),
             TableKey::Ptr(p)  => mix(*p),
         }
     }
 
     #[inline(always)]
+    #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub fn get(&self, k: &TableKey) -> Option<&Value> {
         if self.slots.is_empty() { return None; }
         let mask = self.slots.len() - 1;
         let h = Self::key_hash(k);
         let mut i = (h as usize >> 2) & mask;
         loop {
+            // SAFETY: the index is masked to the capacity (cap - 1), or a hint checked against it.
             let (tag, sk, v) = unsafe { self.slots.get_unchecked(i) };
             if *tag == 0 { return None; }
             if *tag == h && sk == k { return Some(v); }
@@ -365,6 +400,7 @@ impl KeyMap {
     }
 
     #[inline(always)]
+    #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub fn get_mut(&mut self, k: &TableKey) -> Option<&mut Value> {
         if self.slots.is_empty() { return None; }
         let mask = self.slots.len() - 1;
@@ -372,6 +408,7 @@ impl KeyMap {
         let mut i = (h as usize >> 2) & mask;
         let base = self.slots.as_mut_ptr();
         loop {
+            // SAFETY: the index is masked to the capacity (cap - 1).
             let (tag, sk, v) = unsafe { &mut *base.add(i) };
             if *tag == 0 { return None; }
             if *tag == h && sk == k { return Some(v); }
@@ -393,6 +430,7 @@ impl KeyMap {
 
     #[inline(always)]
     pub(crate) fn get_str_at_hint(&self, k: *mut u8, hint: &Cell<u32>) -> Option<Value> {
+        // SAFETY: the index is masked to the capacity (cap - 1), or a hint checked against it.
         self.str_at_hint(k, hint).map(|i| unsafe { self.slots.get_unchecked(i).2 })
     }
 
@@ -400,6 +438,7 @@ impl KeyMap {
     #[inline(always)]
     pub(crate) fn get_str_at_hint_mut(&mut self, k: *mut u8, hint: &Cell<u32>) -> Option<&mut Value> {
         let i = self.str_at_hint(k, hint)?;
+        // SAFETY: the index is masked to the capacity (cap - 1), or a hint checked against it.
         Some(unsafe { &mut self.slots.get_unchecked_mut(i).2 })
     }
 
@@ -407,19 +446,24 @@ impl KeyMap {
     // hit last time (same key pointer), else probe and remember the slot.
     // Hints are only ever hints — a stale one just costs the full probe.
     #[inline(always)]
+    #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub fn get_str_hinted(&self, k: *mut u8, hint: &Cell<u32>) -> Option<Value> {
         if let Some(v) = self.get_str_at_hint(k, hint) { return Some(v); }
         let idx = self.probe_slot(&TableKey::Str(k))?;
+        // SAFETY: the index is masked to the capacity (cap - 1), or a hint checked against it.
         let s = unsafe { self.slots.get_unchecked(idx) };
         if s.0 > 1 { hint.set(idx as u32); Some(s.2) } else { None }
     }
 
     #[inline(always)]
+    #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub fn get_str_hinted_mut(&mut self, k: *mut u8, hint: &Cell<u32>) -> Option<&mut Value> {
         if let Some(i) = self.str_at_hint(k, hint) {
+            // SAFETY: the index is masked to the capacity (cap - 1), or a hint checked against it.
             return Some(unsafe { &mut self.slots.get_unchecked_mut(i).2 });
         }
         let idx = self.probe_slot(&TableKey::Str(k))?;
+        // SAFETY: the index is masked to the capacity (cap - 1), or a hint checked against it.
         let s = unsafe { self.slots.get_unchecked_mut(idx) };
         if s.0 > 1 { hint.set(idx as u32); Some(&mut s.2) } else { None }
     }
@@ -429,12 +473,14 @@ impl KeyMap {
     // miss. next() uses it to resume iteration without rescanning the whole
     // map; stopping at the tombstone is what lets a traversal continue past
     // a field cleared under it.
+    #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub(crate) fn probe_slot(&self, k: &TableKey) -> Option<usize> {
         if self.slots.is_empty() { return None; }
         let mask = self.slots.len() - 1;
         let h = Self::key_hash(k);
         let mut i = (h as usize >> 2) & mask;
         loop {
+            // SAFETY: the index is masked to the capacity (cap - 1), or a hint checked against it.
             let (tag, sk, _) = unsafe { self.slots.get_unchecked(i) };
             if *tag == 0 || (*tag == h && sk == k) { return Some(i); }
             // A tombstone keeps its dead key. Compare by identity only: a
@@ -453,6 +499,7 @@ impl KeyMap {
         }
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub(crate) fn grow(&mut self) {
         let cap = (self.slots.len() * 2).max(8);
         let fresh = SlotBuf::with_cap(self.slots.pool, cap);
@@ -470,6 +517,7 @@ impl KeyMap {
     }
 
     // Inserts or overwrites; returns the key's slot index.
+    #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub fn insert(&mut self, k: TableKey, v: Value) -> usize {
         if self.slots.is_empty() { self.grow(); }
         let h = Self::key_hash(&k);
@@ -478,6 +526,7 @@ impl KeyMap {
             let mut i = (h as usize >> 2) & mask;
             let mut tomb = usize::MAX;
             loop {
+                // SAFETY: the index is masked to the capacity (cap - 1), or a hint checked against it.
                 let slot = unsafe { self.slots.get_unchecked_mut(i) };
                 if slot.0 == 0 {
                     // Only a new key that takes an empty slot may grow (and
@@ -507,6 +556,7 @@ impl KeyMap {
     // hint: overwrite the hinted slot when it holds the key, else one
     // insert probe (which also finds an existing key) and remember its slot.
     #[inline(always)]
+    #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub(crate) fn set_str_hinted(&mut self, k: *mut u8, v: Value, hint: &Cell<u32>) {
         if self.set_str_at_hint(k, v, hint) { return; }
         let at = self.insert(TableKey::Str(k), v);
@@ -516,19 +566,22 @@ impl KeyMap {
     // set_str_hinted's no-probe half: true when the store landed in the
     // hinted slot.
     #[inline(always)]
+    #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub(crate) fn set_str_at_hint(&mut self, k: *mut u8, v: Value, hint: &Cell<u32>) -> bool {
         let i = hint.get() as usize;
         let cap = self.slots.len();
         if i < cap {
             let fits = (self.used + 1) * 4 < cap * 3;
+            // SAFETY: the index is masked to the capacity (cap - 1), or a hint checked against it.
             let slot = unsafe { self.slots.get_unchecked_mut(i) };
             if slot.0 > 1 {
-                if let TableKey::Str(p) = slot.1 { if p == k { slot.2 = v; return true; } }
+                if let TableKey::Str(p) = slot.1 && p == k { slot.2 = v; return true; }
             } else if slot.0 == 0 && fits {
                 // A fresh table filled like the last one this instruction
                 // saw: an empty hinted slot that is the key's home slot
                 // means the key is absent and lands right there. (Only with
                 // the key's hash cached: computing it is a call.)
+                // SAFETY: string keys point at live interned strings [live].
                 let Some(sh) = (unsafe { &*(k as *const RtString) }).cached_hash() else { return false };
                 let h = Self::mix(sh);
                 if (h as usize >> 2) & (cap - 1) == i {
@@ -542,12 +595,14 @@ impl KeyMap {
         false
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "slot indices and hints are masked to the table capacity, which fits in u32")]
     pub fn remove(&mut self, k: &TableKey) {
         if self.slots.is_empty() { return; }
         let mask = self.slots.len() - 1;
         let h = Self::key_hash(k);
         let mut i = (h as usize >> 2) & mask;
         loop {
+            // SAFETY: the index is masked to the capacity (cap - 1), or a hint checked against it.
             let slot = unsafe { self.slots.get_unchecked_mut(i) };
             if slot.0 == 0 { return; }
             if slot.0 == h && slot.1 == *k {
@@ -582,6 +637,7 @@ impl Table {
         Table { gc: crate::gc::GcHeader::new(crate::gc::GcKind::Table), array: Vec::new(), hash: KeyMap::new_in(pool), metatable: None }
     }
     #[inline(always)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "indices are range-checked (or clamped) before each conversion")]
     pub fn raw_get(&self, key: Value) -> Value {
         if key.is_int() {
             let i = key.as_int().unwrap();
@@ -596,14 +652,13 @@ impl Table {
         }
         // An integral float is the same key as the integer (t[1.0] is t[1]),
         // array part included.
-        if key.is_float() {
-            if let Some(i) = float_key_int(key.as_float().unwrap()) {
+        if key.is_float()
+            && let Some(i) = float_key_int(key.as_float().unwrap()) {
                 if i >= 1 && (i as usize) <= self.array.len() {
                     return self.array[(i - 1) as usize];
                 }
                 return self.hash.get(&TableKey::Int(i)).copied().unwrap_or(Value::nil());
             }
-        }
         if let Some(k) = TableKey::from_value(key) {
             return self.hash.get(&k).copied().unwrap_or(Value::nil());
         }
@@ -614,6 +669,7 @@ impl Table {
     // are tiny, so a linear scan beats fabricating a key.
     pub fn get_str(&self, name: &str) -> Option<Value> {
         self.hash.iter().find_map(|(k, v)| match k {
+            // SAFETY: string keys point at live interned strings [live].
             TableKey::Str(p) if unsafe { (*(*p as *const RtString)).as_str() == name } => Some(*v),
             _ => None,
         })
@@ -640,11 +696,9 @@ impl Table {
         if key.is_int() && self.set_array(key.as_int().unwrap(), val) { return true; }
         // Integral float keys store as the integer key (array part too;
         // from_value maps the rest to TableKey::Int as well).
-        if key.is_float() {
-            if let Some(i) = float_key_int(key.as_float().unwrap()) {
-                if self.set_array(i, val) { return true; }
-            }
-        }
+        if key.is_float()
+            && let Some(i) = float_key_int(key.as_float().unwrap())
+                && self.set_array(i, val) { return true; }
         let Some(k) = TableKey::from_value(key) else { return false };
         if val.is_nil() { self.hash.remove(&k); } else { self.hash.insert(k, val); }
         true
@@ -653,6 +707,7 @@ impl Table {
     // Stores into the array part when `i` is in it or appends to it; false
     // when the key belongs in the hash part.
     #[inline(always)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "indices are range-checked (or clamped) before each conversion")]
     fn set_array(&mut self, i: i64, val: Value) -> bool {
         if i >= 1 && i <= (self.array.len() + 1) as i64 {
             // The key may already live in the hash part (inserted before
@@ -687,20 +742,29 @@ impl Table {
         false
     }
 
+    #[expect(clippy::cast_possible_wrap, reason = "lengths and positions are bounded by MAX_ALLOC_LEN, so they fit in i64")]
     pub fn length(&self) -> i64 {
         if self.array.is_empty() { return 0; }
         let mut lo = 0usize;
         let mut hi = self.array.len();
         while lo < hi {
-            let mid = (lo + hi + 1) / 2;
+            let mid = (lo + hi).div_ceil(2);
             if self.array[mid - 1].is_nil() { hi = mid - 1; } else { lo = mid; }
         }
         lo as i64
     }
 }
 
+/// The table `v` points at. Panics if `v` is not a table.
+///
+/// # Safety
+/// `v`'s object must be live for all of `'a` (\[live\] in `crate::vm`). The
+/// lifetime is unbounded and the reference exclusive: the caller must not
+/// let it overlap any other reference to the same table (\[excl\]), which
+/// includes not holding it across a call that may read or write the table.
 pub(crate) unsafe fn table_ref<'a>(v: Value) -> &'a mut Table {
-    unsafe { &mut *(v.as_table().unwrap() as *mut Table) }
+    // SAFETY: a table value points at a live Table, per this fn's contract.
+    unsafe { &mut *v.as_table().unwrap().cast::<Table>() }
 }
 
 // A script closure: header, then `nupvals` upvalue slots inline in the
@@ -715,10 +779,12 @@ pub struct LuaClosure {
 impl LuaClosure {
     #[inline(always)]
     pub fn upvals_ptr(&self) -> *mut Value {
-        unsafe { (self as *const Self as *mut u8).add(std::mem::size_of::<Self>()) as *mut Value }
+        // SAFETY: a closure's upvalue slots follow it in the same allocation (closure_alloc_size).
+        unsafe { (std::ptr::from_ref::<Self>(self) as *mut u8).add(std::mem::size_of::<Self>()).cast::<Value>() }
     }
     #[inline(always)]
     pub fn upvals(&self) -> &[Value] {
+        // SAFETY: new_closure initialized `nupvals` slots after the header.
         unsafe { std::slice::from_raw_parts(self.upvals_ptr(), self.nupvals) }
     }
 }

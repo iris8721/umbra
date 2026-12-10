@@ -1,6 +1,6 @@
-// The safe Rust embedding API: an owned VM (`Umbra`), the view of it a host
-// function gets (`Context`), and owned values crossing the boundary
-// (`ScriptValue`, with `Handle`s rooting GC objects).
+//! The safe Rust embedding API: an owned VM (`Umbra`), the view of it a host
+//! function gets (`Context`), and owned values crossing the boundary
+//! (`ScriptValue`, with `Handle`s rooting GC objects).
 
 use std::cell::RefCell;
 use std::fmt;
@@ -158,6 +158,7 @@ fn to_script(vm: &Vm, v: Value) -> ScriptValue {
     if let Some(b) = v.as_bool() { return ScriptValue::Bool(b); }
     if let Some(n) = v.as_int() { return ScriptValue::Int(n); }
     if let Some(f) = v.as_float() { return ScriptValue::Float(f); }
+    // SAFETY: `v` is a string [live].
     if v.is_string() { return ScriptValue::Str(unsafe { string_ref(v) }.to_owned()); }
     let h = Handle::new(vm, v);
     if v.is_table() { ScriptValue::Table(h) }
@@ -220,7 +221,7 @@ fn load(vm: &mut Vm, src: &str, chunk_name: &str) -> Result<Handle, Error> {
     let proto = compile_chunk(src, Some(chunk_name.to_owned()))?;
     let boxed = Box::new(proto);
     // Owned by the VM for its lifetime: the function value points into it.
-    let f = Value::userdata(&*boxed as *const Proto as *mut u8);
+    let f = Value::userdata(std::ptr::from_ref::<Proto>(&*boxed) as *mut u8);
     vm.owned_protos.push(boxed);
     Ok(Handle::new(vm, f))
 }
@@ -285,6 +286,7 @@ macro_rules! vm_methods {
         }
 
         /// The global named `name` (`Nil` if unset).
+        #[must_use]
         pub fn get_global(&mut self, name: &str) -> ScriptValue {
             let vm = self.vm();
             let v = vm.get_global(name);
@@ -300,6 +302,7 @@ macro_rules! vm_methods {
         }
 
         /// A new empty table.
+        #[must_use]
         pub fn new_table(&mut self) -> Handle {
             let vm = self.vm();
             let t = vm.new_table();
@@ -311,6 +314,7 @@ macro_rules! vm_methods {
             let vm = self.vm();
             let t = table_of(vm, table)?;
             let k = from_script(vm, &key.into())?;
+            // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
             let v = unsafe { table_ref(t) }.raw_get(k);
             Ok(to_script(vm, v))
         }
@@ -322,6 +326,7 @@ macro_rules! vm_methods {
             let t = table_of(vm, table)?;
             let k = from_script(vm, &key.into())?;
             let v = from_script(vm, &value.into())?;
+            // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
             if unsafe { table_ref(t) }.try_set(k, v, &mut vm.gc) {
                 Ok(())
             } else {
@@ -348,6 +353,7 @@ macro_rules! vm_methods {
         }
 
         /// Number of live garbage-collected objects.
+        #[must_use]
         pub fn gc_count(&mut self) -> usize {
             self.vm().gc.live_count()
         }
@@ -378,6 +384,7 @@ pub struct Umbra {
 impl Umbra {
     /// A new instance with the standard library loaded; `print` and
     /// `io.write` go to stdout.
+    #[must_use]
     pub fn new() -> Self {
         Umbra { vm: Vm::new() }
     }
@@ -385,6 +392,7 @@ impl Umbra {
     /// A new instance whose `print` and `io.write` output goes to `hook`,
     /// one call per `print` line or `io.write` call, without a trailing
     /// newline.
+    #[must_use]
     pub fn with_print(hook: impl FnMut(&str) + 'static) -> Self {
         Umbra { vm: Vm::new_inner(Some(Box::new(hook))) }
     }
@@ -418,6 +426,7 @@ impl Umbra {
 
     /// True once an internal error ([`Error::Internal`]) has made the
     /// instance refuse further work.
+    #[must_use]
     pub fn is_poisoned(&self) -> bool {
         self.vm.poisoned
     }

@@ -1,0 +1,23 @@
+@ A nested function that declares its own `i` must not disturb the outer
+@ `i`; one that captures the outer binding still shares it.
+var i = 1
+var shadow = fn(i) { i += 100; return i }
+var local_shadow = fn() { var i = 50; i += 1; return i }
+print(shadow(5), local_shadow(), i)
+var x = 1
+var y = 0
+for k = 1, 3 { var x = k * 10; y += x }
+var get_x = fn() { return x }
+x = 7
+print(y, get_x())
+var outer = 0
+var mk = fn() {
+    var inner = fn() { outer += 1; return outer }
+    return inner
+}
+mk()()
+mk()()
+print(outer)
+for j = 1, 2 { var j2 = j; var f = fn() { var j = 0; return j + j2 }; print(f()) }
+repeat { var r = 3; var g = fn() { return r } } until g() == 3
+print("done")

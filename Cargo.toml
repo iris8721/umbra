@@ -2,6 +2,13 @@
 name = "umbra"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "A small, fast scripting language for embedding in games, with a C API and no runtime dependencies"
+license = "MIT"
+repository = "https://github.com/iris8721/umbra"
+readme = "README.md"
+keywords = ["scripting", "language", "interpreter", "embedded", "gamedev"]
+categories = ["compilers", "game-development", "embedded"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -16,3 +23,19 @@ harness = false
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+cast_lossless = "warn"
+ptr_as_ptr = "warn"
+ref_as_ptr = "warn"
+format_push_string = "warn"
+manual_let_else = "warn"
+redundant_closure_for_method_calls = "warn"
+uninlined_format_args = "warn"

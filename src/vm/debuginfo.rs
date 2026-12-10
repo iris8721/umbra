@@ -1,3 +1,5 @@
+//! Variable naming for error messages, and tracebacks.
+
 use super::*;
 
 // How a value got its name, for `attempt to ... (kind 'name')` suffixes and
@@ -12,6 +14,7 @@ pub(crate) fn chunk_name(proto: &Proto) -> String {
 // The last instruction before `pc` that writes `reg` — Lua's findsetreg.
 // A write sitting between a forward jump and its target is conditional, so
 // it doesn't count; backward jumps only bound the scan.
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "operands decode from compiler-validated bytecode: counts fit in u8 and jumps stay in the code")]
 pub(crate) fn find_set_reg(proto: &Proto, pc: usize, reg: usize) -> Option<usize> {
     let mut set = None;
     let mut jmptarget = 0usize;
@@ -70,11 +73,10 @@ pub(crate) fn reg_name(proto: &Proto, pc: usize, reg: usize) -> Option<(&'static
         Op::LoadK => Some(("constant", const_str(ibx(instr)).unwrap_or("?").to_owned())),
         Op::GetTable => {
             let k = ic(instr);
-            if is_rk(k) {
-                if let Some(s) = const_str(rk_idx(k)) {
+            if is_rk(k)
+                && let Some(s) = const_str(rk_idx(k)) {
                     return Some(("field", s.to_owned()));
                 }
-            }
             reg_name(proto, set, ib(instr))
         }
         _ => None,
@@ -152,6 +154,7 @@ pub(crate) fn build_traceback(frames: &[Frame]) -> String {
             if i == skip.end - 1 { out.push(format!("\t...\t(skipping {} levels)", skip.len())); }
             continue;
         }
+        // SAFETY: [proto] frames and callables point at live Protos.
         let proto = unsafe { &*f.proto };
         let line = proto.lines.get(f.pc.saturating_sub(1)).copied().unwrap_or(0);
         let src = chunk_name(proto);
@@ -164,6 +167,7 @@ pub(crate) fn build_traceback(frames: &[Frame]) -> String {
         // the caller's call site doesn't name it.
         let named = if i == 0 || f.fresh { None } else {
             let caller = &frames[i - 1];
+            // SAFETY: [proto] frames and callables point at live Protos.
             let cproto = unsafe { &*caller.proto };
             call_site_name(cproto, caller.pc.saturating_sub(1))
         };
@@ -190,8 +194,9 @@ impl Vm {
         match &e {
             VmError::RuntimeError(msg) => {
                 self.last_traceback = Some(build_traceback(&self.frames));
-                if !has_position_prefix(msg) {
-                    if let Some(frame) = self.frames.last() {
+                if !has_position_prefix(msg)
+                    && let Some(frame) = self.frames.last() {
+                        // SAFETY: [proto] frames and callables point at live Protos.
                         let proto = unsafe { &*frame.proto };
                         let pc = frame.pc.saturating_sub(1);
                         if let Some(&line) = proto.lines.get(pc) {
@@ -199,7 +204,6 @@ impl Vm {
                                 format!("{}:{}: {}", chunk_name(proto), line, msg));
                         }
                     }
-                }
             }
             // Thrown values keep their identity (no position prefix), but the
             // traceback is still captured for debug.traceback.

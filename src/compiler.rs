@@ -1,3 +1,6 @@
+//! Single-pass compiler from the AST to register bytecode, one `FnComp` per
+//! function being compiled; decides which locals are captured (and boxed).
+
 use crate::ast::*;
 use crate::chunk::{Const, Op, Proto, RK_BIT, enc_abc, enc_abx, enc_asbx, iop, isbx};
 const BIAS: i32 = crate::chunk::BIAS;
@@ -32,139 +35,199 @@ fn err(msg: impl Into<String>, line: u32) -> CompileError {
     CompileError { msg: msg.into(), line }
 }
 
-// Collects every identifier name referenced anywhere inside a nested
-// function (at any depth) within this body — an over-approximation of
-// "names this function's closures might capture as upvalues": it isn't
-// scope-precise (a same-named local declared fresh inside a nested closure
-// still gets counted), but over-boxing a name that's never actually
-// captured only costs an extra indirection, never correctness. Boxing
-// itself is a separate decision, made where each Local is declared.
+// A local binding, identified by the address of its name in the AST. The
+// AST outlives compilation and is never moved during it, so the address is
+// a stable, unique id for each declaration site (parameter, `local`/`let`
+// name, loop variable, local function).
+type Binding = *const String;
+
+// The bindings some nested function captures as an upvalue. Only these get
+// boxed in a heap cell; every other local lives directly in its register.
+type Captures = std::collections::HashSet<Binding>;
+
+// Resolves every identifier to its binding by walking the AST with the same
+// scoping rules the compiler uses (see the `locals.push` sites in FnComp),
+// and records the bindings that are referenced from a function other than
+// the one declaring them. Under-boxing would miscompile a capture, so the
+// walk must declare names exactly where the compiler does: values before
+// the names of a `local`, a local function's name before its body, loop
+// variables after their range/iterator expressions, and a `repeat` body's
+// locals still visible in its `until` condition.
 //
-// The scan recurses at the same points compile_expr/compile_stmt do, so it
-// shares their depth budget: past MAX_DEPTH it stops early and sets
-// `overflow`, which collect_captured_names turns into a compile error —
-// silently dropping names here would under-box and miscompile captures.
-fn collect_captured_names(body: &FuncBody) -> CResult<std::collections::HashSet<String>> {
-    let mut out = std::collections::HashSet::new();
-    let mut overflow = false;
-    scan_block(&body.body, false, 0, &mut out, &mut overflow);
-    if overflow {
-        return Err(err("chunk too deeply nested", body.line));
+// The walk recurses at the same points compile_expr/compile_stmt do, so it
+// shares their depth budget: past MAX_DEPTH it stops early and reports an
+// error rather than silently dropping captures.
+struct CaptureScan<'a> {
+    // Visible locals of each enclosing function, innermost function last.
+    funcs: Vec<Vec<&'a String>>,
+    captured: Captures,
+    overflow: bool,
+}
+
+fn collect_captures(chunk: &FuncBody) -> CResult<Captures> {
+    let mut scan = CaptureScan { funcs: Vec::new(), captured: Captures::new(), overflow: false };
+    scan.func(chunk, 0);
+    if scan.overflow {
+        return Err(err("chunk too deeply nested", chunk.line));
     }
-    Ok(out)
+    Ok(scan.captured)
 }
 
-fn scan_block(block: &Block, in_closure: bool, depth: u32, out: &mut std::collections::HashSet<String>, overflow: &mut bool) {
-    if depth >= MAX_DEPTH { *overflow = true; return; }
-    for stmt in &block.stmts { scan_stmt(stmt, in_closure, depth + 1, out, overflow); }
-    if let Some(ret) = &block.ret {
-        for e in ret { scan_expr(e, in_closure, depth + 1, out, overflow); }
+impl<'a> CaptureScan<'a> {
+    fn locals(&mut self) -> &mut Vec<&'a String> {
+        self.funcs.last_mut().expect("scan runs inside a function")
     }
-}
 
-fn scan_funcbody(body: &FuncBody, depth: u32, out: &mut std::collections::HashSet<String>, overflow: &mut bool) {
-    scan_block(&body.body, true, depth, out, overflow);
-}
+    fn declare(&mut self, name: &'a String) { self.locals().push(name); }
 
-fn scan_stmt(stmt: &Stmt, in_closure: bool, depth: u32, out: &mut std::collections::HashSet<String>, overflow: &mut bool) {
-    if depth >= MAX_DEPTH { *overflow = true; return; }
-    match stmt {
-        Stmt::Assign { targets, values, .. } => {
-            for e in targets { scan_expr(e, in_closure, depth + 1, out, overflow); }
-            for e in values { scan_expr(e, in_closure, depth + 1, out, overflow); }
-        }
-        Stmt::CompoundAssign { target, value, .. } => {
-            scan_expr(target, in_closure, depth + 1, out, overflow);
-            scan_expr(value, in_closure, depth + 1, out, overflow);
-        }
-        Stmt::Local { values, .. } => for e in values { scan_expr(e, in_closure, depth + 1, out, overflow); },
-        Stmt::Destructure { value, .. } => scan_expr(value, in_closure, depth + 1, out, overflow),
-        Stmt::Do { body, .. } | Stmt::Switch { body, .. } => scan_block(body, in_closure, depth + 1, out, overflow),
-        Stmt::While { cond, body, .. } => { scan_expr(cond, in_closure, depth + 1, out, overflow); scan_block(body, in_closure, depth + 1, out, overflow); }
-        Stmt::RepeatUntil { body, cond, .. } => { scan_block(body, in_closure, depth + 1, out, overflow); scan_expr(cond, in_closure, depth + 1, out, overflow); }
-        Stmt::If { cond, then, elseifs, else_, .. } => {
-            scan_expr(cond, in_closure, depth + 1, out, overflow);
-            scan_block(then, in_closure, depth + 1, out, overflow);
-            for (c, b) in elseifs { scan_expr(c, in_closure, depth + 1, out, overflow); scan_block(b, in_closure, depth + 1, out, overflow); }
-            if let Some(b) = else_ { scan_block(b, in_closure, depth + 1, out, overflow); }
-        }
-        Stmt::ForNum { start, limit, step, body, .. } => {
-            scan_expr(start, in_closure, depth + 1, out, overflow);
-            scan_expr(limit, in_closure, depth + 1, out, overflow);
-            if let Some(s) = step { scan_expr(s, in_closure, depth + 1, out, overflow); }
-            scan_block(body, in_closure, depth + 1, out, overflow);
-        }
-        Stmt::ForIn { iters, body, .. } => {
-            for e in iters { scan_expr(e, in_closure, depth + 1, out, overflow); }
-            scan_block(body, in_closure, depth + 1, out, overflow);
-        }
-        Stmt::FuncDef { body, .. } => scan_funcbody(body, depth + 1, out, overflow),
-        Stmt::LocalFunc { body, .. } => scan_funcbody(body, depth + 1, out, overflow),
-        Stmt::Call(c) => scan_call(c, in_closure, depth + 1, out, overflow),
-        Stmt::MethodCall(m) => scan_methodcall(m, in_closure, depth + 1, out, overflow),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto(_, _) | Stmt::Label(_, _) => {}
-    }
-}
-
-fn scan_call(c: &CallExpr, in_closure: bool, depth: u32, out: &mut std::collections::HashSet<String>, overflow: &mut bool) {
-    scan_expr(&c.callee, in_closure, depth, out, overflow);
-    scan_args(&c.args, in_closure, depth, out, overflow);
-}
-
-fn scan_methodcall(m: &MethodCallExpr, in_closure: bool, depth: u32, out: &mut std::collections::HashSet<String>, overflow: &mut bool) {
-    scan_expr(&m.receiver, in_closure, depth, out, overflow);
-    scan_args(&m.args, in_closure, depth, out, overflow);
-}
-
-fn scan_args(args: &Args, in_closure: bool, depth: u32, out: &mut std::collections::HashSet<String>, overflow: &mut bool) {
-    match args {
-        Args::Exprs(exprs) => for e in exprs { scan_expr(e, in_closure, depth, out, overflow); },
-        Args::String(_) => {}
-    }
-}
-
-fn scan_expr(expr: &Expr, in_closure: bool, depth: u32, out: &mut std::collections::HashSet<String>, overflow: &mut bool) {
-    if depth >= MAX_DEPTH { *overflow = true; return; }
-    match expr {
-        Expr::Nil(_) | Expr::True(_) | Expr::False(_) | Expr::Int(_, _) | Expr::Float(_, _)
-        | Expr::String(_, _) | Expr::Vararg(_) => {}
-        Expr::Ident(id) => { if in_closure { out.insert(id.name.clone()); } }
-        Expr::Index { table, key, .. } => { scan_expr(table, in_closure, depth + 1, out, overflow); scan_expr(key, in_closure, depth + 1, out, overflow); }
-        Expr::Field { table, .. } => scan_expr(table, in_closure, depth + 1, out, overflow),
-        Expr::Unop { operand, .. } => scan_expr(operand, in_closure, depth + 1, out, overflow),
-        // Looped over the left spine: chains are flat in the source (see
-        // Compiler::compile_arith_chain).
-        Expr::Binop { .. } => {
-            let mut e = expr;
-            while let Expr::Binop { lhs, rhs, .. } = e {
-                scan_expr(rhs, in_closure, depth + 1, out, overflow);
-                e = lhs;
+    fn use_name(&mut self, name: &str) {
+        let innermost = self.funcs.len() - 1;
+        for (i, locals) in self.funcs.iter().enumerate().rev() {
+            if let Some(&b) = locals.iter().rev().find(|b| b.as_str() == name) {
+                if i != innermost { self.captured.insert(std::ptr::from_ref(b)); }
+                return;
             }
-            scan_expr(e, in_closure, depth + 1, out, overflow);
         }
-        Expr::Paren(e) => scan_expr(e, in_closure, depth + 1, out, overflow),
-        Expr::Concat { parts, .. } | Expr::Interp { parts, .. } => for e in parts { scan_expr(e, in_closure, depth + 1, out, overflow); },
-        Expr::Call(c) => scan_call(c, in_closure, depth + 1, out, overflow),
-        Expr::MethodCall(m) => scan_methodcall(m, in_closure, depth + 1, out, overflow),
-        Expr::Function(body) => scan_funcbody(body, depth + 1, out, overflow),
-        Expr::Table(tc) => for f in &tc.fields {
-            match f {
-                TableField::Indexed { key, val } => { scan_expr(key, in_closure, depth + 1, out, overflow); scan_expr(val, in_closure, depth + 1, out, overflow); }
-                TableField::Named { val, .. } => scan_expr(val, in_closure, depth + 1, out, overflow),
-                TableField::Positional(e) => scan_expr(e, in_closure, depth + 1, out, overflow),
+    }
+
+    fn func(&mut self, body: &'a FuncBody, depth: u32) {
+        self.funcs.push(body.params.iter().collect());
+        self.block(&body.body, depth);
+        self.funcs.pop();
+    }
+
+    fn block(&mut self, block: &'a Block, depth: u32) {
+        let top = self.locals().len();
+        self.block_body(block, depth);
+        self.locals().truncate(top);
+    }
+
+    // A block's statements and return without its own scope (the caller
+    // owns it: see RepeatUntil).
+    fn block_body(&mut self, block: &'a Block, depth: u32) {
+        if depth >= MAX_DEPTH { self.overflow = true; return; }
+        for stmt in &block.stmts { self.stmt(stmt, depth + 1); }
+        if let Some(ret) = &block.ret {
+            for e in ret { self.expr(e, depth + 1); }
+        }
+    }
+
+    fn stmt(&mut self, stmt: &'a Stmt, depth: u32) {
+        if depth >= MAX_DEPTH { self.overflow = true; return; }
+        let d = depth + 1;
+        match stmt {
+            Stmt::Assign { targets, values, .. } => {
+                for e in targets { self.expr(e, d); }
+                for e in values { self.expr(e, d); }
             }
-        },
-        Expr::Ternary { cond, then, else_, .. } => {
-            scan_expr(cond, in_closure, depth + 1, out, overflow);
-            scan_expr(then, in_closure, depth + 1, out, overflow);
-            scan_expr(else_, in_closure, depth + 1, out, overflow);
+            Stmt::CompoundAssign { target, value, .. } => { self.expr(target, d); self.expr(value, d); }
+            Stmt::Local { names, values, .. } => {
+                for e in values { self.expr(e, d); }
+                for n in names { self.declare(n); }
+            }
+            Stmt::Destructure { fields, value, .. } => {
+                self.expr(value, d);
+                for n in fields { self.declare(n); }
+            }
+            Stmt::Do { body } | Stmt::Switch { body } => self.block(body, d),
+            Stmt::While { cond, body, .. } => { self.expr(cond, d); self.block(body, d); }
+            Stmt::RepeatUntil { body, cond, .. } => {
+                let top = self.locals().len();
+                self.block_body(body, d);
+                self.expr(cond, d);
+                self.locals().truncate(top);
+            }
+            Stmt::If { cond, then, elseifs, else_, .. } => {
+                self.expr(cond, d);
+                self.block(then, d);
+                for (c, b) in elseifs { self.expr(c, d); self.block(b, d); }
+                if let Some(b) = else_ { self.block(b, d); }
+            }
+            Stmt::ForNum { var, start, limit, step, body, .. } => {
+                self.expr(start, d);
+                self.expr(limit, d);
+                if let Some(s) = step { self.expr(s, d); }
+                let top = self.locals().len();
+                self.declare(var);
+                self.block(body, d);
+                self.locals().truncate(top);
+            }
+            Stmt::ForIn { vars, iters, body, .. } => {
+                for e in iters { self.expr(e, d); }
+                let top = self.locals().len();
+                for v in vars { self.declare(v); }
+                self.block(body, d);
+                self.locals().truncate(top);
+            }
+            Stmt::FuncDef { name, body, .. } => {
+                self.use_name(&name.parts[0]);
+                self.func(body, d);
+            }
+            Stmt::LocalFunc { name, body, .. } => {
+                self.declare(name);
+                self.func(body, d);
+            }
+            Stmt::Call(c) => self.call(c, d),
+            Stmt::MethodCall(m) => self.method_call(m, d),
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto(_, _) | Stmt::Label(_, _) => {}
         }
-        Expr::IncrDecr { target, .. } => scan_expr(target, in_closure, depth + 1, out, overflow),
+    }
+
+    fn call(&mut self, c: &'a CallExpr, depth: u32) {
+        self.expr(&c.callee, depth);
+        self.args(&c.args, depth);
+    }
+
+    fn method_call(&mut self, m: &'a MethodCallExpr, depth: u32) {
+        self.expr(&m.receiver, depth);
+        self.args(&m.args, depth);
+    }
+
+    fn args(&mut self, args: &'a Args, depth: u32) {
+        match args {
+            Args::Exprs(exprs) => for e in exprs { self.expr(e, depth); },
+            Args::String(_) => {}
+        }
+    }
+
+    fn expr(&mut self, expr: &'a Expr, depth: u32) {
+        if depth >= MAX_DEPTH { self.overflow = true; return; }
+        let d = depth + 1;
+        match expr {
+            Expr::Nil(_) | Expr::True(_) | Expr::False(_) | Expr::Int(_, _) | Expr::Float(_, _)
+            | Expr::String(_, _) | Expr::Vararg(_) => {}
+            Expr::Ident(id) => self.use_name(&id.name),
+            Expr::Index { table, key, .. } => { self.expr(table, d); self.expr(key, d); }
+            Expr::Field { table, .. } => self.expr(table, d),
+            Expr::Unop { operand, .. } => self.expr(operand, d),
+            // Looped over the left spine: chains are flat in the source (see
+            // FnComp::compile_arith_chain).
+            Expr::Binop { .. } => {
+                let mut e = expr;
+                while let Expr::Binop { lhs, rhs, .. } = e {
+                    self.expr(rhs, d);
+                    e = lhs;
+                }
+                self.expr(e, d);
+            }
+            Expr::Paren(e) => self.expr(e, d),
+            Expr::Concat { parts, .. } | Expr::Interp { parts, .. } => for e in parts { self.expr(e, d); },
+            Expr::Call(c) => self.call(c, d),
+            Expr::MethodCall(m) => self.method_call(m, d),
+            Expr::Function(body) => self.func(body, d),
+            Expr::Table(tc) => for f in &tc.fields {
+                match f {
+                    TableField::Indexed { key, val } => { self.expr(key, d); self.expr(val, d); }
+                    TableField::Named { val, .. } | TableField::Positional(val) => self.expr(val, d),
+                }
+            },
+            Expr::Ternary { cond, then, else_, .. } => { self.expr(cond, d); self.expr(then, d); self.expr(else_, d); }
+            Expr::IncrDecr { target, .. } => self.expr(target, d),
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 enum ExprKind {
     Nil,
     True,
@@ -174,21 +237,16 @@ enum ExprKind {
     K(usize),
     Reg(u8),
     Global(usize),
-    Indexed(u8, u8),
     Upval(u8),
 }
 
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 struct Expr2 {
     kind: ExprKind,
-    line: u32,
 }
 
 impl Expr2 {
-    fn reg(r: u8, line: u32) -> Self { Self { kind: ExprKind::Reg(r), line } }
-    #[allow(dead_code)]
-    fn k(i: usize, line: u32) -> Self { Self { kind: ExprKind::K(i), line } }
+    fn reg(r: u8) -> Self { Self { kind: ExprKind::Reg(r) } }
 }
 
 // An assignment target with its subexpressions already evaluated (see
@@ -304,17 +362,18 @@ struct FnComp {
     // compilation; guards the native stack against pathological nesting.
     depth: u32,
     is_vararg: bool,
-    // Names any nested closure in this function references — see
-    // collect_captured_names. Consulted when a local/param is declared to
-    // decide whether it needs boxing.
-    captured: std::collections::HashSet<String>,
+    // Bindings captured by some nested function (see CaptureScan), shared
+    // by every FnComp of the chunk. Consulted when a local/param is
+    // declared to decide whether it needs boxing.
+    captured: std::rc::Rc<Captures>,
     // Finished (name, reg, live-range) entries for Proto::locvars; a local
     // moves here when its scope pops it.
     locvars: Vec<crate::chunk::LocVar>,
 }
 
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "bytecode operands are range-checked (reserve, MAX_RK_CONSTS, jump and constant limits) before or right after encoding; an out-of-range function fails to compile")]
 impl FnComp {
-    fn new(source: Option<String>, outer: Option<*mut FnComp>, captured: std::collections::HashSet<String>, depth: u32, is_vararg: bool) -> Self {
+    fn new(source: Option<String>, outer: Option<*mut FnComp>, captured: std::rc::Rc<Captures>, depth: u32, is_vararg: bool) -> Self {
         let mut proto = Proto::new();
         proto.source = source;
         Self {
@@ -395,10 +454,14 @@ impl FnComp {
         self.locals.iter().rev().find(|l| l.name == name).map(|l| (l.reg, l.boxed))
     }
 
-    fn push_local(&mut self, name: String, mutable: bool) -> CResult<u8> {
-        let boxed = self.captured.contains(&name);
+    fn is_captured(&self, name: &String) -> bool {
+        self.captured.contains(&std::ptr::from_ref(name))
+    }
+
+    fn push_local(&mut self, name: &String, mutable: bool) -> CResult<u8> {
+        let boxed = self.is_captured(name);
         let r = self.alloc_reg()?;
-        self.locals.push(Local { name, reg: r, mutable, close: false, boxed, start_pc: self.pc() });
+        self.locals.push(Local { name: name.clone(), reg: r, mutable, close: false, boxed, start_pc: self.pc() });
         Ok(r)
     }
 
@@ -500,9 +563,11 @@ impl FnComp {
             return Some((i as u8, self.upvals[i].boxed));
         }
         let outer_ptr = self.outer_scope?;
+        // SAFETY: outer_scope points at the enclosing FnComp, which compile_fn keeps alive (and does not otherwise touch) while this nested one compiles.
         let outer = unsafe { &mut *outer_ptr };
         if let Some(l) = outer.locals.iter().rev().find(|l| l.name == name) {
             let (reg, boxed, mutable) = (l.reg, l.boxed, l.mutable);
+            debug_assert!(boxed, "capture analysis missed the capture of '{name}'");
             let idx = self.upvals.len() as u8;
             self.upvals.push(UpvalInfo { name: name.to_owned(), in_stack: true, outer_idx: reg, boxed, mutable });
             return Some((idx, boxed));
@@ -544,7 +609,7 @@ impl FnComp {
     // Emits a Jmp/ForLoop back-edge to `target`; same range check as patch.
     fn emit_back(&mut self, op: Op, a: u8, target: usize) -> CResult<()> {
         let off = target as i64 - self.pc() as i64 - 1;
-        if off < -BIAS as i64 || off > u16::MAX as i64 - BIAS as i64 {
+        if off < i64::from(-BIAS) || off > i64::from(u16::MAX) - i64::from(BIAS) {
             return Err(err("function too large (jump out of range)", self.line));
         }
         self.emit(enc_asbx(op, a, off as i32));
@@ -600,7 +665,7 @@ impl FnComp {
                 let temp_base = self.free_reg;
                 let invert = matches!(op, Binop::Ne);
                 // The VM jumps when the raw comparison equals A.
-                let sense = (invert != jump_if) as u8;
+                let sense = u8::from(invert != jump_if);
                 if self.emit_cmp_imm(*op, lhs, rhs, sense)?.is_some() {
                     self.free_reg = temp_base;
                     return Ok(vec![self.proto.emit_jump(*line)]);
@@ -615,9 +680,9 @@ impl FnComp {
                 };
                 let (l, r) = if swap { (rhs, lhs) } else { (lhs, rhs) };
                 let le = self.compile_expr(l)?;
-                let lrk = self.to_rk(le)?;
+                let lrk = self.emit_rk(le)?;
                 let re = self.compile_expr(r)?;
-                let rrk = self.to_rk(re)?;
+                let rrk = self.emit_rk(re)?;
                 self.free_reg = temp_base;
                 self.emit(enc_abc(vm_op, sense, lrk as u8, rrk as u8));
                 Ok(vec![self.proto.emit_jump(*line)])
@@ -625,9 +690,9 @@ impl FnComp {
             _ => {
                 let base = self.free_reg;
                 let e = self.compile_expr(cond)?;
-                let r = self.to_reg(e, Some(base))?;
+                let r = self.emit_to_reg(e, Some(base))?;
                 if self.free_reg <= r { self.free_reg = r + 1; }
-                self.emit(enc_abc(Op::Test, r, 0, jump_if as u8));
+                self.emit(enc_abc(Op::Test, r, 0, u8::from(jump_if)));
                 let j = self.proto.emit_jump(self.line);
                 self.free_reg_to(base);
                 Ok(vec![j])
@@ -672,14 +737,13 @@ impl FnComp {
         false
     }
 
-    fn to_reg(&mut self, e: Expr2, hint: Option<u8>) -> CResult<u8> {
-        let dst = hint.unwrap_or_else(|| self.free_reg);
+    fn emit_to_reg(&mut self, e: Expr2, hint: Option<u8>) -> CResult<u8> {
+        let dst = hint.unwrap_or(self.free_reg);
         self.reserve(dst as usize + 1)?;
         match e.kind {
             ExprKind::Reg(r) => {
-                if let Some(h) = hint {
-                    if h != r { self.emit_move(h, r); return Ok(h); }
-                }
+                if let Some(h) = hint
+                    && h != r { self.emit_move(h, r); return Ok(h); }
                 Ok(r)
             }
             ExprKind::Nil => {
@@ -697,7 +761,7 @@ impl FnComp {
                 self.emit(enc_abc(Op::LoadBool, dst, 0, 0));
                 Ok(dst)
             }
-            ExprKind::IntK(n) if n >= -BIAS as i64 && n <= BIAS as i64 => {
+            ExprKind::IntK(n) if n >= i64::from(-BIAS) && n <= i64::from(BIAS) => {
                 if hint.is_none() { self.alloc_reg()?; }
                 self.emit(enc_asbx(Op::LoadInt, dst, n as i32));
                 Ok(dst)
@@ -724,11 +788,6 @@ impl FnComp {
                 self.emit(enc_abx(Op::GetGlobal, dst, ki as u16));
                 Ok(dst)
             }
-            ExprKind::Indexed(t, k) => {
-                if hint.is_none() { self.alloc_reg()?; }
-                self.emit(enc_abc(Op::GetTable, dst, t, k));
-                Ok(dst)
-            }
             ExprKind::Upval(uv_idx) => {
                 if hint.is_none() { self.alloc_reg()?; }
                 self.emit(enc_abc(Op::GetUpval, dst, uv_idx, 0));
@@ -737,21 +796,21 @@ impl FnComp {
         }
     }
 
-    fn to_rk(&mut self, e: Expr2) -> CResult<usize> {
+    fn emit_rk(&mut self, e: Expr2) -> CResult<usize> {
         match e.kind {
             ExprKind::Nil      => self.rk_const(Const::Nil),
             ExprKind::True     => self.rk_const(Const::Bool(true)),
             ExprKind::False    => self.rk_const(Const::Bool(false)),
             ExprKind::IntK(n)  => self.rk_const(Const::Int(n)),
             ExprKind::FloatK(f)=> self.rk_const(Const::Float(f)),
-            ExprKind::K(i)     => if i < MAX_RK_CONSTS { Ok(i | RK_BIT) } else { Ok(self.to_reg(e, None)? as usize) },
+            ExprKind::K(i)     => if i < MAX_RK_CONSTS { Ok(i | RK_BIT) } else { Ok(self.emit_to_reg(e, None)? as usize) },
             ExprKind::Reg(r)   => Ok(r as usize),
             ExprKind::Upval(_) => {
-                let r = self.to_reg(e, None)?;
+                let r = self.emit_to_reg(e, None)?;
                 Ok(r as usize)
             }
             _ => {
-                let r = self.to_reg(e, None)?;
+                let r = self.emit_to_reg(e, None)?;
                 Ok(r as usize)
             }
         }
@@ -812,7 +871,7 @@ impl FnComp {
             // fixed base. (The closes path is fine too: close scratch
             // registers sit above free_reg, never below it.)
             let e = self.compile_expr(&vals[0])?;
-            let r = self.to_reg(e, None)?;
+            let r = self.emit_to_reg(e, None)?;
             if closes { self.emit_closes(0)?; }
             self.emit(enc_abc(Op::Return, r, 2, 0));
             return Ok(());
@@ -820,7 +879,7 @@ impl FnComp {
         for (i, v) in vals[..fixed].iter().enumerate() {
             let dst = base + i as u8;
             let e = self.compile_expr(v)?;
-            self.to_reg(e, Some(dst))?;
+            self.emit_to_reg(e, Some(dst))?;
             self.free_reg = dst + 1;
         }
         if tail_vararg {
@@ -881,14 +940,14 @@ impl FnComp {
                             }
                             _ => {
                                 let e = self.compile_expr(val)?;
-                                self.to_reg(e, Some(dst as u8))?;
+                                self.emit_to_reg(e, Some(dst as u8))?;
                                 for j in 1..want { self.emit_load_nil((dst + j) as u8); }
                             }
                         }
                         if (self.free_reg as usize) < dst + want { self.free_reg = (dst + want) as u8; }
                     } else {
                         let e = self.compile_expr(val)?;
-                        self.to_reg(e, Some(dst as u8))?;
+                        self.emit_to_reg(e, Some(dst as u8))?;
                         if self.free_reg as usize <= dst { self.free_reg = (dst + 1) as u8; }
                     }
                 }
@@ -904,14 +963,14 @@ impl FnComp {
                     self.emit_load_nil(dst as u8);
                 }
                 for (i, name) in names.iter().enumerate() {
-                    let boxed = self.captured.contains(name);
+                    let boxed = self.is_captured(name);
                     self.locals.push(Local { name: name.clone(), reg: base + i as u8, mutable: *mutable, close: closes[i], boxed, start_pc: self.pc() });
                 }
                 if self.free_reg < base + nn as u8 { self.free_reg = base + nn as u8; }
                 for (i, name) in names.iter().enumerate() {
-                    if self.captured.contains(name) { self.box_in_place(base + i as u8)?; }
+                    if self.is_captured(name) { self.box_in_place(base + i as u8)?; }
                     if closes[i] {
-                        let boxed = self.captured.contains(name) as u8;
+                        let boxed = u8::from(self.is_captured(name));
                         self.emit(enc_abc(Op::Tbc, base + i as u8, boxed, 0));
                     }
                 }
@@ -920,14 +979,14 @@ impl FnComp {
             Stmt::Destructure { mutable, fields, value, line } => {
                 self.line = *line;
                 let ve = self.compile_expr(value)?;
-                let vr = self.to_reg(ve, None)?;
+                let vr = self.emit_to_reg(ve, None)?;
                 for name in fields {
                     let dst = self.alloc_reg()?;
                     match self.field_key(name) {
                         Some(ki) => { self.emit(enc_abc(Op::GetField, dst, vr, ki)); },
                         None => { let fki = self.rk_str(name)?; self.emit(enc_abc(Op::GetTable, dst, vr, fki)); }
                     };
-                    let boxed = self.captured.contains(name);
+                    let boxed = self.is_captured(name);
                     self.locals.push(Local { name: name.clone(), reg: dst, mutable: *mutable, close: false, boxed, start_pc: self.pc() });
                     if boxed { self.box_in_place(dst)?; }
                 }
@@ -939,13 +998,13 @@ impl FnComp {
                 let tmp_base = self.free_reg;
                 let nv = values.len();
                 let nt = targets.len();
-                for i in 0..nv {
+                for (i, value) in values.iter().enumerate() {
                     let dst = tmp_base as usize + i;
                     let is_last = i + 1 == nv;
                     let want = if is_last && nt > i { nt - i } else { 1 };
                     if want > 1 {
                         self.reserve(dst + want)?;
-                        match &values[i] {
+                        match value {
                             Expr::Call(c) => { self.compile_call(c, dst as u8, want as u8, false)?; }
                             Expr::MethodCall(m) => { self.compile_method_call(m, dst as u8, want as u8, false)?; }
                             Expr::Vararg(_) => {
@@ -954,14 +1013,14 @@ impl FnComp {
                             }
                             val => {
                                 let e = self.compile_expr(val)?;
-                                self.to_reg(e, Some(dst as u8))?;
+                                self.emit_to_reg(e, Some(dst as u8))?;
                                 for j in 1..want { self.emit_load_nil((dst + j) as u8); }
                             }
                         }
                         if (self.free_reg as usize) < dst + want { self.free_reg = (dst + want) as u8; }
                     } else {
-                        let e = self.compile_expr(&values[i])?;
-                        self.to_reg(e, Some(dst as u8))?;
+                        let e = self.compile_expr(value)?;
+                        self.emit_to_reg(e, Some(dst as u8))?;
                         if self.free_reg as usize <= dst { self.free_reg = (dst + 1) as u8; }
                     }
                 }
@@ -1044,7 +1103,7 @@ impl FnComp {
                     // in a register above the body's locals while they close.
                     let r = self.alloc_reg()?;
                     let e = self.compile_expr(cond)?;
-                    self.to_reg(e, Some(r))?;
+                    self.emit_to_reg(e, Some(r))?;
                     self.free_reg = r + 1;
                     self.emit_closes(locals_top)?;
                     self.emit(enc_abc(Op::Test, r, 0, 0));
@@ -1103,17 +1162,17 @@ impl FnComp {
                 // Slots: base=iter, base+1=limit, base+2=step, base+3=loop var
                 for _ in 0..4 { self.alloc_reg()?; }
 
-                let se = self.compile_expr(start)?; self.to_reg(se, Some(base))?;
-                let le = self.compile_expr(limit)?; self.to_reg(le, Some(base + 1))?;
+                let se = self.compile_expr(start)?; self.emit_to_reg(se, Some(base))?;
+                let le = self.compile_expr(limit)?; self.emit_to_reg(le, Some(base + 1))?;
                 let step_e = if let Some(s) = step {
                     self.compile_expr(s)?
                 } else {
-                    Expr2 { kind: ExprKind::IntK(1), line: *line }
+                    Expr2 { kind: ExprKind::IntK(1) }
                 };
-                self.to_reg(step_e, Some(base + 2))?;
+                self.emit_to_reg(step_e, Some(base + 2))?;
 
                 let prep = self.pc();
-                self.emit(enc_asbx(Op::ForPrep, base as u8, 0));
+                self.emit(enc_asbx(Op::ForPrep, base, 0));
 
                 let loop_top = self.pc();
                 let lv_reg = base + 3;
@@ -1122,7 +1181,7 @@ impl FnComp {
                 // loop. A captured loop variable is boxed right there: each
                 // iteration gets a fresh box shared by that iteration's
                 // closures (Lua 5.4 semantics); uncaptured ones cost nothing.
-                let boxed = self.captured.contains(var);
+                let boxed = self.is_captured(var);
                 if boxed { self.box_in_place(lv_reg)?; }
                 self.locals.push(Local { name: var.clone(), reg: lv_reg, mutable: true, close: false, boxed, start_pc: self.pc() });
                 let locals_save = self.locals.len() - 1;
@@ -1148,16 +1207,16 @@ impl FnComp {
                 let step_pos = self.pc();
                 for cj in scope.continue_jumps { self.patch(cj, step_pos)?; }
 
-                self.emit_back(Op::ForLoop, base as u8, loop_top)?;
+                self.emit_back(Op::ForLoop, base, loop_top)?;
                 let here = self.pc();
 
                 // ForPrep skips the body straight to the ForLoop instruction
                 // when the range is empty; same signed-offset range check.
                 let prep_off = here as i64 - prep as i64 - 2;
-                if prep_off < -BIAS as i64 || prep_off > u16::MAX as i64 - BIAS as i64 {
+                if prep_off < i64::from(-BIAS) || prep_off > i64::from(u16::MAX) - i64::from(BIAS) {
                     return Err(err("function too large (jump out of range)", *line));
                 }
-                self.proto.code[prep] = enc_asbx(Op::ForPrep, base as u8, prep_off as i32);
+                self.proto.code[prep] = enc_asbx(Op::ForPrep, base, prep_off as i32);
 
                 self.pop_locals_to(locals_save);
                 for bj in scope.break_jumps { self.patch(bj, here)?; }
@@ -1177,7 +1236,7 @@ impl FnComp {
                         Expr::MethodCall(m) => { self.compile_method_call(m, base, 3, false)?; }
                         it0 => {
                             let e = self.compile_expr(it0)?;
-                            self.to_reg(e, Some(base))?;
+                            self.emit_to_reg(e, Some(base))?;
                             self.emit_load_nil(base + 1);
                             self.emit_load_nil(base + 2);
                         }
@@ -1186,7 +1245,7 @@ impl FnComp {
                 } else {
                     for (i, it) in iters.iter().enumerate().take(3) {
                         let e = self.compile_expr(it)?;
-                        self.to_reg(e, Some(base + i as u8))?;
+                        self.emit_to_reg(e, Some(base + i as u8))?;
                     }
                     if iters.len() < 2 { self.emit_load_nil(base + 1); }
                     if iters.len() < 3 { self.emit_load_nil(base + 2); }
@@ -1201,7 +1260,7 @@ impl FnComp {
                 // captured ones are boxed per iteration exactly like ForNum's.
                 for (i, v) in vars.iter().enumerate() {
                     let reg = base + 4 + i as u8;
-                    let boxed = self.captured.contains(v);
+                    let boxed = self.is_captured(v);
                     if boxed { self.box_in_place(reg)?; }
                     self.locals.push(Local { name: v.clone(), reg, mutable: true, close: false, boxed, start_pc: self.pc() });
                 }
@@ -1224,8 +1283,8 @@ impl FnComp {
                 for cj in scope.continue_jumps { self.patch(cj, advance_pos)?; }
 
                 self.patch_here(loop_jmp)?;
-                self.emit(enc_abc(Op::TForCall, base as u8, 0, vars.len() as u8));
-                self.emit_back(Op::TForLoop, base as u8, loop_top)?;
+                self.emit(enc_abc(Op::TForCall, base, 0, vars.len() as u8));
+                self.emit_back(Op::TForLoop, base, loop_top)?;
 
                 let here = self.pc();
                 self.pop_locals_to(lv_base);
@@ -1235,8 +1294,8 @@ impl FnComp {
 
             Stmt::FuncDef { name, body, line } => {
                 self.line = *line;
-                let outer = Some(self as *mut FnComp);
-                let proto = compile_fn(body, self.proto.source.clone(), outer, self.depth)?;
+                let outer = Some(std::ptr::from_mut::<FnComp>(self));
+                let proto = compile_fn(body, self.proto.source.clone(), outer, std::rc::Rc::clone(&self.captured), self.depth)?;
                 let pi = self.proto.protos.len();
                 self.proto.protos.push(proto);
                 let dst = self.alloc_reg()?;
@@ -1291,15 +1350,15 @@ impl FnComp {
                 // never the empty placeholder. Without boxing (the `else`
                 // arm) there's no such placeholder to capture, so a
                 // non-recursive LocalFunc just gets Closure written directly.
-                let outer = Some(self as *mut FnComp);
+                let outer = Some(std::ptr::from_mut::<FnComp>(self));
                 let r = self.alloc_reg()?;
-                let boxed = self.captured.contains(name);
+                let boxed = self.is_captured(name);
                 if boxed {
                     self.emit_load_nil(r);
                     self.box_in_place(r)?;
                 }
                 self.locals.push(Local { name: name.clone(), reg: r, mutable: *mutable, close: false, boxed, start_pc: self.pc() });
-                let proto = compile_fn(body, self.proto.source.clone(), outer, self.depth)?;
+                let proto = compile_fn(body, self.proto.source.clone(), outer, std::rc::Rc::clone(&self.captured), self.depth)?;
                 let pi = self.proto.protos.len();
                 self.proto.protos.push(proto);
                 if boxed {
@@ -1424,14 +1483,13 @@ impl FnComp {
             Expr::Index { table, key, line } => {
                 self.line = *line;
                 let tr = self.lvalue_operand(table, top, copy_locals)?;
-                if let Expr::String(s, _) = &**key {
-                    if let Some(ki) = self.field_key(s) {
+                if let Expr::String(s, _) = &**key
+                    && let Some(ki) = self.field_key(s) {
                         self.compile_expr(key)?;
                         return Ok(LValue::Field(tr, ki));
                     }
-                }
                 let ke = self.compile_expr(key)?;
-                let mut kr = self.to_rk(ke)? as u8;
+                let mut kr = self.emit_rk(ke)? as u8;
                 // RK constants have RK_BIT set, so they never compare below top.
                 if copy_locals && kr < top {
                     let t = self.alloc_reg()?;
@@ -1446,7 +1504,7 @@ impl FnComp {
 
     fn lvalue_operand(&mut self, e: &Expr, top: u8, copy_locals: bool) -> CResult<u8> {
         let te = self.compile_expr(e)?;
-        let r = self.to_reg(te, None)?;
+        let r = self.emit_to_reg(te, None)?;
         if copy_locals && r < top {
             let t = self.alloc_reg()?;
             self.emit_move(t, r);
@@ -1495,7 +1553,7 @@ impl FnComp {
                 s
             };
             let e = self.compile_expr(rhs)?;
-            self.to_reg(e, Some(s + 1))?;
+            self.emit_to_reg(e, Some(s + 1))?;
             self.free_reg = s + 2;
             self.emit(enc_abc(Op::Concat, cur, s, s + 1));
             return Ok(());
@@ -1508,7 +1566,7 @@ impl FnComp {
             return Ok(());
         }
         let re = self.compile_expr(rhs)?;
-        let rrk = self.to_rk(re)?;
+        let rrk = self.emit_rk(re)?;
         self.emit(enc_abc(Self::arith_op(op), cur, cur, rrk as u8));
         Ok(())
     }
@@ -1582,47 +1640,47 @@ impl FnComp {
         let line = expr.line();
         self.line = line;
         match expr {
-            Expr::Nil(_)   => Ok(Expr2 { kind: ExprKind::Nil, line }),
-            Expr::True(_)  => Ok(Expr2 { kind: ExprKind::True, line }),
-            Expr::False(_) => Ok(Expr2 { kind: ExprKind::False, line }),
-            Expr::Int(n, _)   => Ok(Expr2 { kind: ExprKind::IntK(*n), line }),
-            Expr::Float(f, _) => Ok(Expr2 { kind: ExprKind::FloatK(*f), line }),
+            Expr::Nil(_)   => Ok(Expr2 { kind: ExprKind::Nil }),
+            Expr::True(_)  => Ok(Expr2 { kind: ExprKind::True }),
+            Expr::False(_) => Ok(Expr2 { kind: ExprKind::False }),
+            Expr::Int(n, _)   => Ok(Expr2 { kind: ExprKind::IntK(*n) }),
+            Expr::Float(f, _) => Ok(Expr2 { kind: ExprKind::FloatK(*f) }),
             Expr::String(s, _) => {
                 let ki = self.const_str(s);
-                Ok(Expr2 { kind: ExprKind::K(ki), line })
+                Ok(Expr2 { kind: ExprKind::K(ki) })
             }
             Expr::Ident(id) => {
                 if let Some((r, boxed)) = self.resolve_local(&id.name) {
                     if boxed {
                         let dst = self.alloc_reg()?;
                         self.unbox_into(dst, r)?;
-                        Ok(Expr2::reg(dst, line))
+                        Ok(Expr2::reg(dst))
                     } else {
-                        Ok(Expr2 { kind: ExprKind::Reg(r), line })
+                        Ok(Expr2 { kind: ExprKind::Reg(r) })
                     }
                 } else if let Some((uv, boxed)) = self.resolve_upval(&id.name) {
                     if boxed {
                         let dst = self.alloc_reg()?;
                         self.emit(enc_abc(Op::GetUpvalCell, dst, uv, 0));
-                        Ok(Expr2::reg(dst, line))
+                        Ok(Expr2::reg(dst))
                     } else {
-                        Ok(Expr2 { kind: ExprKind::Upval(uv), line })
+                        Ok(Expr2 { kind: ExprKind::Upval(uv) })
                     }
                 } else {
                     let ki = self.const_str(&id.name);
-                    Ok(Expr2 { kind: ExprKind::Global(ki), line })
+                    Ok(Expr2 { kind: ExprKind::Global(ki) })
                 }
             }
             Expr::Vararg(l) => {
                 self.check_vararg(*l)?;
                 let r = self.alloc_reg()?;
                 self.emit(enc_abc(Op::Vararg, r, 2, 0));
-                Ok(Expr2::reg(r, line))
+                Ok(Expr2::reg(r))
             }
             Expr::Unop { op, operand, line } => {
                 self.line = *line;
                 let e = self.compile_expr(operand)?;
-                let r = self.to_reg(e, None)?;
+                let r = self.emit_to_reg(e, None)?;
                 // When the operand landed in a scratch register (anything
                 // that isn't a named local's slot), the result can reuse it —
                 // same convention Expr::Field uses — instead of allocating a
@@ -1635,7 +1693,7 @@ impl FnComp {
                     Unop::BNot => enc_abc(Op::BNot, dst, r, 0),
                 };
                 self.emit(instr);
-                Ok(Expr2::reg(dst, *line))
+                Ok(Expr2::reg(dst))
             }
             Expr::Binop { op, lhs, rhs, line } => self.compile_binop(*op, lhs, rhs, *line),
             // Calls and `...` compiled as a plain expression yield one value.
@@ -1653,7 +1711,7 @@ impl FnComp {
                     // nothing else would raise max_regs to cover it.
                     if !matches!(e.kind, ExprKind::Reg(r) if r == slot) {
                         self.free_reg = slot;
-                        self.to_reg(e, Some(slot))?;
+                        self.emit_to_reg(e, Some(slot))?;
                     }
                     self.free_reg = slot + 1;
                 }
@@ -1661,22 +1719,22 @@ impl FnComp {
                 let dst = base;
                 self.emit(enc_abc(op, dst, base, top));
                 self.free_reg = base + 1;
-                Ok(Expr2::reg(dst, *line))
+                Ok(Expr2::reg(dst))
             }
             Expr::Function(body) => {
-                let outer = Some(self as *mut FnComp);
-                let proto = compile_fn(body, self.proto.source.clone(), outer, self.depth)?;
+                let outer = Some(std::ptr::from_mut::<FnComp>(self));
+                let proto = compile_fn(body, self.proto.source.clone(), outer, std::rc::Rc::clone(&self.captured), self.depth)?;
                 let pi = self.proto.protos.len();
                 self.proto.protos.push(proto);
                 let r = self.alloc_reg()?;
                 self.emit(enc_abx(Op::Closure, r, pi as u16));
-                Ok(Expr2::reg(r, line))
+                Ok(Expr2::reg(r))
             }
             Expr::Table(tc) => self.compile_table(tc),
             Expr::Field { table, field, line } => {
                 self.line = *line;
                 let te = self.compile_expr(table)?;
-                let tr = self.to_reg(te, None)?;
+                let tr = self.emit_to_reg(te, None)?;
                 let dst = self.alloc_reg()?;
                 match self.field_key(field) {
                     Some(ki) => { self.emit(enc_abc(Op::GetField, dst, tr, ki)); },
@@ -1685,41 +1743,40 @@ impl FnComp {
                 if !matches!(te.kind, ExprKind::Reg(_)) {
                     self.emit_move(tr, dst);
                     self.free_reg = tr + 1;
-                    Ok(Expr2::reg(tr, *line))
+                    Ok(Expr2::reg(tr))
                 } else {
-                    Ok(Expr2::reg(dst, *line))
+                    Ok(Expr2::reg(dst))
                 }
             }
             Expr::Index { table, key, line } => {
                 self.line = *line;
                 let te = self.compile_expr(table)?;
-                let tr = self.to_reg(te, None)?;
-                if let Expr::String(s, _) = &**key {
-                    if let Some(ki) = self.field_key(s) {
+                let tr = self.emit_to_reg(te, None)?;
+                if let Expr::String(s, _) = &**key
+                    && let Some(ki) = self.field_key(s) {
                         self.compile_expr(key)?;
                         let dst = self.alloc_reg()?;
                         self.emit(enc_abc(Op::GetField, dst, tr, ki));
-                        return Ok(Expr2::reg(dst, *line));
+                        return Ok(Expr2::reg(dst));
                     }
-                }
                 let ke = self.compile_expr(key)?;
-                let kr = self.to_rk(ke)?;
+                let kr = self.emit_rk(ke)?;
                 let dst = self.alloc_reg()?;
                 self.emit(enc_abc(Op::GetTable, dst, tr, kr as u8));
-                Ok(Expr2::reg(dst, *line))
+                Ok(Expr2::reg(dst))
             }
             Expr::Call(c) => {
                 self.line = c.line;
                 let base = self.free_reg;
                 let results = 1;
                 self.compile_call(c, base, results, false)?;
-                Ok(Expr2::reg(base, c.line))
+                Ok(Expr2::reg(base))
             }
             Expr::MethodCall(m) => {
                 self.line = m.line;
                 let base = self.free_reg;
                 self.compile_method_call(m, base, 1, false)?;
-                Ok(Expr2::reg(base, m.line))
+                Ok(Expr2::reg(base))
             }
             Expr::Ternary { cond, then, else_, line } => {
                 self.line = *line;
@@ -1728,7 +1785,7 @@ impl FnComp {
 
                 let dst = base;
                 let te = self.compile_expr(then)?;
-                let tr = self.to_reg(te, Some(dst))?;
+                let tr = self.emit_to_reg(te, Some(dst))?;
                 if tr != dst { self.emit_move(dst, tr); }
                 self.free_reg = dst + 1;
                 let end_jump = self.proto.emit_jump(*line);
@@ -1736,12 +1793,12 @@ impl FnComp {
                 for j in else_jump { self.patch_here(j)?; }
                 self.free_reg = dst;
                 let ee = self.compile_expr(else_)?;
-                let er = self.to_reg(ee, Some(dst))?;
+                let er = self.emit_to_reg(ee, Some(dst))?;
                 if er != dst { self.emit_move(dst, er); }
                 self.free_reg = dst + 1;
 
                 self.patch_here(end_jump)?;
-                Ok(Expr2::reg(dst, *line))
+                Ok(Expr2::reg(dst))
             }
             Expr::IncrDecr { target, delta, prefix, line } => {
                 self.line = *line;
@@ -1765,7 +1822,7 @@ impl FnComp {
                     self.store_lvalue(lv, new)?;
                     if *prefix { new } else { cur }
                 };
-                Ok(Expr2::reg(result, *line))
+                Ok(Expr2::reg(result))
             }
         }
     }
@@ -1773,7 +1830,7 @@ impl FnComp {
     // Small integer literal usable as an 8-bit immediate operand.
     fn lit_i8(e: &Expr) -> Option<i8> {
         match e {
-            Expr::Int(n, _) if *n >= i8::MIN as i64 && *n <= i8::MAX as i64 => Some(*n as i8),
+            Expr::Int(n, _) if *n >= i64::from(i8::MIN) && *n <= i64::from(i8::MAX) => Some(*n as i8),
             _ => None,
         }
     }
@@ -1812,13 +1869,13 @@ impl FnComp {
         // check runs exactly as the generic path's would.
         if reg_on_left {
             let e = self.compile_expr(reg_src)?;
-            let r = self.to_reg(e, None)?;
+            let r = self.emit_to_reg(e, None)?;
             self.compile_expr(lit_src)?;
             self.emit(enc_abc(i_op, sense, r, imm as u8));
         } else {
             self.compile_expr(lit_src)?;
             let e = self.compile_expr(reg_src)?;
-            let r = self.to_reg(e, None)?;
+            let r = self.emit_to_reg(e, None)?;
             self.emit(enc_abc(i_op, sense, r, imm as u8));
         }
         Ok(Some(()))
@@ -1832,22 +1889,22 @@ impl FnComp {
         }
 
         if Self::is_arith(op) {
-            return self.compile_arith_chain(op, lhs, rhs, line);
+            return self.compile_arith_chain(op, lhs, rhs);
         }
 
         let temp_base = self.free_reg;
 
         let invert = matches!(op, Binop::Ne);
-        if self.emit_cmp_imm(op, lhs, rhs, !invert as u8)?.is_some() {
+        if self.emit_cmp_imm(op, lhs, rhs, u8::from(!invert))?.is_some() {
             self.free_reg = temp_base;
             let dst = self.alloc_reg()?;
             return self.emit_bool_from_cmp(dst, line);
         }
 
         let le = self.compile_expr(lhs)?;
-        let lrk = self.to_rk(le)?;
+        let lrk = self.emit_rk(le)?;
         let re = self.compile_expr(rhs)?;
-        let rrk = self.to_rk(re)?;
+        let rrk = self.emit_rk(re)?;
 
         self.free_reg = temp_base;
         let dst = self.alloc_reg()?;
@@ -1891,17 +1948,17 @@ impl FnComp {
     // chain costs neither native stack nor nesting depth (Lua accepts them).
     // Every link starts with the same free register, as the recursive form
     // would.
-    fn compile_arith_chain(&mut self, op: Binop, lhs: &Expr, rhs: &Expr, line: u32) -> CResult<Expr2> {
-        let mut spine = vec![(op, lhs, rhs, line)];
+    fn compile_arith_chain(&mut self, op: Binop, lhs: &Expr, rhs: &Expr) -> CResult<Expr2> {
+        let mut spine = vec![(op, lhs, rhs)];
         let mut leaf = lhs;
-        while let Expr::Binop { op, lhs, rhs, line } = leaf {
+        while let Expr::Binop { op, lhs, rhs, .. } = leaf {
             if !Self::is_arith(*op) { break; }
-            spine.push((*op, lhs, rhs, *line));
+            spine.push((*op, lhs, rhs));
             leaf = lhs;
         }
         let temp_base = self.free_reg;
         let mut acc = self.compile_expr(leaf)?;
-        for &(op, lhs, rhs, line) in spine.iter().rev() {
+        for &(op, lhs, rhs) in spine.iter().rev() {
             // `x + k` / `x - k` with a small literal: one immediate op, no RK
             // constant. The literal rhs still compiles (depth check parity)
             // but materializes nothing.
@@ -1909,7 +1966,7 @@ impl FnComp {
                 Self::lit_i8(rhs)
             } else { None };
             let dst = if let Some(k) = imm {
-                let lreg = self.to_reg(acc, None)?;
+                let lreg = self.emit_to_reg(acc, None)?;
                 self.compile_expr(rhs)?;
                 self.free_reg = temp_base;
                 let dst = self.alloc_reg()?;
@@ -1917,15 +1974,15 @@ impl FnComp {
                 self.emit(enc_abc(vm_op, dst, lreg, k as u8));
                 dst
             } else {
-                let lrk = self.to_rk(acc)?;
+                let lrk = self.emit_rk(acc)?;
                 let re = self.compile_expr(rhs)?;
-                let rrk = self.to_rk(re)?;
+                let rrk = self.emit_rk(re)?;
                 self.free_reg = temp_base;
                 let dst = self.alloc_reg()?;
                 self.emit(enc_abc(Self::arith_op(op), dst, lrk as u8, rrk as u8));
                 dst
             };
-            acc = Expr2::reg(dst, line);
+            acc = Expr2::reg(dst);
         }
         Ok(acc)
     }
@@ -1938,7 +1995,7 @@ impl FnComp {
         self.emit(enc_abc(Op::LoadBool, dst, 0, 1));
         self.patch_here(to_true)?;
         self.emit(enc_abc(Op::LoadBool, dst, 1, 0));
-        Ok(Expr2::reg(dst, line))
+        Ok(Expr2::reg(dst))
     }
 
     fn compile_logical(&mut self, op: Binop, lhs: &Expr, rhs: &Expr, line: u32) -> CResult<Expr2> {
@@ -1952,7 +2009,7 @@ impl FnComp {
         let base = self.free_reg;
         let mut le = self.compile_expr(leaf)?;
         for &(op, rhs, line) in spine.iter().rev() {
-            let lr = self.to_reg(le, Some(base))?;
+            let lr = self.emit_to_reg(le, Some(base))?;
             if self.free_reg <= lr { self.free_reg = lr + 1; }
 
             let want_c: u8 = if op == Binop::Or { 1 } else { 0 };
@@ -1961,12 +2018,12 @@ impl FnComp {
             self.free_reg_to(base);
 
             let re = self.compile_expr(rhs)?;
-            let rr = self.to_reg(re, Some(base))?;
+            let rr = self.emit_to_reg(re, Some(base))?;
             if rr != base { self.emit_move(base, rr); }
 
             self.patch_here(skip)?;
             self.free_reg = base + 1;
-            le = Expr2::reg(base, line);
+            le = Expr2::reg(base);
         }
         Ok(le)
     }
@@ -1996,26 +2053,25 @@ impl FnComp {
                 TableField::Named { key, val, line } => {
                     self.line = *line;
                     let ve = self.compile_expr(val)?;
-                    let vr = self.to_rk(ve)?;
+                    let vr = self.emit_rk(ve)?;
                     match self.field_key(key) {
                         Some(ki) => { self.emit(enc_abc(Op::SetField, dst, ki, vr as u8)); },
                         None => { let fki = self.rk_str(key)?; self.emit(enc_abc(Op::SetTable, dst, fki, vr as u8)); }
                     };
                 }
                 TableField::Indexed { key, val } => {
-                    if let Expr::String(s, _) = key {
-                        if let Some(ki) = self.field_key(s) {
+                    if let Expr::String(s, _) = key
+                        && let Some(ki) = self.field_key(s) {
                             self.compile_expr(key)?;
                             let ve = self.compile_expr(val)?;
-                            let vr = self.to_rk(ve)?;
+                            let vr = self.emit_rk(ve)?;
                             self.emit(enc_abc(Op::SetField, dst, ki, vr as u8));
                             continue;
                         }
-                    }
                     let ke = self.compile_expr(key)?;
-                    let kr = self.to_rk(ke)?;
+                    let kr = self.emit_rk(ke)?;
                     let ve = self.compile_expr(val)?;
-                    let vr = self.to_rk(ve)?;
+                    let vr = self.emit_rk(ve)?;
                     self.emit(enc_abc(Op::SetTable, dst, kr as u8, vr as u8));
                 }
                 TableField::Positional(val) => {
@@ -2033,11 +2089,11 @@ impl FnComp {
                         Expr::MethodCall(m) if is_last => { self.compile_method_call(m, slot, MULTRET, false)?; open_tail = true; }
                         _ => {
                             let ve = self.compile_expr(val)?;
-                            self.to_reg(ve, Some(slot))?;
+                            self.emit_to_reg(ve, Some(slot))?;
                             self.free_reg = slot + 1;
                         }
                     }
-                    if !open_tail && arr_idx % 50 == 0 {
+                    if !open_tail && arr_idx.is_multiple_of(50) {
                         let c = (arr_idx / 50) as u8;
                         self.emit(enc_abc(Op::SetList, dst, 50, c));
                         self.free_reg_to(field_base);
@@ -2056,7 +2112,7 @@ impl FnComp {
             self.free_reg_to(field_base);
         }
 
-        Ok(Expr2::reg(dst, tc.line))
+        Ok(Expr2::reg(dst))
     }
 
     // Callee at `base`, args above it, results land back at `base`. `tail`
@@ -2064,7 +2120,7 @@ impl FnComp {
     // expected_results (not nresults) governs where results go.
     fn compile_call(&mut self, c: &CallExpr, base: u8, nresults: u8, tail: bool) -> CResult<()> {
         let ce = self.compile_expr(&c.callee)?;
-        self.to_reg(ce, Some(base))?;
+        self.emit_to_reg(ce, Some(base))?;
         self.free_reg = base + 1;
 
         let (nargs, is_variable) = self.push_args(&c.args, base + 1)?;
@@ -2078,12 +2134,12 @@ impl FnComp {
     fn compile_method_call(&mut self, m: &MethodCallExpr, base: u8, nresults: u8, tail: bool) -> CResult<()> {
         if let Some(ki) = self.field_key(&m.method) {
             let re = self.compile_expr(&m.receiver)?;
-            let rr = self.to_reg(re, None)?;
+            let rr = self.emit_to_reg(re, None)?;
             self.reserve(base as usize + 2)?;
             self.emit(enc_abc(Op::SelfOp, base, rr, ki));
         } else {
             let re = self.compile_expr(&m.receiver)?;
-            self.to_reg(re, Some(base + 1))?;
+            self.emit_to_reg(re, Some(base + 1))?;
             let fki = self.rk_str(&m.method)?;
             self.emit(enc_abc(Op::GetTable, base, base + 1, fki));
         }
@@ -2125,7 +2181,7 @@ impl FnComp {
                 for (i, e) in exprs[..fixed].iter().enumerate() {
                     let slot = arg_base + i as u8;
                     let ev = self.compile_expr(e)?;
-                    self.to_reg(ev, Some(slot))?;
+                    self.emit_to_reg(ev, Some(slot))?;
                     self.free_reg = slot + 1;
                 }
                 if !variable { return Ok((n as u8, false)); }
@@ -2149,8 +2205,8 @@ impl FnComp {
     }
 }
 
-fn compile_fn(body: &FuncBody, source: Option<String>, outer: Option<*mut FnComp>, depth: u32) -> CResult<Proto> {
-    let captured = collect_captured_names(body)?;
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "bytecode operands are range-checked (reserve, MAX_RK_CONSTS, jump and constant limits) before or right after encoding; an out-of-range function fails to compile")]
+fn compile_fn(body: &FuncBody, source: Option<String>, outer: Option<*mut FnComp>, captured: std::rc::Rc<Captures>, depth: u32) -> CResult<Proto> {
     let mut fc = FnComp::new(source, outer, captured, depth, body.vararg);
     if body.params.len() > MAX_REGS as usize {
         return Err(err("too many parameters", body.line));
@@ -2166,10 +2222,10 @@ fn compile_fn(body: &FuncBody, source: Option<String>, outer: Option<*mut FnComp
     // live incoming value.
     let mut param_regs = Vec::with_capacity(body.params.len());
     for p in &body.params {
-        param_regs.push(fc.push_local(p.clone(), true)?);
+        param_regs.push(fc.push_local(p, true)?);
     }
     for (p, r) in body.params.iter().zip(param_regs) {
-        if fc.captured.contains(p) { fc.box_in_place(r)?; }
+        if fc.is_captured(p) { fc.box_in_place(r)?; }
     }
 
     fc.compile_block(&body.body)?;
@@ -2327,7 +2383,8 @@ pub fn compile(block: Block, source: Option<String>) -> CResult<Proto> {
         body: block,
         line,
     };
-    let mut proto = compile_fn(&chunk_body, source, None, 0)?;
+    let captured = std::rc::Rc::new(collect_captures(&chunk_body)?);
+    let mut proto = compile_fn(&chunk_body, source, None, captured, 0)?;
     proto.is_main = true;
     Ok(proto)
 }
@@ -2336,18 +2393,19 @@ pub fn compile(block: Block, source: Option<String>) -> CResult<Proto> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     fn disasm(p: &Proto) -> String {
         let mut out = String::new();
         fn dump(p: &Proto, depth: usize, out: &mut String) {
             use crate::chunk::*;
             let pad = "  ".repeat(depth);
-            out.push_str(&format!("{pad}proto params={} vararg={} regs={} consts={}\n",
-                p.params, p.is_vararg, p.max_regs, p.consts.len()));
+            let _ = writeln!(out, "{pad}proto params={} vararg={} regs={} consts={}",
+                p.params, p.is_vararg, p.max_regs, p.consts.len());
             for (i, &ins) in p.code.iter().enumerate() {
                 let op = Op::from_u8(iop(ins)).map(|o| format!("{o:?}")).unwrap_or_else(|| "?".into());
-                out.push_str(&format!("{pad}{i:4} {op:10} a={} b={} c={} bx={} sbx={}\n",
-                    ia(ins), ib(ins), ic(ins), ibx(ins), isbx(ins)));
+                let _ = writeln!(out, "{pad}{i:4} {op:10} a={} b={} c={} bx={} sbx={}",
+                    ia(ins), ib(ins), ic(ins), ibx(ins), isbx(ins));
             }
             for c in p.protos.iter() { dump(c, depth + 1, out); }
         }
@@ -2378,5 +2436,46 @@ mod tests {
         for p in &proto.protos {
             assert_eq!(reg_overflow(p), None, "max_regs {}", p.max_regs);
         }
+    }
+
+    fn new_cells(src: &str) -> (usize, usize) {
+        let (block, errs) = crate::parser::parse(src);
+        assert!(errs.is_empty(), "{errs:?}");
+        let proto = compile(block, None).unwrap();
+        let count = |p: &Proto| p.code.iter().filter(|&&i| iop(i) == Op::NewCell as u8).count();
+        (count(&proto), proto.protos.iter().map(count).sum())
+    }
+
+    // Boxing is decided per binding: a nested function's own parameter or
+    // local named like an outer local doesn't box the outer one.
+    #[test]
+    fn same_name_in_nested_function_does_not_box_outer_local() {
+        let (outer, _) = new_cells(
+            "var i = 0\n\
+             for j = 1, 10 { var i = j; i += 1 }\n\
+             for i = 1, 10 { i += 1 }\n\
+             var f = fn(i) { return i }\n\
+             var g = fn() { var i = 2; return i }\n\
+             fn h() { for i = 1, 2 { } }\n\
+             i += 1",
+        );
+        assert_eq!(outer, 0);
+    }
+
+    #[test]
+    fn captured_bindings_are_boxed() {
+        // The outer `x`, and the loop variable `i` the closure reads.
+        let (outer, _) = new_cells(
+            "var x = 1\n\
+             var f = fn() { return x }\n\
+             for i = 1, 3 { var g = fn() { return i } }",
+        );
+        assert_eq!(outer, 2);
+        // Captured two functions down, through a function that never names it.
+        let (outer, _) = new_cells("var x = 1\nvar f = fn() { return fn() { return x } }");
+        assert_eq!(outer, 1);
+        // A parameter captured by a nested function is boxed in its own proto.
+        let (outer, inner) = new_cells("var f = fn(p) { return fn() { return p } }");
+        assert_eq!((outer, inner), (0, 1));
     }
 }

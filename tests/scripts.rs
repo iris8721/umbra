@@ -76,7 +76,7 @@ fn main() -> ExitCode {
     // is a plain std thread, so it gets the same default stack as libtest's.
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::with_capacity(cases.len()));
-    let workers = thread::available_parallelism().map_or(4, |n| n.get()).min(cases.len().max(1));
+    let workers = thread::available_parallelism().map_or(4, std::num::NonZero::get).min(cases.len().max(1));
     // Silence the default hook: a panicking case is reported as a failure below.
     let hook = panic::take_hook();
     panic::set_hook(Box::new(|_| {}));
@@ -155,7 +155,7 @@ fn run_case(script: &Path, bless: bool) -> Outcome {
         Err(payload) => {
             let msg = payload
                 .downcast_ref::<&str>()
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "<non-string panic payload>".into());
             return Outcome::Fail(format!("panicked: {msg}"));

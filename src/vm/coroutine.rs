@@ -1,3 +1,5 @@
+//! Coroutine objects and resume/yield.
+
 use super::*;
 
 // Normal: the coroutine resumed another one and is waiting for it.
@@ -47,7 +49,8 @@ impl Vm {
         if self.poisoned {
             return Err(VmError::RuntimeError("VM is poisoned by a previous internal error".into()));
         }
-        let co_ptr = co_val.as_coroutine().unwrap() as *mut Coroutine;
+        let co_ptr = co_val.as_coroutine().unwrap().cast::<Coroutine>();
+        // SAFETY: `co_val` is a coroutine value [live]; no other reference to it is held.
         let co = unsafe { &mut *co_ptr };
         match co.status {
             CoStatus::Dead => return Err(VmError::RuntimeError("cannot resume dead coroutine".into())),
@@ -57,6 +60,7 @@ impl Vm {
         }
         self.enter_c()?;
         let resumer = self.co_stack.last().copied();
+        // SAFETY: co_stack holds live coroutines (they are roots while resumed).
         if let Some(r) = resumer { unsafe { (*r).status = CoStatus::Normal; } }
         co.status = CoStatus::Running;
         self.co_stack.push(co_ptr);
@@ -126,6 +130,7 @@ impl Vm {
         std::mem::swap(&mut self.frames, &mut co.frames);
         std::mem::swap(&mut self.tbc, &mut co.tbc);
         self.co_stack.pop();
+        // SAFETY: co_stack holds live coroutines (they are roots while resumed).
         if let Some(r) = resumer { unsafe { (*r).status = CoStatus::Running; } }
         self.c_depth -= 1;
 
@@ -146,13 +151,14 @@ impl Vm {
     }
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "operands decode from compiler-validated bytecode: counts fit in u8 and jumps stay in the code")]
 pub(crate) fn capture_yield_site(co: &mut Coroutine) {
-    if let Some(frame) = co.frames.last() {
-        if frame.pc > 0 {
+    if let Some(frame) = co.frames.last()
+        && frame.pc > 0 {
+            // SAFETY: [proto] [code] the yielding frame's pc is past its call instruction.
             let instr = unsafe { (&(*frame.proto).code)[frame.pc - 1] };
-            co.yield_result_base = frame.base + ia(instr) as usize;
+            co.yield_result_base = frame.base + ia(instr);
             let call_c = ic(instr);
             co.yield_nresults = if call_c == 0 { 255 } else { (call_c - 1) as u8 };
         }
-    }
 }

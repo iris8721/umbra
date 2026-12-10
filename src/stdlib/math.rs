@@ -1,8 +1,6 @@
-use super::*;
+//! The `math` library, including the per-VM `math.random` generator.
 
-thread_local! {
-    static RNG: Cell<u64> = const { Cell::new(6364136223846793005) };
-}
+use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
     let math_table_ptr = vm.gc.new_table();
@@ -85,11 +83,13 @@ pub(crate) fn open(vm: &mut Vm) {
         if v.is_float() { return Ok(vec![vm.alloc_str("float")]); }
         Ok(vec![Value::nil()])
     });
+    #[expect(clippy::cast_possible_truncation, reason = "float-to-int conversions run only on values already checked to be in i64 range")]
     let v_math_tointeger = vm.make_cfn_val(|vm, args| {
         let v = args.first().copied().ok_or_else(||
             VmError::RuntimeError("math.tointeger: value expected".into()))?;
         // lua_tointegerx coerces numeric strings too.
         let v = if v.is_string() {
+            // SAFETY: `v` is a string [live].
             match str_to_number(unsafe { string_ref(v) }) {
                 Some(Num::Int(n)) => return Ok(vec![vm.make_int(n)]),
                 Some(Num::Float(f)) => Value::float(f),
@@ -102,26 +102,28 @@ pub(crate) fn open(vm: &mut Vm) {
             // Bounds first: `f as i64` saturates, and i64::MAX as f64 is
             // exactly 2^63, so the round-trip check alone would wrongly
             // accept 2^63 (and any larger float) as i64::MAX.
-            if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+            if (-9223372036854775808.0..9223372036854775808.0).contains(&f) {
                 let i = f as i64;
                 if i as f64 == f { return Ok(vec![vm.make_int(i)]); }
             }
         }
         Ok(vec![Value::nil()])
     });
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the result is reduced modulo the requested range, which fits the target type")]
     let v_math_random = vm.make_cfn_val(|vm, args| {
         if args.len() > 2 {
             return Err(VmError::RuntimeError("math.random: wrong number of arguments".into()));
         }
-        let r = RNG.with(|c| { let n = splitmix64(c.get()); c.set(n); n });
+        let r = splitmix64(vm.rng_state);
+        vm.rng_state = r;
         match args.len() {
             0 => Ok(vec![Value::float((r >> 11) as f64 * (1.0_f64 / (1u64 << 53) as f64))]),
             1 => {
                 let m = int_arg(args[0], "math.random")?;
                 // m == 0 means "any bits", like Lua's project.
-                if m == 0 { return Ok(vec![vm.make_int(r as i64)]); }
+                if m == 0 { return Ok(vec![vm.make_int(r.cast_signed())]); }
                 if m < 0 { return Err(VmError::RuntimeError("math.random: interval is empty".into())); }
-                Ok(vec![vm.make_int(1 + (r % m as u64) as i64)])
+                Ok(vec![vm.make_int(1 + (r % m.cast_unsigned()).cast_signed())])
             }
             _ => {
                 let lo = int_arg(args[0], "math.random")?;
@@ -130,16 +132,16 @@ pub(crate) fn open(vm: &mut Vm) {
                 // The full i64 span can't be a u64 range; Lua treats it
                 // as "any bits" rather than erroring.
                 if lo == i64::MIN && hi == i64::MAX {
-                    return Ok(vec![vm.make_int(r as i64)]);
+                    return Ok(vec![vm.make_int(r.cast_signed())]);
                 }
-                let range = hi as i128 - lo as i128 + 1;
-                Ok(vec![vm.make_int((lo as i128 + (r % range as u64) as i128) as i64)])
+                let range = i128::from(hi) - i128::from(lo) + 1;
+                Ok(vec![vm.make_int((i128::from(lo) + i128::from(r % range as u64)) as i64)])
             }
         }
     });
-    let v_math_randomseed = vm.make_cfn_val(|_, args| {
+    let v_math_randomseed = vm.make_cfn_val(|vm, args| {
         let seed = match args.first() { None => 0, Some(&v) => int_arg(v, "math.randomseed")? };
-        RNG.with(|c| c.set(seed as u64));
+        vm.rng_state = seed.cast_unsigned();
         Ok(vec![])
     });
     let v_math_fmod = vm.make_cfn_val(|vm, args| {
@@ -157,11 +159,12 @@ pub(crate) fn open(vm: &mut Vm) {
     let v_math_ult = vm.make_cfn_val(|_, args| {
         let a = int_arg(args.first().copied().unwrap_or(Value::nil()), "math.ult")?;
         let b = int_arg(args.get(1).copied().unwrap_or(Value::nil()), "math.ult")?;
-        Ok(vec![Value::bool((a as u64) < (b as u64))])
+        Ok(vec![Value::bool(a.cast_unsigned() < b.cast_unsigned())])
     });
 
     {
-        let mt = unsafe { &mut *(math_table_ptr as *mut Table) };
+        // SAFETY: `math_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
+        let mt = unsafe { &mut *math_table_ptr.cast::<Table>() };
         let k = vm.intern("pi");          mt.raw_set(k, Value::float(std::f64::consts::PI), &mut vm.gc);
         let k = vm.intern("huge");        mt.raw_set(k, Value::float(f64::INFINITY), &mut vm.gc);
         let k = vm.intern("maxinteger");  let v = vm.make_int(i64::MAX); mt.raw_set(k, v, &mut vm.gc);

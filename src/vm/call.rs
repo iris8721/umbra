@@ -1,3 +1,5 @@
+//! Calls and returns: frame setup, native calls, re-entry and unwinding.
+
 use super::*;
 
 // Script call depth limit per frame stack (LUAI_MAXSTACK-like: frames and
@@ -57,16 +59,19 @@ impl Vm {
     pub(crate) fn close_one(&mut self, reg: usize, boxed: bool, err_val: Value) -> VmResult<()> {
         let mut v = self.regs[reg];
         if boxed && let Some(p) = v.as_cell() {
+            // SAFETY: a boxed register holds a live cell [live].
             v = unsafe { (*(p as *const UpCell)).v };
         }
         if !v.is_truthy() { return Ok(()); }
         let close_key = self.intern("close");
         let close = if v.is_table() {
+            // SAFETY: `v` is a table [live].
             let t = unsafe { &*(v.as_table().unwrap() as *const Table) };
             let raw = t.raw_get(close_key);
             if !raw.is_nil() || t.metatable.is_none() { raw } else { self.index_miss(v, close_key)? }
         } else if v.is_string() {
             if self.string_lib.is_table() {
+                // SAFETY: `string_lib` is the string library table, rooted by the VM [live].
                 unsafe { &*(self.string_lib.as_table().unwrap() as *const Table) }.raw_get(close_key)
             } else {
                 Value::nil()
@@ -111,6 +116,7 @@ impl Vm {
         let mut top = last.top;
         for f in self.frames.iter().rev() {
             if f.base + 256 <= top { break; }
+            // SAFETY: [proto] frames and callables point at live Protos.
             top = top.max(f.base + unsafe { &*f.proto }.max_regs as usize);
         }
         top + 8
@@ -257,14 +263,14 @@ impl Vm {
         self.enter_c()?;
         let base = self.scratch_base() + 1;
         let needed = base + args.len() + 8;
-        if needed > self.regs.len() {
-            if let Err(e) = self.grow_regs(needed) { self.c_depth -= 1; return Err(e); }
-        }
+        if needed > self.regs.len()
+            && let Err(e) = self.grow_regs(needed) { self.c_depth -= 1; return Err(e); }
         self.regs[base..base + args.len()].copy_from_slice(args);
         let depth = self.frames.len();
         let tbc_floor = self.tbc.len();
         let r = match self.push_frame(cp.proto, cp.upvals_ptr, cp.upvals_len, base, args.len(), 255) {
             Ok(()) => {
+                // SAFETY: push_frame just succeeded, so there is a frame.
                 unsafe { self.frames.last_mut().unwrap_unchecked() }.fresh = true;
                 self.run_inner_floor(depth)
             }
@@ -326,6 +332,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn push_frame(&mut self, proto: *const Proto, upvals_ptr: *mut Value, upvals_len: usize, base: usize, nargs: usize, expected: u8) -> VmResult<()> {
         if self.frames.len() >= MAX_FRAMES { return Err(VmError::StackOverflow); }
+        // SAFETY: [proto] frames and callables point at live Protos.
         let p = unsafe { &*proto };
         let needed = base + p.max_regs as usize + 8;
         if needed > self.regs.len() { self.grow_regs(needed)?; }
@@ -347,6 +354,7 @@ impl Vm {
         if self.frames.len() == self.frames.capacity() {
             self.frames.reserve(8);
         }
+        // SAFETY: capacity was reserved above, so the slot past the end is allocated and unused.
         unsafe {
             let end = self.frames.as_mut_ptr().add(self.frames.len());
             std::ptr::write(end, f);
@@ -426,6 +434,7 @@ pub(crate) fn native_ptr(v: Value) -> Option<*mut NativeFn> {
 // register window, the host stack, or the running coroutine), so a native
 // may run a full collection without freeing itself or its upvalues.
 pub(crate) fn get_cfn(v: Value) -> Option<&'static NativeFn> {
+    // SAFETY: [proto] frames and callables point at live Protos.
     native_ptr(v).map(|p| unsafe { &*p })
 }
 
@@ -437,6 +446,7 @@ pub(crate) fn get_closure(v: Value) -> Option<*const Proto> {
     }
     if v.is_closure() {
         let lc = v.as_closure().unwrap() as *const LuaClosure;
+        // SAFETY: `v` is a closure value [live].
         return Some(unsafe { (*lc).proto });
     }
     None
@@ -455,8 +465,10 @@ pub(crate) fn get_proto_callable(v: Value) -> Option<CallableProto> {
         return Some(CallableProto { proto: raw as *const Proto, upvals_ptr: std::ptr::null_mut(), upvals_len: 0 });
     }
     if v.is_closure() {
-        let lc = v.as_closure().unwrap() as *mut LuaClosure;
+        let lc = v.as_closure().unwrap().cast::<LuaClosure>();
+        // SAFETY: `v` is a closure value [live].
         let (ptr, len) = unsafe { ((*lc).upvals_ptr(), (*lc).nupvals) };
+        // SAFETY: `v` is a closure value [live].
         return Some(CallableProto { proto: unsafe { (*lc).proto }, upvals_ptr: ptr, upvals_len: len });
     }
     None

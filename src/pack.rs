@@ -1,8 +1,8 @@
-// Lua 5.4 string.pack/string.unpack: the full format language — fixed-width
-// and native-size integers, floats, fixed-length/length-prefixed/zero-
-// terminated strings, padding, endianness ('<', '>', '=') and alignment
-// ('!n', 'Xop'). Native sizes match Lua on a 64-bit build: int 4, long/
-// lua_Integer/size_t 8, float 4, double/lua_Number 8, native alignment 8.
+//! Lua 5.4 string.pack/string.unpack: the full format language — fixed-width
+//! and native-size integers, floats, fixed-length/length-prefixed/zero-
+//! terminated strings, padding, endianness ('<', '>', '=') and alignment
+//! ('!n', 'Xop'). Native sizes match Lua on a 64-bit build: int 4, long/
+//! lua_Integer/size_t 8, float 4, double/lua_Number 8, native alignment 8.
 
 // Widest integer size the format accepts ('i16', 's16', '!16').
 const MAXINTSIZE: usize = 16;
@@ -17,6 +17,7 @@ pub enum PackValue {
     Str(Vec<u8>),
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "float-to-int conversions run only on values already checked to be in i64 range")]
 fn as_int(v: &PackValue) -> Result<i64, String> {
     match v {
         PackValue::Int(n) => Ok(*n),
@@ -163,6 +164,7 @@ fn push_int(out: &mut Vec<u8>, n: i64, size: usize, little: bool, neg: bool) {
     }
 }
 
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "string.pack semantics: sizes are 1..=16 and values are range-checked against the size before narrowing")]
 pub fn pack(fmt: &str, args: &[PackValue]) -> Result<Vec<u8>, String> {
     const WHO: &str = "string.pack";
     let f = fmt.as_bytes();
@@ -200,7 +202,7 @@ pub fn pack(fmt: &str, args: &[PackValue]) -> Result<Vec<u8>, String> {
             }
             Opt::Uint => {
                 let n = as_int(next_arg!()).map_err(|e| format!("{WHO}: {e}"))?;
-                if size < 8 && (n as u64) >= (1u64 << (size * 8)) {
+                if size < 8 && n.cast_unsigned() >= (1u64 << (size * 8)) {
                     return Err(format!("{WHO}: unsigned overflow"));
                 }
                 push_int(&mut out, n, size, h.little, false);
@@ -255,7 +257,7 @@ fn read_int(data: &[u8], pos: usize, size: usize, signed: bool, little: bool) ->
     let mut res: u64 = 0;
     for k in (0..limit).rev() {
         res <<= 8;
-        res |= bs[if little { k } else { size - 1 - k }] as u64;
+        res |= u64::from(bs[if little { k } else { size - 1 - k }]);
     }
     if size < 8 {
         if signed {
@@ -263,17 +265,18 @@ fn read_int(data: &[u8], pos: usize, size: usize, signed: bool, little: bool) ->
             res = (res ^ mask).wrapping_sub(mask);
         }
     } else if size > 8 {
-        let ext = if !signed || (res as i64) >= 0 { 0x00 } else { 0xFF };
+        let ext = if !signed || res.cast_signed() >= 0 { 0x00 } else { 0xFF };
         for k in 8..size {
             if bs[if little { k } else { size - 1 - k }] != ext {
                 return Err(format!("string.unpack: {size}-byte integer does not fit into Lua Integer"));
             }
         }
     }
-    Ok(res as i64)
+    Ok(res.cast_signed())
 }
 
 // posrelatI: 1-based position; 0 and positions before the start clip to 1.
+#[expect(clippy::cast_possible_wrap, reason = "lengths and positions are bounded by MAX_ALLOC_LEN, so they fit in i64")]
 fn pos_relat(init: i64, len: usize) -> i64 {
     if init > 0 { init }
     else if init == 0 || init.unsigned_abs() > len as u64 { 1 }
@@ -282,6 +285,7 @@ fn pos_relat(init: i64, len: usize) -> i64 {
 
 /// Returns the unpacked values and the byte position just past the last one
 /// consumed (0-based; the caller adds 1 for the 1-based result).
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "positions are range-checked against the data length before each conversion")]
 pub fn unpack(fmt: &str, data: &[u8], start: i64) -> Result<(Vec<PackValue>, usize), String> {
     const WHO: &str = "string.unpack";
     let pos0 = pos_relat(start, data.len());
@@ -306,7 +310,7 @@ pub fn unpack(fmt: &str, data: &[u8], start: i64) -> Result<(Vec<PackValue>, usi
             Opt::F32 => {
                 let arr: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
                 let v = if h.little { f32::from_le_bytes(arr) } else { f32::from_be_bytes(arr) };
-                results.push(PackValue::Float(v as f64));
+                results.push(PackValue::Float(f64::from(v)));
             }
             Opt::F64 => {
                 let arr: [u8; 8] = data[pos..pos + 8].try_into().unwrap();
@@ -338,6 +342,7 @@ pub fn unpack(fmt: &str, data: &[u8], start: i64) -> Result<(Vec<PackValue>, usi
 
 /// string.packsize: total bytes a format packs, or an error for the
 /// variable-length options ('s', 'z').
+#[expect(clippy::cast_possible_truncation, reason = "sizes are 1..=16 bytes")]
 pub fn packsize(fmt: &str) -> Result<usize, String> {
     const WHO: &str = "string.packsize";
     let f = fmt.as_bytes();
@@ -362,6 +367,7 @@ mod prop_tests {
     //! pack/unpack against an independent layout model, and arbitrary
     //! formats/data never panic.
     use super::*;
+    use std::fmt::Write as _;
     use proptest::prelude::*;
 
     #[derive(Debug, Clone)]
@@ -378,6 +384,7 @@ mod prop_tests {
         AlignTo(usize),
     }
 
+    #[expect(clippy::cast_possible_truncation, reason = "test oracle mirrors the interpreter's own guarded conversions")]
     fn int_item() -> impl Strategy<Value = Item> {
         let spec = prop_oneof![
             Just(("b".to_string(), 1, true)), Just(("B".to_string(), 1, false)),
@@ -431,15 +438,15 @@ mod prop_tests {
         for it in items {
             match it {
                 Item::Int { spec, n, .. } => { fmt += spec; args.push(PackValue::Int(*n)); }
-                Item::F32(v) => { fmt += "f"; args.push(PackValue::Float(*v as f64)); }
+                Item::F32(v) => { fmt += "f"; args.push(PackValue::Float(f64::from(*v))); }
                 Item::F64(v) => { fmt += "d"; args.push(PackValue::Float(*v)); }
-                Item::Chars(n, s) => { fmt += &format!("c{n}"); args.push(PackValue::Str(s.clone())); }
-                Item::LenStr(n, s) => { fmt += &format!("s{n}"); args.push(PackValue::Str(s.clone())); }
+                Item::Chars(n, s) => { let _ = write!(fmt, "c{n}"); args.push(PackValue::Str(s.clone())); }
+                Item::LenStr(n, s) => { let _ = write!(fmt, "s{n}"); args.push(PackValue::Str(s.clone())); }
                 Item::ZStr(s) => { fmt += "z"; args.push(PackValue::Str(s.clone())); }
                 Item::Pad => fmt += "x",
                 Item::Endian(c) => fmt.push(*c as char),
-                Item::MaxAlign(n) => fmt += &format!("!{n}"),
-                Item::AlignTo(n) => fmt += &format!("Xi{n}"),
+                Item::MaxAlign(n) => { let _ = write!(fmt, "!{n}"); },
+                Item::AlignTo(n) => { let _ = write!(fmt, "Xi{n}"); },
             }
             fmt.push(' ');
         }
@@ -458,7 +465,7 @@ mod prop_tests {
             let a = size.min(maxalign);
             if size > 1 && a > 1 {
                 if !a.is_power_of_two() { return None; }
-                while out.len() % a != 0 { out.push(0); }
+                while !out.len().is_multiple_of(a) { out.push(0); }
             }
             Some(())
         };
@@ -469,7 +476,7 @@ mod prop_tests {
             match it {
                 Item::Int { size, signed, n, .. } => {
                     align(&mut out, *size, maxalign)?;
-                    let wide: i128 = if *signed { *n as i128 } else { *n as u64 as i128 };
+                    let wide: i128 = if *signed { i128::from(*n) } else { i128::from((*n).cast_unsigned()) };
                     put(&mut out, &wide.to_le_bytes()[..*size], little);
                 }
                 Item::F32(v) => { align(&mut out, 4, maxalign)?; put(&mut out, &v.to_le_bytes(), little); }
@@ -541,6 +548,7 @@ mod prop_tests {
         }
 
         #[test]
+        #[expect(clippy::cast_possible_wrap, reason = "test oracle mirrors the interpreter's own guarded conversions")]
         fn unpack_at_offset_skips_prefix(items in prop::collection::vec(item(), 1..6),
                                          blocks in 0usize..3, fill: u8) {
             // Unpacking from position k+1 must not depend on the k bytes
@@ -565,12 +573,13 @@ mod prop_tests {
         }
 
         #[test]
+        #[expect(clippy::cast_possible_truncation, reason = "test oracle mirrors the interpreter's own guarded conversions")]
         fn out_of_range_ints_are_rejected(size in 1usize..8, signed: bool, n: i64) {
             let bits = size as u32 * 8;
             let fits = if signed {
                 n >= -(1i64 << (bits - 1)) && n < (1i64 << (bits - 1))
             } else {
-                (n as u64) < (1u64 << bits)
+                n.cast_unsigned() < (1u64 << bits)
             };
             let fmt = format!("{}{size}", if signed { 'i' } else { 'I' });
             prop_assert_eq!(pack(&fmt, &[PackValue::Int(n)]).is_ok(), fits);

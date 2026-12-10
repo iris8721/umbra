@@ -1,3 +1,5 @@
+//! `string.format` and the number formatting it shares with `tostring`.
+
 use super::*;
 
 fn pad_str(s: String, width: usize, left_align: bool, zero_pad: bool) -> String {
@@ -20,7 +22,7 @@ fn pad_str(s: String, width: usize, left_align: bool, zero_pad: bool) -> String 
 fn fmt_e(f: f64, prec: usize, upper: bool) -> String {
     if f.is_nan() { return if upper { "NAN".into() } else { "nan".into() }; }
     if f.is_infinite() { return if upper { "INF".into() } else { "inf".into() }; }
-    let t = format!("{:.*e}", prec, f);
+    let t = format!("{f:.prec$e}");
     let epos = t.rfind('e').unwrap();
     let ex: i32 = t[epos + 1..].parse().unwrap();
     let s = format!("{}e{}{:02}", &t[..epos], if ex < 0 { "-" } else { "+" }, ex.abs());
@@ -29,6 +31,7 @@ fn fmt_e(f: f64, prec: usize, upper: bool) -> String {
 
 // C-style %g: shortest of %e/%f at the given significant-digit count, with
 // trailing zeros stripped.
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "precision has at most two digits and exponents of finite f64s fit in i32")]
 fn fmt_g(f: f64, prec: usize, upper: bool, alt: bool) -> String {
     if f.is_nan() { return if upper { "NAN".into() } else { "nan".into() }; }
     if f.is_infinite() { return if upper { "INF".into() } else { "inf".into() }; }
@@ -48,7 +51,7 @@ fn fmt_g(f: f64, prec: usize, upper: bool, alt: bool) -> String {
         format!("{}e{}{:02}", m, if ex < 0 { "-" } else { "+" }, ex.abs())
     } else {
         let decimals = (p as i32 - 1 - exp).max(0) as usize;
-        let mut t = format!("{:.*}", decimals, f);
+        let mut t = format!("{f:.decimals$}");
         if !alt && t.contains('.') {
             while t.ends_with('0') { t.pop(); }
             if t.ends_with('.') { t.pop(); }
@@ -59,12 +62,13 @@ fn fmt_g(f: f64, prec: usize, upper: bool, alt: bool) -> String {
 }
 
 // C-style %a hex float on |f| (caller handles the sign).
+#[expect(clippy::cast_possible_truncation, reason = "hex digits and precision are below 16")]
 fn fmt_a(f: f64, prec: Option<usize>, upper: bool) -> String {
     if f.is_nan() { return if upper { "NAN".into() } else { "nan".into() }; }
     if f.is_infinite() { return if upper { "INF".into() } else { "inf".into() }; }
     if f == 0.0 { return "0x0p+0".into(); }
     let bits = f.abs().to_bits();
-    let raw_exp = ((bits >> 52) & 0x7ff) as i64;
+    let raw_exp = ((bits >> 52) & 0x7ff).cast_signed();
     let mut frac = bits & ((1u64 << 52) - 1);
     let (mut lead, mut e2) = if raw_exp == 0 { (0u64, -1022i64) } else { (1u64, raw_exp - 1023) };
     let mut digits = String::new();
@@ -106,6 +110,7 @@ fn fmt_a(f: f64, prec: Option<usize>, upper: bool) -> String {
     if upper { s.to_uppercase() } else { s }
 }
 
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "C printf semantics: %c/%x/%o reinterpret the integer argument")]
 pub(crate) fn string_format(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<Vec<Value>> {
     let mut out = String::new();
     let bytes = fmt.as_bytes();
@@ -188,6 +193,7 @@ pub(crate) fn string_format(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<
         };
         let fmt_int = |v: Value| -> VmResult<i64> {
             let v = if v.is_string() {
+                // SAFETY: `v` is a string [live].
                 match str_to_number(unsafe { string_ref(v) }).ok_or_else(|| num_err("number expected"))? {
                     Num::Int(n) => return Ok(n),
                     Num::Float(f) => Value::float(f),
@@ -195,7 +201,7 @@ pub(crate) fn string_format(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<
             } else { v };
             if let Some(n) = v.as_int() { return Ok(n); }
             if let Some(f) = v.as_float() {
-                if f.fract() == 0.0 && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+                if f.fract() == 0.0 && (-9223372036854775808.0..9223372036854775808.0).contains(&f) {
                     return Ok(f as i64);
                 }
                 return Err(num_err("number has no integer representation"));
@@ -205,6 +211,7 @@ pub(crate) fn string_format(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<
         let fmt_num = |v: Value| -> VmResult<f64> {
             if let Some(f) = v.to_float() { return Ok(f); }
             if v.is_string() {
+                // SAFETY: `v` is a string [live].
                 match str_to_number(unsafe { string_ref(v) }) {
                     Some(Num::Int(n)) => return Ok(n as f64),
                     Some(Num::Float(f)) => return Ok(f),
@@ -238,7 +245,7 @@ pub(crate) fn string_format(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<
                 pad_str(signed, width, left, zero && prec.is_none())
             }
             'u' => {
-                let n = fmt_int(v)? as u64;
+                let n = fmt_int(v)?.cast_unsigned();
                 check_flags("-0", true)?;
                 let mut raw = n.to_string();
                 if let Some(p) = prec {
@@ -248,7 +255,7 @@ pub(crate) fn string_format(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<
                 pad_str(raw, width, left, zero && prec.is_none())
             }
             'x' | 'X' | 'o' => {
-                let n = fmt_int(v)? as u64;
+                let n = fmt_int(v)?.cast_unsigned();
                 check_flags("-#0", true)?;
                 let mut raw = match spec { 'x' => format!("{n:x}"), 'X' => format!("{n:X}"), _ => format!("{n:o}") };
                 if let Some(p) = prec {
@@ -349,6 +356,7 @@ pub(crate) fn string_format(vm: &mut Vm, fmt: &str, args: &[Value]) -> VmResult<
                         if f.is_sign_negative() { format!("-{body}") } else { body }
                     }
                 } else if v.is_string() {
+                    // SAFETY: `v` is a string [live].
                     let sb = unsafe { string_ref(v) }.as_bytes();
                     let mut q: Vec<u8> = Vec::with_capacity(sb.len() + 2);
                     q.push(b'"');

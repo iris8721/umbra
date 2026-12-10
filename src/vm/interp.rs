@@ -6,9 +6,9 @@ impl Vm {
     pub(crate) fn resolve_const(&mut self, proto: &Proto, idx: usize) -> Value {
         // VM-independent constants (numbers, booleans, nil) were decoded by
         // the compiler; strings need this VM's interned pointer.
-        if let Some(&bits) = proto.kvals.get(idx) {
-            if bits != crate::chunk::KVAL_UNRESOLVED { return Value::from_raw(bits); }
-        }
+        if let Some(&bits) = proto.kvals.get(idx)
+            && bits != crate::chunk::KVAL_UNRESOLVED { return Value::from_raw(bits); }
+        // SAFETY: [code] constant operands index the proto's constant table.
         let c = unsafe { proto.consts.get_unchecked(idx) };
         if let Const::Str(sc) = c {
             let (owner, bits) = sc.cached();
@@ -78,11 +78,8 @@ impl Vm {
     // instruction, plus the checkpoint work unless `skip_head`, then return
     // Ok(false) with frame.pc at the next one. Ok(true): a Return or a
     // native tail call ended the run.
-    //
-    // R!/RK! expand to unchecked accesses; a few call sites already sit
-    // inside unsafe blocks, which would warn without the allow.
     #[cfg_attr(umbra_threaded, inline(never))]
-    #[allow(unused_unsafe)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "operands decode from compiler-validated bytecode: counts fit in u8 and jumps stay in the code; string and table lengths fit in i64")]
     pub(crate) fn run_loop<const ONE: bool>(&mut self, skip_head: bool) -> VmResult<bool> {
         let mut stepped = false;
         'outer: loop {
@@ -90,8 +87,10 @@ impl Vm {
             // 'outer re-entry does it, exactly as in the plain loop.
             if !(ONE && skip_head && !stepped) { self.run_head()?; }
             if ONE && stepped { return Ok(false); }
-            let frame = self.frames.last_mut().unwrap() as *mut Frame;
+            let frame = std::ptr::from_mut::<Frame>(self.frames.last_mut().unwrap());
+            // SAFETY: [frame] re-derived by refresh! after anything that pushes or pops frames.
             let mut frame = unsafe { &mut *frame };
+            // SAFETY: [proto] frames and callables point at live Protos.
             let mut proto = unsafe { &*frame.proto };
             // The pc lives in a local; it is stored to frame.pc at every
             // fetch (store-only, never reloaded) so error naming, tracebacks
@@ -103,6 +102,7 @@ impl Vm {
             // refreshes it before continuing. One pointer instead of a
             // base index plus the regs pointer keeps the dispatch loop's
             // live state small enough to stay in registers.
+            // SAFETY: [code] push_frame sized regs to cover this frame's window.
             let mut rb = unsafe { self.regs.as_mut_ptr().add(frame.base) };
 
             // Register and constant indices come from the compiler's own
@@ -110,11 +110,13 @@ impl Vm {
             // push_frame sizes the window for), so indexing is unchecked —
             // the bounds checks were a measurable slice of dispatch cost.
             macro_rules! R {
+                // SAFETY: [code] register operands are below max_regs, inside the frame's window.
                 ($r:expr) => { *unsafe { &mut *rb.add($r) } }
             }
             macro_rules! RK {
                 ($x:expr) => {
                     if is_rk($x) { self.resolve_const(proto, rk_idx($x)) }
+                    // SAFETY: [code] register operands are below max_regs, inside the frame's window.
                     else { unsafe { *rb.add($x) } }
                 }
             }
@@ -122,9 +124,12 @@ impl Vm {
             // after anything that can push/pop frames or move the registers.
             macro_rules! refresh {
                 () => {
-                    frame = unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) };
+                    // SAFETY: [frame] freshly derived from the current top frame.
+                    frame = unsafe { &mut *std::ptr::from_mut(self.frames.last_mut().unwrap()) };
                     pc = frame.pc;
+                    // SAFETY: [proto] frames and callables point at live Protos.
                     proto = unsafe { &*frame.proto };
+                    // SAFETY: [code] push_frame sized regs to cover this frame's window.
                     rb = unsafe { self.regs.as_mut_ptr().add(frame.base) };
                 }
             }
@@ -194,6 +199,7 @@ impl Vm {
             // real Jmp.
             macro_rules! fused_jmp {
                 ($taken:expr) => {{
+                    // SAFETY: [code] pc stays inside the code: every path ends in Return.
                     let j = unsafe { *proto.code.get_unchecked(pc) };
                     debug_assert!(iop(j) == Op::Jmp as u8);
                     pc += 1;
@@ -211,6 +217,7 @@ impl Vm {
                     let tv = $tv;
                     let kv = $kv;
                     if tv.is_table() {
+                        // SAFETY: `tv` is a table [live].
                         let t = unsafe { &*(tv.as_table().unwrap() as *const Table) };
                         let raw = t.raw_get(kv);
                         if !raw.is_nil() || t.metatable.is_none() {
@@ -229,6 +236,7 @@ impl Vm {
                     let kv = $kv;
                     let vv = $vv;
                     if tv.is_table() {
+                        // SAFETY: `tv` is a table [live]; no other reference to it is held [excl].
                         let t = unsafe { table_ref(tv) };
                         // Overwrite of an existing string-keyed field in a
                         // table with a metatable: one probe, no __newindex
@@ -264,6 +272,7 @@ impl Vm {
                     if stepped { frame.pc = pc; return Ok(false); }
                     stepped = true;
                 }
+                // SAFETY: [code] pc stays inside the code: every path ends in Return.
                 let instr = unsafe { *proto.code.get_unchecked(pc) };
                 pc += 1; frame.pc = pc;
                 let a   = move || ia(instr);
@@ -275,15 +284,17 @@ impl Vm {
                 // Op is #[repr(u8)] with contiguous variants 0..=Op::LAST and the
                 // compiler only emits valid opcodes, so decode unchecked.
                 debug_assert!(iop(instr) <= Op::LAST as u8);
+                // SAFETY: [code] Op is #[repr(u8)] with contiguous variants and the compiler emits only valid opcodes.
                 match unsafe { std::mem::transmute::<u8, Op>(iop(instr)) } {
                     Op::LoadNil  => R!(a()) = Value::nil(),
                     Op::LoadBool => {
                         R!(a()) = Value::bool(b() != 0);
                         if c() != 0 { pc += 1; }
                     }
-                    Op::LoadInt  => R!(a()) = Value::int(sbx() as i64),
+                    Op::LoadInt  => R!(a()) = Value::int(i64::from(sbx())),
                     Op::LoadK    => {
                         let v = self.resolve_const(proto, bx());
+                        // SAFETY: [code] register operands are below max_regs, inside the frame's window.
                         unsafe { *rb.add(a()) = v; }
                     }
                     Op::Move     => R!(a()) = R!(b()),
@@ -370,9 +381,12 @@ impl Vm {
                     Op::Len  => {
                         let v = R!(b());
                         if v.is_string() {
+                            // SAFETY: `v` is a string [live].
                             let s = unsafe { string_ref(v) };
                             R!(a()) = Value::int(s.len() as i64);
+                        // SAFETY: `v` is a table [live]; no other reference to it is held [excl].
                         } else if v.is_table() && unsafe { table_ref(v) }.metatable.is_none() {
+                            // SAFETY: `v` is a table [live]; no other reference to it is held [excl].
                             R!(a()) = Value::int(unsafe { table_ref(v) }.length());
                         } else {
                             self.op_len(instr)?;
@@ -537,6 +551,7 @@ impl Vm {
 
                     Op::NewTable => {
                         let ptr = self.gc.new_table_sized(b(), c());
+                        // SAFETY: [code] register operands are below max_regs, inside the frame's window.
                         unsafe { *rb.add(a()) = Value::table(ptr); }
                         ck!();
                     }
@@ -549,23 +564,24 @@ impl Vm {
                     Op::GetField => {
                         let kv = self.resolve_const(proto, c());
                         let tv = R!(b());
-                        if tv.is_table() {
-                            if let Some(h) = proto.field_cache.get(2 * (pc - 1)) {
+                        if tv.is_table()
+                            && let Some(h) = proto.field_cache.get(2 * (pc - 1)) {
+                                // SAFETY: `tv` is a table [live].
                                 let t = unsafe { &*(tv.as_table().unwrap() as *const Table) };
                                 if let Some(v) = t.hash.get_str_hinted(kv.as_string().unwrap(), h) {
                                     R!(a()) = v;
                                     continue;
                                 }
                             }
-                        }
                         get_table!(a(), tv, kv, b());
                     }
                     Op::SetField => {
                         let kv = self.resolve_const(proto, b());
                         let tv = R!(a());
                         let vv = RK!(c());
-                        if tv.is_table() && !vv.is_nil() {
-                            if let Some(h) = proto.field_cache.get(2 * (pc - 1)) {
+                        if tv.is_table() && !vv.is_nil()
+                            && let Some(h) = proto.field_cache.get(2 * (pc - 1)) {
+                                // SAFETY: `tv` is a table [live]; no other reference to it is held [excl].
                                 let t = unsafe { table_ref(tv) };
                                 if t.gc.color != GcColor::Black || !vv.maybe_gc() {
                                     let ks = kv.as_string().unwrap();
@@ -582,7 +598,6 @@ impl Vm {
                                     }
                                 }
                             }
-                        }
                         set_table!(tv, kv, vv, a());
                     }
                     Op::SelfOp => {
@@ -591,8 +606,9 @@ impl Vm {
                         R!(a() + 1) = tv;
                         // Method cache: a hinted hit in the receiver, else a
                         // hinted hit in its metatable's __index table.
-                        if tv.is_table() {
-                            if let Some(h) = proto.field_cache.get(2 * (pc - 1)) {
+                        if tv.is_table()
+                            && let Some(h) = proto.field_cache.get(2 * (pc - 1)) {
+                                // SAFETY: `tv` is a table [live].
                                 let t = unsafe { &*(tv.as_table().unwrap() as *const Table) };
                                 let ks = kv.as_string().unwrap();
                                 if let Some(v) = t.hash.get_str_hinted(ks, h) {
@@ -600,9 +616,12 @@ impl Vm {
                                     continue;
                                 }
                                 if let Some(mt) = t.metatable {
+                                    // SAFETY: [live] a table's metatable is a live table.
                                     let idx = unsafe { (*mt).raw_get(self.k_index) };
                                     if idx.is_table() {
+                                        // SAFETY: `idx` is a table [live].
                                         let it = unsafe { &*(idx.as_table().unwrap() as *const Table) };
+                                        // SAFETY: [code] field instructions own two field-cache slots at 2*pc.
                                         let h2 = unsafe { proto.field_cache.get_unchecked(2 * (pc - 1) + 1) };
                                         if let Some(v) = it.hash.get_str_hinted(ks, h2) {
                                             R!(a()) = v;
@@ -611,7 +630,6 @@ impl Vm {
                                     }
                                 }
                             }
-                        }
                         get_table!(a(), tv, kv, b());
                     }
                     Op::SetList => {
@@ -621,15 +639,15 @@ impl Vm {
 
                     Op::GetGlobal => {
                         let bi = bx();
-                        let cached = proto.global_cache.get(bi).map(|c| c.get());
-                        if let Some((owner, g, bits)) = cached {
-                            if bits != 0 && owner == self.id
+                        let cached = proto.global_cache.get(bi).map(Cell::get);
+                        if let Some((owner, g, bits)) = cached
+                            && bits != 0 && owner == self.id
                                 && g == self.globals_gen
                             {
+                                // SAFETY: [code] register operands are below max_regs, inside the frame's window.
                                 unsafe { *rb.add(a()) = Value::from_raw(bits); }
                                 continue;
                             }
-                        }
                         self.op_getglobal(instr)?;
                         continue 'outer;
                     }
@@ -728,9 +746,9 @@ impl Vm {
                         if sv.is_int_like() {
                             // General integer loop: count down, wrapping
                             // index add (the count keeps it in range).
-                            let n = R!(a() + 1).as_int().unwrap() as u64;
+                            let n = R!(a() + 1).as_int().unwrap().cast_unsigned();
                             if n != 0 {
-                                let cnt = self.make_int((n - 1) as i64);
+                                let cnt = self.make_int((n - 1).cast_signed());
                                 let iv = self.make_int(R!(a()).as_int().unwrap().wrapping_add(sv.as_int().unwrap()));
                                 R!(a() + 1) = cnt;
                                 R!(a()) = iv;
@@ -770,6 +788,7 @@ impl Vm {
                     }
                     Op::GetUpval => {
                         let v = if b() < frame.upvals_len {
+                            // SAFETY: [proto] [code] upvalue operands are below the closure's upvals_len.
                             unsafe { *frame.upvals_ptr.add(b()) }
                         } else {
                             Value::nil()
@@ -785,6 +804,7 @@ impl Vm {
                             // mark the value unconditionally when a cycle is
                             // live (over-marking only costs retention).
                             if v.maybe_gc() { self.gc.barrier_val(v); }
+                            // SAFETY: [proto] [code] upvalue operands are below the closure's upvals_len.
                             unsafe { *frame.upvals_ptr.add(b()) = v; }
                         }
                     }
@@ -808,6 +828,7 @@ impl Vm {
                     Op::GetCell => {
                         let c = R!(b());
                         R!(a()) = match c.as_cell() {
+                            // SAFETY: a cell value points at a live UpCell [live].
                             Some(p) => unsafe { (*(p as *const UpCell)).v },
                             None => c,
                         };
@@ -816,7 +837,8 @@ impl Vm {
                         let v = R!(b());
                         match R!(a()).as_cell() {
                             Some(p) => {
-                                let c = unsafe { &mut *(p as *mut UpCell) };
+                                // SAFETY: a cell value points at a live UpCell [live]; no other reference to it is held.
+                                let c = unsafe { &mut *p.cast::<UpCell>() };
                                 if c.gc.color == GcColor::Black && v.maybe_gc() { self.gc.barrier_val(v); }
                                 c.v = v;
                             }
@@ -824,16 +846,20 @@ impl Vm {
                         }
                     }
                     Op::GetUpvalCell => {
+                        // SAFETY: [proto] [code] upvalue operands are below the closure's upvals_len.
                         let c = if b() < frame.upvals_len { unsafe { *frame.upvals_ptr.add(b()) } } else { Value::nil() };
                         R!(a()) = match c.as_cell() {
+                            // SAFETY: a cell value points at a live UpCell [live].
                             Some(p) => unsafe { (*(p as *const UpCell)).v },
                             None => Value::nil(),
                         };
                     }
                     Op::SetUpvalCell => {
+                        // SAFETY: [proto] [code] upvalue operands are below the closure's upvals_len.
                         let c = if b() < frame.upvals_len { unsafe { *frame.upvals_ptr.add(b()) } } else { Value::nil() };
                         if let Some(p) = c.as_cell() {
-                            let c = unsafe { &mut *(p as *mut UpCell) };
+                            // SAFETY: a cell value points at a live UpCell [live]; no other reference to it is held.
+                            let c = unsafe { &mut *p.cast::<UpCell>() };
                             let v = R!(a());
                             if c.gc.color == GcColor::Black && v.maybe_gc() { self.gc.barrier_val(v); }
                             c.v = v;
@@ -854,9 +880,8 @@ impl Vm {
         if at + fill > self.regs.len() { self.regs.resize(at + fill + 64, Value::nil()); }
         for (i, v) in results.into_iter().take(fill).enumerate() { self.regs[at + i] = v; }
         for i in nr..fill { self.regs[at + i] = Value::nil(); }
-        if expected == 255 {
-            if let Some(f) = self.frames.last_mut() { f.top = at + nr; }
-        }
+        if expected == 255
+            && let Some(f) = self.frames.last_mut() { f.top = at + nr; }
     }
 
     // Same contract as place_results, but the results already sit in the
@@ -874,9 +899,8 @@ impl Vm {
             for i in 0..n { self.regs[at + i] = self.regs[src + i]; }
         }
         for i in n..fill { self.regs[at + i] = Value::nil(); }
-        if expected == 255 {
-            if let Some(f) = self.frames.last_mut() { f.top = at + nr; }
-        }
+        if expected == 255
+            && let Some(f) = self.frames.last_mut() { f.top = at + nr; }
     }
 }
 
@@ -889,24 +913,31 @@ impl Vm {
 impl Vm {
     #[inline(always)]
     fn top_frame(&mut self) -> &'static mut Frame {
-        unsafe { &mut *(self.frames.last_mut().unwrap() as *mut Frame) }
+        // SAFETY: [frame] callers re-derive the frame after pushing or popping frames.
+        unsafe { &mut *std::ptr::from_mut::<Frame>(self.frames.last_mut().unwrap()) }
     }
 
     // `#` on anything but a string or a metatable-less table.
     #[inline(never)]
+    #[expect(clippy::cast_possible_wrap, reason = "lengths and positions are bounded by MAX_ALLOC_LEN, so they fit in i64")]
     fn op_len(&mut self, instr: u32) -> VmResult<()> {
         let frame = self.top_frame();
+        // SAFETY: [proto] frames and callables point at live Protos.
         let (base, proto, pc) = (frame.base, unsafe { &*frame.proto }, frame.pc);
         let v = self.regs[base + ib(instr)];
         let res = if v.is_string() {
+            // SAFETY: `v` is a string [live].
             Value::int(unsafe { string_ref(v) }.len() as i64)
         } else if v.is_bytes() {
+            // SAFETY: `v` is a bytes value [live].
             Value::int(unsafe { (*(v.as_bytes_ptr().unwrap() as *const RtBytes)).len } as i64)
         } else if v.is_table() {
+            // SAFETY: `v` is a table [live].
             let t = unsafe { &*(v.as_table().unwrap() as *const Table) };
             let mm = match t.metatable {
                 Some(mt) => {
                     let key = self.intern("__len");
+                    // SAFETY: [live] a table's metatable is a live table.
                     unsafe { (*mt).raw_get(key) }
                 }
                 None => Value::nil(),
@@ -927,6 +958,7 @@ impl Vm {
     #[inline(never)]
     fn op_concat(&mut self, instr: u32) -> VmResult<()> {
         let frame = self.top_frame();
+        // SAFETY: [proto] frames and callables point at live Protos.
         let (base, proto, pc) = (frame.base, unsafe { &*frame.proto }, frame.pc);
         // Snapshot the operand registers: concat_two can run a __concat
         // metamethod that reallocates self.regs.
@@ -959,10 +991,12 @@ impl Vm {
     }
 
     #[inline(never)]
+    #[expect(clippy::cast_possible_wrap, reason = "lengths and positions are bounded by MAX_ALLOC_LEN, so they fit in i64")]
     fn op_setlist(&mut self, instr: u32) {
         let frame = self.top_frame();
         let (base, top) = (frame.base, frame.top);
         let a = ia(instr);
+        // SAFETY: `self.regs[base + a]` is a table [live]; no other reference to it is held [excl].
         let t = unsafe { table_ref(self.regs[base + a]) };
         let offset = (ic(instr) - 1) * 50;
         let n = if ib(instr) == 0 { top.saturating_sub(base + a + 1) } else { ib(instr) };
@@ -975,6 +1009,7 @@ impl Vm {
     #[inline(never)]
     fn op_getglobal(&mut self, instr: u32) -> VmResult<()> {
         let frame = self.top_frame();
+        // SAFETY: [proto] frames and callables point at live Protos.
         let (base, proto) = (frame.base, unsafe { &*frame.proto });
         let bi = ibx(instr);
         let k = self.resolve_const(proto, bi);
@@ -992,6 +1027,7 @@ impl Vm {
     #[inline(never)]
     fn op_setglobal(&mut self, instr: u32) -> VmResult<()> {
         let frame = self.top_frame();
+        // SAFETY: [proto] frames and callables point at live Protos.
         let (base, proto) = (frame.base, unsafe { &*frame.proto });
         let k = self.resolve_const(proto, ibx(instr));
         if !k.is_string() {
@@ -1005,8 +1041,10 @@ impl Vm {
 
     // Call of anything but a script function: natives and __call tables.
     #[inline(never)]
+    #[expect(clippy::cast_possible_truncation, reason = "operands decode from compiler-validated bytecode: counts fit in u8 and jumps stay in the code")]
     fn op_call_other(&mut self, instr: u32) -> VmResult<()> {
         let frame = self.top_frame();
+        // SAFETY: [proto] frames and callables point at live Protos.
         let (base, proto, pc, top) = (frame.base, unsafe { &*frame.proto }, frame.pc, frame.top);
         let (a, b, c) = (ia(instr), ib(instr), ic(instr));
         let func = base + a;
@@ -1054,6 +1092,7 @@ impl Vm {
     #[inline(never)]
     fn op_tailcall(&mut self, instr: u32) -> VmResult<bool> {
         let frame = self.top_frame();
+        // SAFETY: [proto] frames and callables point at live Protos.
         let (base, proto, pc, top) = (frame.base, unsafe { &*frame.proto }, frame.pc, frame.top);
         let (a, b) = (ia(instr), ib(instr));
         let mut fn_val = self.regs[base + a];
@@ -1069,6 +1108,7 @@ impl Vm {
             fn_val = self.regs[base + a];
         }
         if let Some(cp) = get_proto_callable(fn_val) {
+            // SAFETY: [proto] frames and callables point at live Protos.
             let p = unsafe { &*cp.proto };
             let needed = base + (p.max_regs as usize).max(nargs) + 8;
             if needed > self.regs.len() { self.grow_regs(needed)?; }
@@ -1152,6 +1192,7 @@ impl Vm {
     // `not (limit < init)`, so a NaN limit still runs the body once. Sets
     // frame.pc to the body or past the loop.
     #[inline(never)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "operands decode from compiler-validated bytecode: counts fit in u8 and jumps stay in the code")]
     fn op_forprep(&mut self, instr: u32) -> VmResult<()> {
         let frame = self.top_frame();
         let ra = frame.base + ia(instr);
@@ -1166,7 +1207,7 @@ impl Vm {
             match for_int_count(i, lim, s) {
                 None => frame.pc = skip,
                 Some(n) => {
-                    self.regs[ra + 1] = self.make_int(n as i64);
+                    self.regs[ra + 1] = self.make_int(n.cast_signed());
                     self.regs[ra + 3] = self.regs[ra];
                 }
             }
@@ -1188,6 +1229,7 @@ impl Vm {
     // vars; a script iterator's frame is pushed at a+5 so its Return lands
     // the results on a+4 like the native path.
     #[inline(never)]
+    #[expect(clippy::cast_possible_truncation, reason = "operands decode from compiler-validated bytecode: counts fit in u8 and jumps stay in the code")]
     fn op_tforcall(&mut self, instr: u32) -> VmResult<()> {
         let ra = self.top_frame().base + ia(instr);
         let (fn_val, state, ctrl) = (self.regs[ra], self.regs[ra + 1], self.regs[ra + 2]);
@@ -1205,6 +1247,7 @@ impl Vm {
                     "attempt to call a {} value (for iterator 'for iterator')",
                     fn_val.type_name())))?;
             let new_base = ra + 5;
+            // SAFETY: [proto] frames and callables point at live Protos.
             let needed = new_base + unsafe { &*cp.proto }.max_regs as usize + 8;
             if needed > self.regs.len() { self.grow_regs(needed)?; }
             self.regs[new_base] = state;
@@ -1218,24 +1261,29 @@ impl Vm {
     #[inline(never)]
     fn op_closure(&mut self, instr: u32) {
         let frame = self.top_frame();
+        // SAFETY: [proto] frames and callables point at live Protos.
         let (base, proto) = (frame.base, unsafe { &*frame.proto });
+        // SAFETY: [code] Closure's Bx indexes the proto's nested protos.
         let inner_proto = unsafe { proto.protos.get_unchecked(ibx(instr)) };
         let closure_val = if inner_proto.upvals.is_empty() {
-            Value::userdata(inner_proto as *const Proto as *mut u8)
+            Value::userdata(std::ptr::from_ref::<Proto>(inner_proto) as *mut u8)
         } else {
             let lc = self.gc.new_closure(inner_proto, inner_proto.upvals.len());
+            // SAFETY: `lc` is the closure just allocated with inner_proto.upvals.len() slots.
             let dst = unsafe { (*lc).upvals_ptr() };
             for (i, desc) in inner_proto.upvals.iter().enumerate() {
                 let v = if desc.in_stack {
                     self.regs[base + desc.idx as usize]
                 } else if (desc.idx as usize) < frame.upvals_len {
+                    // SAFETY: [proto] desc.idx < upvals_len is checked.
                     unsafe { *frame.upvals_ptr.add(desc.idx as usize) }
                 } else {
                     Value::nil()
                 };
+                // SAFETY: `i` < nupvals of the closure just allocated.
                 unsafe { *dst.add(i) = v; }
             }
-            Value::closure(lc as *mut u8)
+            Value::closure(lc.cast::<u8>())
         };
         self.regs[base + ia(instr)] = closure_val;
         self.step_count += 1;
@@ -1257,9 +1305,11 @@ impl Vm {
     // Indexing a non-table: strings and bytes go to their method tables
     // (bytes also take integer indices), anything else is an error.
     #[inline(never)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "indices are range-checked (or clamped) before each conversion")]
     fn index_other(&mut self, tv: Value, kv: Value, treg: usize) -> VmResult<Value> {
         if tv.is_string() {
             return Ok(if self.string_lib.is_table() {
+                // SAFETY: the string/bytes library tables are rooted by the VM [live].
                 unsafe { &*(self.string_lib.as_table().unwrap() as *const Table) }.raw_get(kv)
             } else {
                 Value::nil()
@@ -1267,15 +1317,17 @@ impl Vm {
         }
         if tv.is_bytes() {
             if kv.is_int_like() {
+                // SAFETY: `tv` is a bytes value [live].
                 let b = unsafe { &*(tv.as_bytes_ptr().unwrap() as *const RtBytes) };
                 let i = kv.as_int().unwrap();
                 return Ok(if i >= 1 && i <= b.len as i64 {
-                    Value::int(b.data[(i - 1) as usize] as i64)
+                    Value::int(i64::from(b.data[(i - 1) as usize]))
                 } else {
                     Value::nil()
                 });
             }
             return Ok(if self.bytes_lib.is_table() {
+                // SAFETY: the string/bytes library tables are rooted by the VM [live].
                 unsafe { &*(self.bytes_lib.as_table().unwrap() as *const Table) }.raw_get(kv)
             } else {
                 Value::nil()
@@ -1283,15 +1335,18 @@ impl Vm {
         }
         let frame = self.top_frame();
         Err(VmError::RuntimeError(format!("attempt to index a {} value{}",
+            // SAFETY: [proto] frames and callables point at live Protos.
             tv.type_name(), varinfo(unsafe { &*frame.proto }, frame.pc - 1, treg))))
     }
 
     // Storing into a non-table: bytes take integer indices and byte
     // values, anything else is an error.
     #[inline(never)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "indices are range-checked (or clamped) before each conversion")]
     fn newindex_other(&mut self, tv: Value, kv: Value, vv: Value, treg: usize) -> VmResult<()> {
         if tv.is_bytes() {
-            let b = unsafe { &mut *(tv.as_bytes_ptr().unwrap() as *mut RtBytes) };
+            // SAFETY: `tv` is a bytes value [live]; no other reference to it is held [excl].
+            let b = unsafe { &mut *tv.as_bytes_ptr().unwrap().cast::<RtBytes>() };
             let i = match kv.as_int() {
                 Some(i) if i >= 1 && i <= b.len as i64 => i,
                 _ => return Err(VmError::RuntimeError("bytes index out of bounds".into())),
@@ -1305,6 +1360,7 @@ impl Vm {
         }
         let frame = self.top_frame();
         Err(VmError::RuntimeError(format!("attempt to index a {} value{}",
+            // SAFETY: [proto] frames and callables point at live Protos.
             tv.type_name(), varinfo(unsafe { &*frame.proto }, frame.pc - 1, treg))))
     }
 }
@@ -1342,8 +1398,8 @@ fn lua_fmod(x: f64, y: f64) -> f64 {
 // Lua shift semantics: negative counts shift the other way, |n| >= 64 gives 0.
 fn lua_shl(x: i64, n: i64) -> i64 {
     if n <= -64 || n >= 64 { 0 }
-    else if n >= 0 { ((x as u64) << n) as i64 }
-    else { ((x as u64) >> -n) as i64 }
+    else if n >= 0 { (x.cast_unsigned() << n).cast_signed() }
+    else { (x.cast_unsigned() >> -n).cast_signed() }
 }
 
 // A counted for-loop keeps its remaining iteration count in the limit
@@ -1363,12 +1419,13 @@ enum ForPrep { Skip, Count(u64), General }
 // (ceiled for a negative step) and clipped to the integer range; the
 // count is the number of iterations after the first, None when the loop
 // doesn't run at all.
+#[expect(clippy::cast_possible_truncation, reason = "float-to-int conversions run only on values already checked to be in i64 range")]
 fn for_int_count(i: i64, lim: Num, s: i64) -> Option<u64> {
     let l = match lim {
         Num::Int(l) => l,
         Num::Float(f) => {
             let f = if s > 0 { f.floor() } else { f.ceil() };
-            if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+            if (-9223372036854775808.0..9223372036854775808.0).contains(&f) {
                 f as i64
             } else if f > 0.0 {
                 if s < 0 { return None; }
@@ -1383,10 +1440,10 @@ fn for_int_count(i: i64, lim: Num, s: i64) -> Option<u64> {
     };
     if s > 0 {
         if i > l { return None; }
-        Some((l as u64).wrapping_sub(i as u64) / s as u64)
+        Some(l.cast_unsigned().wrapping_sub(i.cast_unsigned()) / s.cast_unsigned())
     } else {
         if i < l { return None; }
-        Some((i as u64).wrapping_sub(l as u64) / ((-(s + 1)) as u64 + 1))
+        Some(i.cast_unsigned().wrapping_sub(l.cast_unsigned()) / ((-(s + 1)).cast_unsigned() + 1))
     }
 }
 
@@ -1398,8 +1455,8 @@ fn for_prep_count(i: i64, lim: Value, s: i64) -> ForPrep {
     let Some(count) = for_int_count(i, lim, s) else { return ForPrep::Skip };
     // Every index the loop produces must be an inline int (ForLoop steps
     // them with a raw payload add).
-    let last = i as i128 + count as i128 * s as i128;
-    let inline = crate::value::INLINE_INT_MIN as i128..=crate::value::INLINE_INT_MAX as i128;
+    let last = i128::from(i) + i128::from(count) * i128::from(s);
+    let inline = i128::from(crate::value::INLINE_INT_MIN)..=i128::from(crate::value::INLINE_INT_MAX);
     if count <= FOR_COUNT_MAX && inline.contains(&last) { ForPrep::Count(count) } else { ForPrep::General }
 }
 

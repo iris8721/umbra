@@ -1,26 +1,35 @@
+//! Metamethod lookup and the metamethod fallbacks of arithmetic, comparison,
+//! indexing and calls.
+
 use super::*;
 
 impl Vm {
     pub(crate) fn get_mm(&mut self, obj: Value, name: &str) -> Value {
         if !obj.is_table() { return Value::nil(); }
+        // SAFETY: `obj` is a table [live].
         let mt_ptr = unsafe { &*(obj.as_table().unwrap() as *const Table) }.metatable;
-        let mt_ptr = match mt_ptr { Some(p) => p, None => return Value::nil() };
+        let Some(mt_ptr) = mt_ptr else { return Value::nil() };
         let key = self.intern(name);
+        // SAFETY: [live] a table's metatable is a live table.
         unsafe { (*mt_ptr).raw_get(key) }
     }
 
     pub(crate) fn get_mm2(&mut self, a: Value, b: Value, name: &str) -> Value {
         let key = self.intern(name);
         if a.is_table() {
+            // SAFETY: `a` is a table [live].
             let mt_ptr = unsafe { &*(a.as_table().unwrap() as *const Table) }.metatable;
             if let Some(mt) = mt_ptr {
+                // SAFETY: [live] a table's metatable is a live table.
                 let mm = unsafe { (*mt).raw_get(key) };
                 if !mm.is_nil() { return mm; }
             }
         }
         if b.is_table() {
+            // SAFETY: `b` is a table [live].
             let mt_ptr = unsafe { &*(b.as_table().unwrap() as *const Table) }.metatable;
             if let Some(mt) = mt_ptr {
+                // SAFETY: [live] a table's metatable is a live table.
                 let mm = unsafe { (*mt).raw_get(key) };
                 if !mm.is_nil() { return mm; }
             }
@@ -36,11 +45,14 @@ impl Vm {
     pub(crate) fn index_miss(&mut self, tbl: Value, key: Value) -> VmResult<Value> {
         let mut current = tbl;
         for _ in 0..100 {
+            // SAFETY: `current` is a table [live].
             let mt_ptr = unsafe { &*(current.as_table().unwrap() as *const Table) }.metatable;
-            let mt_ptr = match mt_ptr { None => return Ok(Value::nil()), Some(p) => p };
+            let Some(mt_ptr) = mt_ptr else { return Ok(Value::nil()) };
+            // SAFETY: [live] a table's metatable is a live table.
             let mm = unsafe { (*mt_ptr).raw_get(self.k_index) };
             if mm.is_nil() { return Ok(Value::nil()); }
             if mm.is_table() {
+                // SAFETY: `mm` is a table [live].
                 let raw = unsafe { &*(mm.as_table().unwrap() as *const Table) }.raw_get(key);
                 if !raw.is_nil() { return Ok(raw); }
                 current = mm;
@@ -58,22 +70,24 @@ impl Vm {
         for _ in 0..100 {
             if !current.is_table() { break; }
             let (existing, mt_ptr) = {
+                // SAFETY: `current` is a table [live].
                 let t = unsafe { &*(current.as_table().unwrap() as *const Table) };
                 (t.raw_get(key), t.metatable)
             };
             if !existing.is_nil() {
+                // SAFETY: `current` is a table [live]; no other reference to it is held [excl].
                 unsafe { table_ref(current) }.raw_set(key, val, &mut self.gc);
                 return Ok(());
             }
-            let mt_ptr = match mt_ptr {
-                None => {
-                    if !unsafe { table_ref(current) }.try_set(key, val, &mut self.gc) { return Err(bad_key_err(key)); }
-                    return Ok(());
-                }
-                Some(p) => p,
+            let Some(mt_ptr) = mt_ptr else {
+                // SAFETY: `current` is a table [live]; no other reference to it is held [excl].
+                if !unsafe { table_ref(current) }.try_set(key, val, &mut self.gc) { return Err(bad_key_err(key)); }
+                return Ok(());
             };
+            // SAFETY: [live] a table's metatable is a live table.
             let mm = unsafe { (*mt_ptr).raw_get(self.k_newindex) };
             if mm.is_nil() {
+                // SAFETY: `current` is a table [live]; no other reference to it is held [excl].
                 if !unsafe { table_ref(current) }.try_set(key, val, &mut self.gc) { return Err(bad_key_err(key)); }
                 return Ok(());
             }
@@ -95,7 +109,9 @@ impl Vm {
             // string identity is content-based everywhere else.
             let ltmp;
             let rtmp;
+            // SAFETY: `left` is a string [live].
             let ls: &str = if left.is_string() { unsafe { string_ref(left) } } else { ltmp = coerce_num_str(left); &ltmp };
+            // SAFETY: `right` is a string [live].
             let rs: &str = if right.is_string() { unsafe { string_ref(right) } } else { rtmp = coerce_num_str(right); &rtmp };
             let raw = self.gc.new_string_with(ls.len() + rs.len(), |d| {
                 d[..ls.len()].copy_from_slice(ls.as_bytes());
@@ -164,12 +180,14 @@ impl Vm {
     // (the operands stay rooted in their registers meanwhile).
     pub(crate) fn interp_concat(&mut self, lo: usize, hi: usize) -> VmResult<Value> {
         let cap: usize = self.regs[lo..=hi].iter()
+            // SAFETY: `v` is a string value [live].
             .map(|v| if v.is_string() { unsafe { (*(v.as_string().unwrap() as *const RtString)).len } } else { 8 })
             .sum();
         let mut buf: Vec<u8> = Vec::with_capacity(cap + 1);
         for i in lo..=hi {
             let v = self.regs[i];
             if v.is_string() {
+                // SAFETY: `v` is a string [live].
                 buf.extend_from_slice(unsafe { string_ref(v) }.as_bytes());
             } else if v.is_number() {
                 buf.extend_from_slice(coerce_num_str(v).as_bytes());
@@ -186,7 +204,7 @@ impl Vm {
     // operands in errors (usize::MAX: unnamed).
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the operands of the faulting instruction, passed unpacked")]
     pub(crate) fn bitwise_slow(&mut self, bv: Value, cv: Value, op: fn(i64, i64) -> i64, mm_name: &str,
                                proto: &Proto, pc: usize, rb: usize, rc: usize) -> VmResult<Value> {
         if bv.is_number() && cv.is_number() {
@@ -201,7 +219,7 @@ impl Vm {
                 "attempt to perform bitwise operation on a {} value{}",
                 bad.type_name(), rk_varinfo(proto, pc, reg))));
         }
-        Ok(self.call_value1(mm, &[bv, cv])?)
+        self.call_value1(mm, &[bv, cv])
     }
 
     // Arithmetic off the int/int and float/float fast paths: mixed or boxed
@@ -209,7 +227,7 @@ impl Vm {
     // offending operand (`rb`/`rc`; usize::MAX: an unnamed literal).
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the operands of the faulting instruction, passed unpacked")]
     pub(crate) fn arith_slow(&mut self, bv: Value, cv: Value, int_op: fn(i64, i64) -> VmResult<i64>,
                              float_op: fn(f64, f64) -> f64, mm_name: &str,
                              proto: &Proto, pc: usize, rb: usize, rc: usize) -> VmResult<Value> {
@@ -226,7 +244,7 @@ impl Vm {
     // Metamethod-or-error tail shared by every arithmetic op.
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the operands of the faulting instruction, passed unpacked")]
     pub(crate) fn arith_mm(&mut self, bv: Value, cv: Value, mm_name: &str,
                            proto: &Proto, pc: usize, rb: usize, rc: usize) -> VmResult<Value> {
         let mm = self.get_mm2(bv, cv, mm_name);
@@ -236,6 +254,6 @@ impl Vm {
                 "attempt to perform arithmetic on a {} value{}",
                 bad.type_name(), rk_varinfo(proto, pc, reg))));
         }
-        Ok(self.call_value1(mm, &[bv, cv])?)
+        self.call_value1(mm, &[bv, cv])
     }
 }

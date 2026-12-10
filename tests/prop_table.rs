@@ -27,11 +27,12 @@ enum MK {
 }
 
 /// Lua's key normalization; None for keys that cannot be stored.
+#[expect(clippy::cast_possible_truncation, reason = "test oracle mirrors the interpreter's own guarded conversions")]
 fn norm(k: &K) -> Option<MK> {
     match k {
         &K::I(i) => Some(MK::I(i)),
         &K::F(f) if f.is_nan() => None,
-        &K::F(f) if f.fract() == 0.0 && (-9.2233720368547758e18..9.2233720368547758e18).contains(&f) => Some(MK::I(f as i64)),
+        &K::F(f) if f.fract() == 0.0 && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&f) => Some(MK::I(f as i64)),
         &K::F(f) => Some(MK::F(f.to_bits())),
         K::S(s) => Some(MK::S(s.clone())),
         &K::B(b) => Some(MK::B(b)),
@@ -54,7 +55,7 @@ fn key() -> impl Strategy<Value = K> {
             i64::MAX, i64::MIN, i64::MAX - 1, 1 << 53]).prop_map(K::I),
         1 => any::<i64>().prop_map(K::I),
         3 => prop::sample::select(vec![1.0f64, 2.0, 3.0, 8.0, 17.0, -0.0, 0.0, 0.5, 1.5, -2.5, 9007199254740992.0,
-            9.2233720368547758e18, -9.2233720368547758e18, 1.8446744073709552e19, 140737488355328.0,
+            9.223_372_036_854_776e18, -9.223_372_036_854_776e18, 1.8446744073709552e19, 140737488355328.0,
             f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e-300]).prop_map(K::F),
         1 => any::<f64>().prop_map(K::F),
         2 => prop::sample::select(vec!["a", "b", "x1", "1", "", "1.0", "nan", "\u{e9}"]).prop_map(|s| K::S(s.into())),
@@ -137,7 +138,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
             Op::Set(k, v) => {
                 // Open bug (nil_key_store_is_an_error): t[nil] = v is silently ignored.
                 if *k == K::Nil { continue; }
-                let r = h.call(SET, &[k.clone()], *v);
+                let r = h.call(SET, std::slice::from_ref(k), *v);
                 match norm(k) {
                     None => prop_assert!(r.is_err(), "step {step}: storing key {:?} must fail", k),
                     Some(mk) => {
@@ -147,7 +148,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 }
             }
             Op::Get(k) => {
-                let r = h.call(GET, &[k.clone()], None).unwrap();
+                let r = h.call(GET, std::slice::from_ref(k), None).unwrap();
                 let got = back(r.first());
                 let want = norm(k).and_then(|mk| model.get(&mk).copied()).map_or(K::Nil, K::I);
                 prop_assert_eq!(got, want, "step {}: t[{:?}]", step, k);
@@ -178,12 +179,12 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                     let v = back(r.get(1));
                     prop_assert_eq!(v, K::I(*model.get(&mk).unwrap_or(&i64::MIN)), "step {}: value for {:?}", step, nk);
                     prop_assert!(seen.insert(mk.clone()), "step {step}: key {nk:?} visited twice");
-                    if *clear_every > 0 && i % clear_every == 0 {
-                        h.call(SET, &[nk.clone()], None).unwrap();
+                    if *clear_every > 0 && i.is_multiple_of(*clear_every) {
+                        h.call(SET, std::slice::from_ref(&nk), None).unwrap();
                     } else if *clear_every > 0 {
                         // Assigning an existing field is allowed mid-traversal too.
                         let nv = model[&mk].wrapping_add(1);
-                        h.call(SET, &[nk.clone()], Some(nv)).unwrap();
+                        h.call(SET, std::slice::from_ref(&nk), Some(nv)).unwrap();
                         model.insert(mk.clone(), nv);
                     }
                     i += 1;
@@ -220,6 +221,7 @@ proptest! {
     }
 
     #[test]
+    #[expect(clippy::cast_possible_wrap, reason = "test oracle mirrors the interpreter's own guarded conversions")]
     fn dense_array_then_holes(n in 0usize..70, holes in prop::collection::vec(1i64..80, 0..10), tail in prop::collection::vec(op(Walk::None), 0..30)) {
         // Grow an array part, punch holes, then keep mixing in random ops.
         let mut ops: Vec<Op> = (1..=n as i64).map(|i| Op::Set(K::I(i), Some(i))).collect();

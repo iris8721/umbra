@@ -1,3 +1,6 @@
+//! Recursive-descent parser from tokens to the AST, with Lua-style
+//! error recovery and nesting limits.
+
 use crate::ast::*;
 use crate::lexer::{InterpPart, LexError, Lexer, Token, TokenKind};
 
@@ -402,7 +405,7 @@ impl<'src> Parser<'src> {
 
         let mut arms: Vec<(Vec<Expr>, Block)> = Vec::new();
         while self.check(&TokenKind::Case) {
-            if arms.len() as u32 >= MAX_DEPTH {
+            if !u32::try_from(arms.len()).is_ok_and(|n| n < MAX_DEPTH) {
                 return Err(ParseError::Expected { what: "fewer switch cases", line: self.line() });
             }
             self.advance()?;
@@ -1003,7 +1006,7 @@ mod tests {
     fn parse_while_loop() {
         use crate::ast::Stmt;
         let (block, errs) = parse("while true { let x = 1 }");
-        assert!(errs.is_empty(), "{:?}", errs);
+        assert!(errs.is_empty(), "{errs:?}");
         assert!(matches!(block.stmts[0], Stmt::While { .. }));
     }
 
@@ -1011,7 +1014,7 @@ mod tests {
     fn parse_for_numeric() {
         use crate::ast::Stmt;
         let (block, errs) = parse("for i = 1, 10, 2 { }");
-        assert!(errs.is_empty(), "{:?}", errs);
+        assert!(errs.is_empty(), "{errs:?}");
         assert!(matches!(block.stmts[0], Stmt::ForNum { .. }));
     }
 
@@ -1019,21 +1022,21 @@ mod tests {
     fn parse_function_call() {
         use crate::ast::Stmt;
         let (block, errs) = parse("print(\"hello\", 42)");
-        assert!(errs.is_empty(), "{:?}", errs);
+        assert!(errs.is_empty(), "{errs:?}");
         assert!(matches!(block.stmts[0], Stmt::Call(_)));
     }
 
     #[test]
     fn parse_table_constructor() {
         let (_block, errs) = parse(r#"let t = { x = 1, [2] = 3, "val" }"#);
-        assert!(errs.is_empty(), "{:?}", errs);
+        assert!(errs.is_empty(), "{errs:?}");
     }
 
     #[test]
     fn parse_binary_precedence() {
         use crate::ast::{Expr, Binop};
         let (block, errs) = parse("let _ = 1 + 2 * 3");
-        assert!(errs.is_empty(), "{:?}", errs);
+        assert!(errs.is_empty(), "{errs:?}");
         if let crate::ast::Stmt::Local { values, .. } = &block.stmts[0] {
             assert!(matches!(values[0], Expr::Binop { op: Binop::Add, .. }));
         }
@@ -1042,13 +1045,13 @@ mod tests {
     #[test]
     fn parse_coroutine_yield() {
         let (_block, errs) = parse("while true { aimbot() yield() }");
-        assert!(errs.is_empty(), "{:?}", errs);
+        assert!(errs.is_empty(), "{errs:?}");
     }
 
     #[test]
     fn parse_closure_expr() {
         let (_block, errs) = parse("let f = |x| x * 2");
-        assert!(errs.is_empty(), "{:?}", errs);
+        assert!(errs.is_empty(), "{errs:?}");
     }
 
     #[test]

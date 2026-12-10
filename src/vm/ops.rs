@@ -1,6 +1,10 @@
+//! Arithmetic, comparison and concatenation semantics shared by both
+//! dispatch loops.
+
 use super::*;
 
 pub(crate) fn coerce_to_concat_str(v: Value) -> String {
+    // SAFETY: `v` is a string [live].
     if v.is_string() { unsafe { string_ref(v) }.to_owned() }
     else { coerce_num_str(v) }
 }
@@ -14,8 +18,10 @@ pub(crate) fn coerce_num_str(v: Value) -> String {
 
 // Stringification without metamethods.
 pub(crate) fn plain_tostring(v: Value) -> String {
+    // SAFETY: `v` is a string [live].
     if v.is_string() { return unsafe { string_ref(v) }.to_owned(); }
     if v.is_bytes() {
+        // SAFETY: `v` is a bytes value [live].
         let b = unsafe { &*(v.as_bytes_ptr().unwrap() as *const RtBytes) };
         return format!("bytes({})", b.len);
     }
@@ -31,6 +37,7 @@ impl Vm {
             let mm = self.get_mm(v, "__tostring");
             if !mm.is_nil() {
                 let sv = self.call_value1(mm, &[v])?;
+                // SAFETY: `sv` is a string [live].
                 if sv.is_string() { return Ok(unsafe { string_ref(sv) }.to_owned()); }
                 if sv.is_number() { return Ok(format!("{sv}")); }
                 return Err(VmError::RuntimeError("'__tostring' must return a string".into()));
@@ -45,18 +52,20 @@ impl Vm {
 #[derive(Clone, Copy)]
 pub(crate) enum Num { Int(i64), Float(f64) }
 
+#[expect(clippy::cast_possible_truncation, reason = "float-to-int conversions run only on values already checked to be in i64 range")]
 pub(crate) fn float_to_int_or_float(f: f64) -> Num {
-    if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+    if (-9223372036854775808.0..9223372036854775808.0).contains(&f) {
         Num::Int(f as i64)
     } else {
         Num::Float(f)
     }
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "float-to-int conversions run only on values already checked to be in i64 range")]
 pub(crate) fn int_val(v: Value) -> VmResult<i64> {
     if let Some(n) = v.as_int() { return Ok(n); }
     if let Some(f) = v.as_float() {
-        if f.fract() == 0.0 && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+        if f.fract() == 0.0 && (-9223372036854775808.0..9223372036854775808.0).contains(&f) {
             return Ok(f as i64);
         }
         return Err(VmError::RuntimeError("number has no integer representation".into()));
@@ -75,8 +84,8 @@ pub(crate) fn str_to_number(s: &str) -> Option<Num> {
     if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
         if !hex.is_empty() && hex.bytes().all(|b| (b as char).is_ascii_hexdigit()) {
             let mut n: u64 = 0;
-            for c in hex.bytes() { n = n.wrapping_mul(16).wrapping_add((c as char).to_digit(16).unwrap() as u64); }
-            let n = n as i64;
+            for c in hex.bytes() { n = n.wrapping_mul(16).wrapping_add(u64::from((c as char).to_digit(16).unwrap())); }
+            let n = n.cast_signed();
             return Some(Num::Int(if neg { n.wrapping_neg() } else { n }));
         }
         if let Ok(f) = crate::lexer::parse_hex_float(body) {
@@ -97,6 +106,7 @@ pub(crate) fn str_to_number(s: &str) -> Option<Num> {
 
 pub(crate) fn values_equal(a: Value, b: Value) -> bool {
     if a.is_string() && b.is_string() {
+        // SAFETY: `a` is a string [live].
         return unsafe { string_ref(a) } == unsafe { string_ref(b) };
     }
     a == b
@@ -107,7 +117,7 @@ pub(crate) fn num_cmp(a: Value, b: Value) -> Option<std::cmp::Ordering> {
     match (a.as_int(), b.as_int()) {
         (Some(x), Some(y)) => Some(x.cmp(&y)),
         (Some(x), None) => cmp_int_float(x, b.as_float()?),
-        (None, Some(y)) => cmp_int_float(y, a.as_float()?).map(|o| o.reverse()),
+        (None, Some(y)) => cmp_int_float(y, a.as_float()?).map(std::cmp::Ordering::reverse),
         (None, None) => a.as_float()?.partial_cmp(&b.as_float()?),
     }
 }
@@ -118,6 +128,7 @@ pub(crate) fn value_lt(a: Value, b: Value) -> VmResult<bool> {
     if let Some(ord) = num_cmp(a, b) { return Ok(ord.is_lt()); }
     if a.is_number() && b.is_number() { return Ok(false); } // NaN
     if a.is_string() && b.is_string() {
+        // SAFETY: `a` is a string [live].
         return Ok(unsafe { string_ref(a) } < unsafe { string_ref(b) });
     }
     Err(VmError::Compare(a, b))
@@ -127,6 +138,7 @@ pub(crate) fn value_le(a: Value, b: Value) -> VmResult<bool> {
     if let Some(ord) = num_cmp(a, b) { return Ok(ord.is_le()); }
     if a.is_number() && b.is_number() { return Ok(false); } // NaN
     if a.is_string() && b.is_string() {
+        // SAFETY: `a` is a string [live].
         return Ok(unsafe { string_ref(a) } <= unsafe { string_ref(b) });
     }
     Err(VmError::Compare(a, b))

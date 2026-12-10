@@ -1,7 +1,7 @@
-// Lua-style pattern matching (character classes, sets, quantifiers, anchors,
-// captures, %b balanced match, %f frontier, %1-%9 backreferences). Operates
-// on raw bytes, matching real Lua's own byte-oriented (not Unicode-aware)
-// semantics — %a/%d/etc. only recognize ASCII, same as upstream.
+//! Lua-style pattern matching (character classes, sets, quantifiers, anchors,
+//! captures, %b balanced match, %f frontier, %1-%9 backreferences). Operates
+//! on raw bytes, matching real Lua's own byte-oriented (not Unicode-aware)
+//! semantics — %a/%d/etc. only recognize ASCII, same as upstream.
 
 const CAP_UNFINISHED: isize = -1;
 const CAP_POSITION: isize = -2;
@@ -189,7 +189,7 @@ impl<'a> MatchState<'a> {
     fn end_capture(&mut self, s: usize, p: usize) -> Result<Option<usize>, String> {
         let idx = self.captures.iter().rposition(|&(_, len)| len == CAP_UNFINISHED)
             .ok_or("invalid pattern capture")?;
-        self.captures[idx].1 = (s - self.captures[idx].0) as isize;
+        self.captures[idx].1 = (s - self.captures[idx].0).cast_signed();
         let res = self.do_match(s, p);
         if !matches!(res, Ok(Some(_))) { self.captures[idx].1 = CAP_UNFINISHED; }
         res
@@ -219,7 +219,7 @@ impl<'a> MatchState<'a> {
         if clen == CAP_UNFINISHED { return Err("unfinished capture".into()); }
         // A position capture has no text to re-match; Lua fails the match.
         if clen == CAP_POSITION { return Ok(None); }
-        let clen = clen as usize;
+        let clen = clen.cast_unsigned();
         if self.subj.len() >= s + clen && self.subj[cs..cs + clen] == self.subj[s..s + clen] {
             Ok(Some(s + clen))
         } else {
@@ -260,7 +260,7 @@ pub fn find_from(subj: &[u8], pat: &[u8], init: usize) -> Result<Option<Match>, 
             }
             let captures = ms.captures.iter().map(|&(cs, clen)| {
                 if clen == CAP_POSITION { Capture::Position(cs + 1) }
-                else { Capture::Str(cs, cs + clen.max(0) as usize) }
+                else { Capture::Str(cs, cs + clen.max(0).cast_unsigned()) }
             }).collect();
             return Ok(Some(Match { start: s, end: e, captures }));
         }
@@ -276,6 +276,7 @@ mod prop_tests {
     //! quantifiers, anchors, captures) it agrees with a backtracking regex
     //! engine, whose leftmost-first semantics are the same as Lua's.
     use super::*;
+    use std::fmt::Write as _;
     use proptest::prelude::*;
 
     #[derive(Debug, Clone)]
@@ -365,12 +366,12 @@ mod prop_tests {
 
     fn render_class(c: &Class, lua: &mut Vec<u8>, re: &mut String) {
         match c {
-            Class::Lit(b) => { lua_lit(*b, lua); re.push_str(&format!("\\x{b:02X}")); }
+            Class::Lit(b) => { lua_lit(*b, lua); let _ = write!(re, "\\x{b:02X}"); }
             Class::Any => { lua.push(b'.'); re.push('.'); }
             Class::Named(n) => {
                 lua.extend_from_slice(&[b'%', *n]);
                 let neg = if n.is_ascii_uppercase() { "^" } else { "" };
-                re.push_str(&format!("[{neg}{}]", class_body(*n)));
+                let _ = write!(re, "[{neg}{}]", class_body(*n));
             }
             Class::Set { neg, parts } => {
                 lua.push(b'[');
@@ -378,15 +379,15 @@ mod prop_tests {
                 if *neg { lua.push(b'^'); re.push('^'); }
                 for p in parts {
                     match p {
-                        SetPart::Lit(b) => { lua_lit(*b, lua); re.push_str(&format!("\\x{b:02X}")); }
+                        SetPart::Lit(b) => { lua_lit(*b, lua); let _ = write!(re, "\\x{b:02X}"); }
                         SetPart::Range(a, b) => {
                             lua.extend_from_slice(&[*a, b'-', *b]);
-                            re.push_str(&format!("\\x{a:02X}-\\x{b:02X}"));
+                            let _ = write!(re, "\\x{a:02X}-\\x{b:02X}");
                         }
                         SetPart::Named(n) => {
                             lua.extend_from_slice(&[b'%', *n]);
                             let neg = if n.is_ascii_uppercase() { "^" } else { "" };
-                            re.push_str(&format!("[{neg}{}]", class_body(*n)));
+                            let _ = write!(re, "[{neg}{}]", class_body(*n));
                         }
                     }
                 }

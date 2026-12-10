@@ -1,3 +1,6 @@
+//! The `io` library and file handles.
+
+use std::fmt::Write as _;
 use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
@@ -6,8 +9,9 @@ pub(crate) fn open(vm: &mut Vm) {
     let v_io_write = vm.make_cfn_val(|vm, args| {
         let mut out = String::new();
         for &v in args {
+            // SAFETY: `v` is a string [live].
             if v.is_string() { out.push_str(unsafe { string_ref(v) }); }
-            else if v.is_number() { out.push_str(&format!("{v}")); }
+            else if v.is_number() { let _ = write!(out, "{v}"); }
             else { return Err(VmError::RuntimeError("io.write: string or number expected".into())); }
         }
         vm.emit_line(&out, false);
@@ -27,6 +31,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let path = str_arg(args, 0, "io.open")?.to_owned();
         let mode = match args.get(1) {
             None => "r".to_owned(),
+            // SAFETY: `v` is a string [live].
             Some(&v) if v.is_string() => unsafe { string_ref(v) }.to_owned(),
             Some(_) => return Err(VmError::RuntimeError("io.open: string expected".into())),
         };
@@ -78,7 +83,9 @@ pub(crate) fn open(vm: &mut Vm) {
             use std::io::Write;
             let mut out: Vec<u8> = Vec::new();
             for &v in args.get(1..).unwrap_or(&[]) {
+                // SAFETY: `v` is a string [live].
                 if v.is_string() { out.extend_from_slice(unsafe { string_ref(v) }.as_bytes()); }
+                // SAFETY: `v` is a bytes value [live]; no other reference to it is held [excl].
                 else if v.is_bytes() { out.extend_from_slice(&unsafe { bytes_ref(v) }.data); }
                 else if v.is_number() { out.extend_from_slice(format!("{v}").as_bytes()); }
                 else { return Err(VmError::RuntimeError("file:write: string, bytes or number expected".into())); }
@@ -114,7 +121,8 @@ pub(crate) fn open(vm: &mut Vm) {
             Ok(vec![iter_val])
         });
 
-        let ft = unsafe { &mut *(ft_ptr as *mut Table) };
+        // SAFETY: `ft_ptr` is the table allocated above [live]; nothing else refers to it yet.
+        let ft = unsafe { &mut *ft_ptr.cast::<Table>() };
         let k = vm.intern("read");  ft.raw_set(k, v_read, &mut vm.gc);
         let k = vm.intern("write"); ft.raw_set(k, v_write, &mut vm.gc);
         let k = vm.intern("close"); ft.raw_set(k, v_close, &mut vm.gc);
@@ -145,11 +153,13 @@ pub(crate) fn open(vm: &mut Vm) {
     let v_io_close = vm.make_cfn_val(|vm, args| {
         let h = args.first().copied().unwrap_or(Value::nil());
         if !h.is_table() { return Err(VmError::RuntimeError("io.close: file expected".into())); }
+        // SAFETY: `h` is a table [live]; no other reference to it is held [excl].
         let close = unsafe { table_ref(h) }.raw_get(vm.intern("close"));
         vm.call_value_isolated(close, &[h])
     });
     {
-        let iot = unsafe { &mut *(io_table_ptr as *mut Table) };
+        // SAFETY: `io_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
+        let iot = unsafe { &mut *io_table_ptr.cast::<Table>() };
         let k = vm.intern("write"); iot.raw_set(k, v_io_write, &mut vm.gc);
         let k = vm.intern("read");  iot.raw_set(k, v_io_read, &mut vm.gc);
         let k = vm.intern("open");  iot.raw_set(k, v_io_open, &mut vm.gc);
@@ -197,8 +207,8 @@ fn str_to_number_prefix(s: &str) -> Option<(Num, usize)> {
         if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
             if !hex.is_empty() && hex.bytes().all(|b| (b as char).is_ascii_hexdigit()) {
                 let mut n: u64 = 0;
-                for c in hex.bytes() { n = n.wrapping_mul(16).wrapping_add((c as char).to_digit(16).unwrap() as u64); }
-                let n = n as i64;
+                for c in hex.bytes() { n = n.wrapping_mul(16).wrapping_add(u64::from((c as char).to_digit(16).unwrap())); }
+                let n = n.cast_signed();
                 return Some((Num::Int(if neg { n.wrapping_neg() } else { n }), ws + end));
             }
             if let Ok(f) = crate::lexer::parse_hex_float(body) {
@@ -218,6 +228,7 @@ fn str_to_number_prefix(s: &str) -> Option<(Num, usize)> {
 
 // Reads a Lua "n" format from a seekable file: skip whitespace, take the
 // longest valid numeric prefix, then seek back the unread tail.
+#[expect(clippy::cast_possible_wrap, reason = "the unread count is at most the bytes just read")]
 fn read_number_from_file(file: &mut std::fs::File) -> VmResult<Option<Num>> {
     use std::io::{Read, Seek};
     let mut buf: Vec<u8> = Vec::new();
@@ -229,7 +240,7 @@ fn read_number_from_file(file: &mut std::fs::File) -> VmResult<Option<Num>> {
                 let b = byte[0];
                 buf.push(b);
                 let numeric = b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_');
-                let still_ws = buf.iter().all(|c| c.is_ascii_whitespace());
+                let still_ws = buf.iter().all(u8::is_ascii_whitespace);
                 if !numeric && !still_ws { break; }
             }
             Err(e) => return Err(VmError::RuntimeError(format!("file:read: {e}"))),
@@ -269,6 +280,7 @@ fn read_file_format(vm: &mut Vm, file: &mut std::fs::File, fv: &Value, binary: b
         return Ok(if binary { vm.alloc_bytes(buf.into_boxed_slice()) } else { vm.alloc_str(&String::from_utf8_lossy(&buf)) });
     }
     let fmt = if fv.is_string() {
+        // SAFETY: `*fv` is a string [live].
         unsafe { string_ref(*fv) }.trim_start_matches('*').to_owned()
     } else if fv.is_nil() {
         "l".to_owned()
@@ -309,6 +321,7 @@ fn read_stdin_format(vm: &mut Vm, fv: &Value) -> VmResult<Value> {
         return Ok(vm.alloc_str(&String::from_utf8_lossy(&buf)));
     }
     let fmt = if fv.is_string() {
+        // SAFETY: `*fv` is a string [live].
         unsafe { string_ref(*fv) }.trim_start_matches('*').to_owned()
     } else if fv.is_nil() {
         "l".to_owned()
@@ -350,7 +363,7 @@ fn read_stdin_format(vm: &mut Vm, fv: &Value) -> VmResult<Value> {
 // an error rather than an allocation abort.
 fn read_up_to(r: impl std::io::Read, n: i64, who: &str) -> VmResult<Vec<u8>> {
     use std::io::Read;
-    let limit = (n as u64).min(MAX_ALLOC_LEN as u64 + 1);
+    let limit = n.cast_unsigned().min(MAX_ALLOC_LEN as u64 + 1);
     let mut buf = Vec::new();
     r.take(limit).read_to_end(&mut buf)
         .map_err(|e| VmError::RuntimeError(format!("{who}: {e}")))?;

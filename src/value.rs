@@ -1,3 +1,5 @@
+//! `Value`, the NaN-boxed 64-bit representation of every script value.
+
 /// NaN-boxed 64-bit value.
 ///
 /// Layout when in NaN space (bits 62..51 all set — the sign bit is NOT part
@@ -80,7 +82,7 @@ impl Value {
     #[inline(always)]
     pub(crate) fn int(n: i64) -> Self {
         debug_assert!((INLINE_INT_MIN..=INLINE_INT_MAX).contains(&n), "Value::int({n}) out of inline range");
-        Self::tagged(TAG_INT, n as u64)
+        Self::tagged(TAG_INT, n.cast_unsigned())
     }
 
     /// Sum of two inline ints whose result is known to fit inline: the
@@ -218,11 +220,12 @@ impl Value {
     #[inline(always)]
     pub fn as_int(self) -> Option<i64> {
         if self.is_int() {
-            let raw = (self.0 & PAYLOAD_MASK) as i64;
+            let raw = (self.0 & PAYLOAD_MASK).cast_signed();
             return Some((raw << 16) >> 16);
         }
         if self.is_bigint() {
             let ptr = (self.0 & PAYLOAD_MASK) as *const crate::vm::GcBigInt;
+            // SAFETY: a big-int value points at a live GcBigInt (crate::vm [live]).
             return Some(unsafe { (*ptr).n });
         }
         None
@@ -328,6 +331,7 @@ use std::cmp::Ordering;
 
 // Exact ordering of an i64 against an f64, without rounding the integer
 // through f64 first (which would make i64::MAX == 2^63).
+#[expect(clippy::cast_possible_truncation, reason = "float-to-int conversions run only on values already checked to be in i64 range")]
 pub fn cmp_int_float(i: i64, f: f64) -> Option<Ordering> {
     if f.is_nan() { return None; }
     if f >= 9223372036854775808.0 { return Some(Ordering::Less); }
@@ -341,17 +345,18 @@ pub fn cmp_int_float(i: i64, f: f64) -> Option<Ordering> {
 
 /// Lua's LUAI_NUMFFORMAT "%.14g" plus the ".0" suffix Lua appends to floats
 /// that print without a fraction or exponent (so tostring(3.0) == "3.0").
+#[expect(clippy::cast_sign_loss, reason = "the clamped decimal count is non-negative")]
 pub fn lua_float_str(f: f64) -> String {
     if f.is_infinite() { return if f > 0.0 { "inf".into() } else { "-inf".into() }; }
     if f.is_nan() { return "nan".into(); }
     if f == 0.0 { return if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() }; }
     // Round to 14 significant digits, then pick fixed vs scientific the way
     // C's %g does: scientific iff the decimal exponent is < -4 or >= 14.
-    let e = format!("{:.13e}", f);
+    let e = format!("{f:.13e}");
     let exp: i32 = e[e.rfind('e').unwrap() + 1..].parse().unwrap();
     let mut s = if (-4..14).contains(&exp) {
         let decimals = (13 - exp).max(0) as usize;
-        let mut t = format!("{:.*}", decimals, f);
+        let mut t = format!("{f:.decimals$}");
         if t.contains('.') {
             while t.ends_with('0') { t.pop(); }
             if t.ends_with('.') { t.pop(); }
@@ -421,8 +426,8 @@ mod tests {
 
     #[test]
     fn value_int_roundtrip() {
-        for n in [0i64, 1, -1, 42, -42, i32::MAX as i64, i32::MIN as i64,
-                  (1i64 << 47) - 1, -((1i64 << 47))] {
+        for n in [0i64, 1, -1, 42, -42, i64::from(i32::MAX), i64::from(i32::MIN),
+                  (1i64 << 47) - 1, -(1i64 << 47)] {
             let v = Value::int(n);
             assert!(v.is_int(), "n={n}");
             assert_eq!(v.as_int(), Some(n), "n={n}");
@@ -431,7 +436,7 @@ mod tests {
 
     #[test]
     fn value_float_roundtrip() {
-        for f in [0.0f64, 1.0, -1.0, 3.14, f64::INFINITY, f64::NEG_INFINITY,
+        for f in [0.0f64, 1.0, -1.0, 2.5, f64::INFINITY, f64::NEG_INFINITY,
                   f64::MAX, f64::MIN_POSITIVE] {
             let v = Value::float(f);
             assert!(v.is_float(), "f={f}");

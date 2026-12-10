@@ -1,3 +1,5 @@
+//! The `utf8` library.
+
 use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
@@ -13,6 +15,7 @@ pub(crate) fn open(vm: &mut Vm) {
         }
         Ok(vec![vm.alloc_str(&s)])
     });
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "indices are range-checked (or clamped) before each conversion")]
     let v_utf8_len = vm.make_cfn_val(|vm, args| {
         let s = str_arg(args, 0, "utf8.len")?;
         let i = opt_int_arg(args, 1, "utf8.len", 1)?;
@@ -23,7 +26,7 @@ pub(crate) fn open(vm: &mut Vm) {
         if !(1..=s.len() as i64 + 1).contains(&posi) {
             return Err(VmError::RuntimeError("utf8.len: initial position out of bounds".into()));
         }
-        if posj - 1 >= s.len() as i64 {
+        if posj > s.len() as i64 {
             return Err(VmError::RuntimeError("utf8.len: final position out of bounds".into()));
         }
         // Counts characters that START in [i, j]; a mid-character j is
@@ -36,6 +39,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let n = s[start..].char_indices().take_while(|(off, _)| start + off <= end).count();
         Ok(vec![vm.make_int(n as i64)])
     });
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "indices are range-checked (or clamped) before each conversion")]
     let v_utf8_codepoint = vm.make_cfn_val(|vm, args| {
         let s = str_arg(args, 0, "utf8.codepoint")?;
         let i = opt_int_arg(args, 1, "utf8.codepoint", 1)?;
@@ -65,6 +69,7 @@ pub(crate) fn open(vm: &mut Vm) {
         }
         Ok(result)
     });
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "indices are range-checked (or clamped) before each conversion")]
     let v_utf8_offset = vm.make_cfn_val(|vm, args| {
         let s = str_arg(args, 0, "utf8.offset")?;
         let n = int_arg(args.get(1).copied().unwrap_or(Value::nil()), "utf8.offset")?;
@@ -104,6 +109,7 @@ pub(crate) fn open(vm: &mut Vm) {
     });
     let v_utf8_codes = vm.make_cfn_val(|vm, args| {
         let s = str_arg(args, 0, "utf8.codes")?.to_owned();
+        #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "indices are range-checked (or clamped) before each conversion")]
         let iter_val = vm.make_cfn_val(move |vm, cargs| {
             let prev = match cargs.get(1) { None => 0, Some(&v) => int_arg(v, "utf8.codes")? };
             // The control value is the 1-based start of the previous
@@ -124,7 +130,8 @@ pub(crate) fn open(vm: &mut Vm) {
         Ok(vec![iter_val, args.first().copied().unwrap_or(Value::nil()), Value::int(0)])
     });
     {
-        let ut = unsafe { &mut *(utf8_table_ptr as *mut Table) };
+        // SAFETY: `utf8_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
+        let ut = unsafe { &mut *utf8_table_ptr.cast::<Table>() };
         let k = vm.intern("char");      ut.raw_set(k, v_utf8_char, &mut vm.gc);
         let k = vm.intern("len");       ut.raw_set(k, v_utf8_len, &mut vm.gc);
         let k = vm.intern("codepoint"); ut.raw_set(k, v_utf8_codepoint, &mut vm.gc);
@@ -138,8 +145,9 @@ pub(crate) fn open(vm: &mut Vm) {
 // u_posrelat from lutf8lib: 1-based position, negative counts back from the
 // end; too-far-negative clamps to 0 (which callers then reject or treat as
 // an empty range).
+#[expect(clippy::cast_possible_wrap, reason = "lengths and positions are bounded by MAX_ALLOC_LEN, so they fit in i64")]
 fn u_posrelat(pos: i64, len: usize) -> i64 {
     if pos >= 0 { pos }
-    else if pos.wrapping_neg() as u64 > len as u64 { 0 }
+    else if pos.wrapping_neg().cast_unsigned() > len as u64 { 0 }
     else { len as i64 + pos + 1 }
 }

@@ -214,6 +214,7 @@ print(n, nan + 1 != nan + 1, math.max(1, 2))
 
 #[test]
 fn host_pcall_roots_arguments_of_native_callee() {
+    // SAFETY: one live state from umbra_newstate; strings are CStrings.
     on_big_stack(|| unsafe {
         use umbra::api::*;
         let u = umbra_newstate();
@@ -286,7 +287,7 @@ F = fn(x) { return x * 2 + 1 }
         // The VM keeps what it ran: F outlives the source string.
         let mut vm = Umbra::with_print(|_| {});
         vm.eval(&String::from("F = fn(x) { return x * 2 + 1 }")).unwrap();
-        let junk: Vec<Vec<u8>> = (0..20000).map(|i| vec![(i % 251) as u8; 64 + i % 512]).collect();
+        let junk: Vec<Vec<u8>> = (0..20000).map(|i| vec![u8::try_from(i % 251).unwrap(); 64 + i % 512]).collect();
         std::hint::black_box(&junk);
         vm.eval("assert(F(20) == 41)").unwrap();
     });

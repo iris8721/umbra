@@ -40,7 +40,7 @@ fn str2int(s: &[u8]) -> Option<i64> {
     if s.get(i) == Some(&b'0') && matches!(s.get(i + 1), Some(b'x' | b'X')) {
         i += 2;
         while let Some(d) = s.get(i).and_then(|&c| (c as char).to_digit(16)) {
-            a = a.wrapping_mul(16).wrapping_add(d as u64);
+            a = a.wrapping_mul(16).wrapping_add(u64::from(d));
             empty = false;
             i += 1;
         }
@@ -48,8 +48,8 @@ fn str2int(s: &[u8]) -> Option<i64> {
         let maxby10 = i64::MAX as u64 / 10;
         let maxlastd = i64::MAX as u64 % 10;
         while let Some(d) = s.get(i).and_then(|&c| (c as char).to_digit(10)) {
-            let d = d as u64;
-            if a >= maxby10 && (a > maxby10 || d > maxlastd + neg as u64) {
+            let d = u64::from(d);
+            if a >= maxby10 && (a > maxby10 || d > maxlastd + u64::from(neg)) {
                 return None;
             }
             a = a * 10 + d;
@@ -59,11 +59,12 @@ fn str2int(s: &[u8]) -> Option<i64> {
     }
     while i < s.len() && c_isspace(s[i]) { i += 1; }
     if empty || i != s.len() { return None; }
-    Some(if neg { 0u64.wrapping_sub(a) as i64 } else { a as i64 })
+    Some(if neg { 0u64.wrapping_sub(a).cast_signed() } else { a.cast_signed() })
 }
 
 // strtod over the C-locale grammar (no inf/nan: l_str2d rejects any string
 // whose first of ".xXnN" is an n), then only trailing spaces may remain.
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "test oracle mirrors the interpreter's own guarded conversions")]
 fn str2d(s: &[u8]) -> Option<f64> {
     let first = s.iter().find(|b| matches!(b, b'.' | b'x' | b'X' | b'n' | b'N'));
     if matches!(first, Some(b'n' | b'N')) { return None; }
@@ -87,7 +88,7 @@ fn str2d(s: &[u8]) -> Option<f64> {
         let mut m = 0f64;
         // Exact while the mantissa fits; generated hex numerals are short.
         for &c in s[int].iter().chain(&s[frac.clone()]) {
-            m = m * 16.0 + (c as char).to_digit(16).unwrap() as f64;
+            m = m * 16.0 + f64::from((c as char).to_digit(16).unwrap());
         }
         let mut e = -4 * frac.len() as i32;
         if matches!(s.get(i), Some(b'p' | b'P')) {
@@ -197,7 +198,7 @@ fn any_float() -> impl Strategy<Value = f64> {
     prop_oneof![
         any::<f64>(),
         any::<i64>().prop_map(|i| i as f64),
-        (any::<i32>(), -20i32..20).prop_map(|(m, e)| m as f64 * 10f64.powi(e)),
+        (any::<i32>(), -20i32..20).prop_map(|(m, e)| f64::from(m) * 10f64.powi(e)),
     ]
 }
 
@@ -221,6 +222,7 @@ proptest! {
     }
 
     #[test]
+    #[expect(clippy::cast_possible_truncation, reason = "test oracle mirrors the interpreter's own guarded conversions")]
     fn floats_roundtrip_through_tostring(f in any_float()) {
         let s = tostring_float(f, 1);
         if !f.is_finite() {
@@ -230,7 +232,7 @@ proptest! {
         // %.14g: 14 significant digits, and always reads back as a float.
         prop_assert!(s.contains(['.', 'e']), "tostring({:e}) = {} looks like an integer", f, s);
         let back = match tonumber(&s) { N::F(x) => x, other => return Err(TestCaseError::fail(format!("{s} -> {other:?}"))) };
-        let want: f64 = format!("{:.13e}", f).parse().unwrap();
+        let want: f64 = format!("{f:.13e}").parse().unwrap();
         prop_assert_eq!(back.to_bits(), want.to_bits(), "tostring({:e}) = {}", f, s);
         // %.17g roundtrips exactly.
         let s17 = tostring_float(f, 2);
@@ -239,9 +241,10 @@ proptest! {
     }
 
     #[test]
+    #[expect(clippy::cast_possible_truncation, reason = "test oracle mirrors the interpreter's own guarded conversions")]
     fn tointeger_accepts_exactly_integral_floats(f in any_float()) {
         let got = num_of(call(3, ScriptValue::Float(f)));
-        let want = if f.fract() == 0.0 && (-9.2233720368547758e18..9.2233720368547758e18).contains(&f) {
+        let want = if f.fract() == 0.0 && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&f) {
             N::I(f as i64)
         } else {
             N::Nil
@@ -257,9 +260,8 @@ proptest! {
         "0[xX][0-9a-fA-F]{1,4}\\.[0-9a-fA-F]{0,3}[pP][+-]?[0-9]{1,2}",
     ]) {
         // Open bug (long_hex_literals_wrap): more than 16 hex digits is a lex error.
-        if s.starts_with("0x") || s.starts_with("0X") {
-            if s[2..].chars().take_while(|c| c.is_ascii_hexdigit()).count() > 16 && !s.contains(['.', 'p', 'P']) { return Ok(()); }
-        }
+        if (s.starts_with("0x") || s.starts_with("0X"))
+            && s[2..].chars().take_while(char::is_ascii_hexdigit).count() > 16 && !s.contains(['.', 'p', 'P']) { return Ok(()); }
         let src = format!("return {s}");
         let lit = num_of(Umbra::new().eval(&src));
         let want = lua_tonumber(&s);

@@ -1,3 +1,36 @@
+//! The virtual machine: the `Vm` state, heap object access and the dispatch
+//! loop (`interp.rs`, plus `threaded.rs` on optimized x86_64 builds).
+//!
+//! # Safety invariants
+//!
+//! The interpreter's `unsafe` code relies on these invariants; `// SAFETY:`
+//! comments refer to them by tag.
+//!
+//! - **\[live\]** A `Value` tagged as a heap kind (string, bytes, table,
+//!   closure, cell, coroutine, big int) points at an object of that kind
+//!   allocated by this VM's `Gc` (`#[repr(C)]`, `GcHeader` first). The
+//!   collector frees only objects unreachable from the roots (registers,
+//!   frames, globals, the host stack, the registry, pinned values), so a
+//!   value read from a root, an argument slice, a reachable table or a
+//!   reachable closure is live while it is in use. A table's `metatable`
+//!   and a table key's `TableKey::Str` pointer are traced the same way.
+//! - **\[excl\]** `table_ref` and `bytes_ref` return unbounded `&mut`
+//!   references. Callers use each one for a single expression or a short
+//!   block and never hold two references to the same object at once.
+//! - **\[proto\]** `Frame::proto` and closure protos point at Protos owned by
+//!   `Vm::owned_protos` (boxed, kept for the VM's lifetime) or nested in
+//!   one; `Frame::upvals_ptr` points at the running closure's `upvals_len`
+//!   upvalue slots, which stay live while the closure's frame does.
+//! - **\[code\]** Bytecode is produced only by the compiler, which keeps
+//!   register operands below the proto's `max_regs`, constant, proto and
+//!   upvalue indices within their tables, and jump targets inside the code.
+//!   `push_frame` grows `regs` to cover `base + max_regs` before a frame
+//!   runs, so unchecked register, constant and instruction accesses stay in
+//!   bounds.
+//! - **\[frame\]** A `&mut Frame` derived from `frames.last_mut()` stays valid
+//!   until `frames` is pushed to or popped; code holding one re-derives it
+//!   after any call that can do either.
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use crate::chunk::{Const, Op, Proto, StrConst, ia, ib, ic, ibx, isbx, iop, ici, is_rk, rk_idx};
@@ -68,6 +101,7 @@ pub struct Vm {
     pub gc: Gc,
     // Every Proto this VM runs is owned here for the VM's lifetime: script
     // functions are raw pointers into their Proto tree.
+    #[expect(clippy::vec_box, reason = "closures hold raw pointers to these Protos; boxing keeps their addresses stable as the Vec grows")]
     pub owned_protos: Vec<Box<crate::chunk::Proto>>,
     pub string_lib: Value,
     pub bytes_lib: Value,
@@ -128,6 +162,9 @@ pub struct Vm {
     // Modules whose chunk is currently running: a require that finds its
     // own name here is a cycle.
     pub(crate) require_loading: Vec<String>,
+    // math.random's splitmix64 state; per VM so scripts in different VMs
+    // (or a reseed in one) never affect each other's sequences.
+    pub(crate) rng_state: u64,
     // An error raised inside the threaded handler chain, which returns
     // only a status code (see threaded.rs).
     #[cfg(umbra_threaded)]
@@ -168,6 +205,7 @@ impl Vm {
             api_base: 0,
             registry: Default::default(),
             print_hook,
+            rng_state: 6_364_136_223_846_793_005,
             poisoned: false,
             last_traceback: None,
             step_limit: 0,
@@ -263,6 +301,7 @@ impl Vm {
     // a dangling pointer.
     pub(crate) fn gc_roots(&mut self) -> Vec<Value> {
         let reg_top = self.frames.iter().map(|f| {
+            // SAFETY: [proto] frames and callables point at live Protos.
             (f.base + unsafe { &*f.proto }.max_regs as usize).max(f.top)
         }).max().unwrap_or(0).min(self.regs.len());
         self.regs[reg_top..].fill(Value::nil());
@@ -287,7 +326,7 @@ impl Vm {
             roots.push(*v);
         }
         if let Some(mt) = self.globals.metatable {
-            roots.push(Value::table(mt as *mut u8));
+            roots.push(Value::table(mt.cast::<u8>()));
         }
         roots.extend(self.host_stack.iter().copied());
         roots.extend(self.const_strings.iter().copied());
@@ -299,7 +338,7 @@ impl Vm {
         self.registry.extend_roots(&mut roots);
         // A running coroutine's struct holds its resumer's parked stack.
         for &ptr in &self.co_stack {
-            roots.push(Value::coroutine(ptr as *mut u8));
+            roots.push(Value::coroutine(ptr.cast::<u8>()));
         }
         for &(ptr, gc_fn) in self.gc.pending_finalizers.iter().chain(&self.gc.running_finalizers) {
             roots.push(Value::table(ptr as *mut u8));

@@ -23,7 +23,7 @@ error("toplevel")"#)
     .unwrap_err();
     assert!(err.to_string().contains("toplevel"), "{err}");
     vm.eval("print(seen)").unwrap();
-    assert_eq!(*log.lock().unwrap(), ["[string \"...\"]:2: toplevel"]);
+    assert_eq!(*log.borrow(), ["[string \"...\"]:2: toplevel"]);
 }
 
 #[test]

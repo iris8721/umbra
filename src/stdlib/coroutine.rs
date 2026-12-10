@@ -1,3 +1,5 @@
+//! The `coroutine` library.
+
 use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
@@ -33,6 +35,7 @@ pub(crate) fn open(vm: &mut Vm) {
         if !co_val.is_coroutine() {
             return Err(VmError::RuntimeError("coroutine.status: expected coroutine".into()));
         }
+        // SAFETY: `co_val` is a coroutine [live].
         let co = unsafe { &*(co_val.as_coroutine().unwrap() as *const Coroutine) };
         let s = match co.status {
             CoStatus::Suspended => "suspended",
@@ -55,7 +58,8 @@ pub(crate) fn open(vm: &mut Vm) {
         Ok(vec![Value::bool(vm.coroutine_depth > 0)])
     });
 
-    let ct = unsafe { &mut *(co_table_ptr as *mut Table) };
+    // SAFETY: `co_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
+    let ct = unsafe { &mut *co_table_ptr.cast::<Table>() };
     let k_create      = vm.intern("create");
     let k_resume      = vm.intern("resume");
     let k_status      = vm.intern("status");

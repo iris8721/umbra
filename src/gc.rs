@@ -1,3 +1,17 @@
+//! The garbage collector: incremental tri-color mark-sweep over the VM's
+//! heap objects.
+//!
+//! # Safety invariants
+//!
+//! - **\[obj\]** Every address on the heap list, the gray lists,
+//!   `fin_cands` and `weak_tables` is a registered object: allocated from
+//!   `pool`, `#[repr(C)]` with its `GcHeader` first, of the type its
+//!   `GcHeader::kind` names, and not yet freed (the sweep unlinks an object
+//!   before freeing it, and the finalizer and weak lists drop dead entries
+//!   first).
+//! - **\[pool\]** `pool` is the `Box` allocated in `Gc::new`, freed only when
+//!   the `Gc` drops.
+
 use crate::value::Value;
 use crate::vm::FxMap;
 
@@ -143,6 +157,7 @@ pub struct Gc {
 impl Drop for Gc {
     fn drop(&mut self) {
         self.free_all();
+        // SAFETY: [pool] the pool Box is freed only here, after every object went back to it.
         drop(unsafe { Box::from_raw(self.pool) });
     }
 }
@@ -184,10 +199,12 @@ impl Gc {
     // pool and registers it.
     #[inline(always)]
     pub(crate) fn new_obj<T>(&mut self, obj: T) -> *mut u8 {
-        let p = unsafe { (*self.pool).alloc(std::mem::size_of::<T>()) } as *mut T;
+        // SAFETY: [pool] the pool is live while the Gc is.
+        let p = unsafe { (*self.pool).alloc(std::mem::size_of::<T>()) }.cast::<T>();
+        // SAFETY: `p` is a fresh pool block of size_of::<T>() bytes, 16-byte aligned.
         unsafe { p.write(obj); }
-        self.register(p as *mut u8);
-        p as *mut u8
+        self.register(p.cast::<u8>());
+        p.cast::<u8>()
     }
 
     #[inline(always)]
@@ -200,6 +217,7 @@ impl Gc {
     // hash part (up to INLINE_SLOTS slots) lives inline after the Table in
     // the same pool block: one allocation, one free, one cache region.
     #[inline(always)]
+    #[expect(clippy::cast_possible_truncation, reason = "cap is at most INLINE_SLOTS on this path (checked above)")]
     pub(crate) fn new_table_sized(&mut self, narr: usize, nhash: usize) -> *mut u8 {
         use crate::vm::{KeyMap, Slot, Table};
         let cap = if nhash > 0 { KeyMap::cap_for_keys(nhash) } else { 0 };
@@ -210,16 +228,17 @@ impl Gc {
             return self.new_obj(t);
         }
         let size = std::mem::size_of::<Table>() + cap * std::mem::size_of::<Slot>();
+        // SAFETY: [pool] a fresh pool block sized for the Table plus `cap` inline slots.
         unsafe {
-            let p = (*self.pool).alloc(size) as *mut Table;
-            let slots = (p as *mut u8).add(std::mem::size_of::<Table>()) as *mut Slot;
+            let p = (*self.pool).alloc(size).cast::<Table>();
+            let slots = p.cast::<u8>().add(std::mem::size_of::<Table>()).cast::<Slot>();
             let mut t = Table::new_in(self.pool);
             t.hash = KeyMap::inline_at(self.pool, slots, cap);
             if narr > 0 { t.array.reserve_exact(narr); }
             t.gc.extra = cap as u8;
             p.write(t);
-            self.register(p as *mut u8);
-            p as *mut u8
+            self.register(p.cast::<u8>());
+            p.cast::<u8>()
         }
     }
 
@@ -228,13 +247,15 @@ impl Gc {
     #[inline(always)]
     pub(crate) fn new_closure(&mut self, proto: *const crate::chunk::Proto, n: usize) -> *mut crate::vm::LuaClosure {
         use crate::vm::LuaClosure;
-        let p = unsafe { (*self.pool).alloc(crate::vm::closure_alloc_size(n)) } as *mut LuaClosure;
+        // SAFETY: [pool] the pool is live while the Gc is.
+        let p = unsafe { (*self.pool).alloc(crate::vm::closure_alloc_size(n)) }.cast::<LuaClosure>();
+        // SAFETY: [pool] a fresh pool block of closure_alloc_size(n) bytes, filled before registering.
         unsafe {
             p.write(LuaClosure { gc: GcHeader::new(GcKind::Closure), proto, nupvals: n });
             let up = (*p).upvals_ptr();
             for i in 0..n { up.add(i).write(Value::nil()); }
         }
-        self.register(p as *mut u8);
+        self.register(p.cast::<u8>());
         p
     }
 
@@ -256,7 +277,8 @@ impl Gc {
     // the sweep frees them back to the pool.
     #[inline(always)]
     pub(crate) fn register(&mut self, ptr: *mut u8) {
-        let h = unsafe { &mut *(ptr as *mut GcHeader) };
+        // SAFETY: [obj] `ptr` is a GC object, so it starts with its GcHeader.
+        let h = unsafe { &mut *ptr.cast::<GcHeader>() };
         h.color = self.cur_white;
         h.next = self.head;
         self.head = h;
@@ -362,6 +384,7 @@ impl Gc {
     fn propagate_step(&mut self, budget: usize) -> usize {
         let mut done = 0usize;
         while let Some(ptr) = self.gray_list.pop() {
+            // SAFETY: [obj] gray-list entries are live registered objects.
             let kind = unsafe {
                 let h = &mut *(ptr as *mut GcHeader);
                 h.color = GcColor::Black;
@@ -403,11 +426,12 @@ impl Gc {
             let mut resurrected = false;
             for i in 0..self.fin_cands.len() {
                 let ptr = self.fin_cands[i];
+                // SAFETY: [obj] fin_cands holds live registered tables; a table's metatable is live.
                 unsafe {
                     let h = &mut *(ptr as *mut GcHeader);
                     if !is_white(h.color) || h.finalized { continue; }
                     let t = &*(ptr as *const Table);
-                    let mt_ptr = match t.metatable { Some(p) => p, None => continue };
+                    let Some(mt_ptr) = t.metatable else { continue };
                     let mt = &*mt_ptr;
                     if let Some(gc_fn) = mt.get_str("__gc") {
                         h.finalized = true;
@@ -430,6 +454,7 @@ impl Gc {
             use crate::vm::{Table, TableKey};
             for i in 0..self.weak_tables.len() {
                 let (ptr, weak_keys, weak_values) = self.weak_tables[i];
+                // SAFETY: [obj] weak_tables holds live registered tables.
                 let t = unsafe { &mut *(ptr as *mut Table) };
                 if weak_values {
                     for slot in t.array.iter_mut() {
@@ -439,12 +464,10 @@ impl Gc {
                 t.hash.retain(|k, v| {
                     if weak_values && self.is_white_value(*v) { return false; }
                     if weak_keys {
-                        if let TableKey::Ptr(bits) = k {
-                            if self.is_white_value(Value::from_raw(*bits)) { return false; }
-                        }
-                        if let TableKey::Str(p) = k {
-                            if self.is_white_value(Value::string(*p)) { return false; }
-                        }
+                        if let TableKey::Ptr(bits) = k
+                            && self.is_white_value(Value::from_raw(*bits)) { return false; }
+                        if let TableKey::Str(p) = k
+                            && self.is_white_value(Value::string(*p)) { return false; }
                     }
                     true
                 });
@@ -480,12 +503,14 @@ impl Gc {
         let dead = self.dead_white;
         let white = self.cur_white;
         loop {
+            // SAFETY: [obj] `prev` is null or a live object on the heap list.
             let cur = unsafe { if prev.is_null() { self.head } else { (*prev).next } };
             if cur.is_null() {
                 self.sweep_prev = prev;
                 self.finish_cycle();
                 return done;
             }
+            // SAFETY: [obj] `cur` is a live object on the heap list; it is unlinked before it is freed.
             unsafe {
                 let h = &mut *cur;
                 let kind = h.kind;
@@ -531,6 +556,7 @@ impl Gc {
     // Full drain, used by the atomic step and its ephemeron fixpoint.
     fn propagate(&mut self) {
         while let Some(ptr) = self.gray_list.pop() {
+            // SAFETY: [obj] gray-list entries are live registered objects.
             let kind = unsafe {
                 let h = &mut *(ptr as *mut GcHeader);
                 h.color = GcColor::Black;
@@ -548,6 +574,7 @@ impl Gc {
             GcKind::Closure   => self.propagate_closure(ptr),
             GcKind::Native    => self.propagate_native(ptr),
             GcKind::Cell      => {
+                // SAFETY: [obj] `ptr` is a live cell (its header kind says so).
                 let v = unsafe { (*(ptr as *const crate::vm::UpCell)).v };
                 self.mark_value(v);
             }
@@ -561,6 +588,7 @@ impl Gc {
     pub fn free_all(&mut self) {
         let mut h = self.head;
         while !h.is_null() {
+            // SAFETY: [obj] every object on the heap list is live and freed exactly once here.
             unsafe {
                 let next = (*h).next;
                 free_object(self.pool, h as usize, (*h).kind);
@@ -590,7 +618,7 @@ impl Gc {
         else if v.is_table() { v.as_table() }
         else if v.is_closure() { v.as_closure() }
         else if v.is_bigint() { v.as_bigint() }
-        else if v.is_userdata() { crate::vm::native_ptr(v).map(|p| p as *mut u8) }
+        else if v.is_userdata() { crate::vm::native_ptr(v).map(<*mut _>::cast::<u8>) }
         else if v.is_coroutine() { v.as_coroutine() }
         else if v.is_bytes() { v.as_bytes_ptr() }
         else if v.is_cell() { v.as_cell() }
@@ -602,6 +630,7 @@ impl Gc {
     #[inline(always)]
     pub(crate) fn is_white_value(&self, v: Value) -> bool {
         match Self::gc_ptr(v) {
+            // SAFETY: [obj] gc_ptr only yields pointers of live heap values (crate::vm [live]).
             Some(p) => unsafe { is_white((*(p as *const GcHeader)).color) },
             None => false,
         }
@@ -611,7 +640,8 @@ impl Gc {
     // object's charged size when it newly marked it, 0 otherwise.
     fn mark_value(&mut self, v: Value) -> usize {
         let Some(ptr) = Self::gc_ptr(v) else { return 0 };
-        let h = unsafe { &mut *(ptr as *mut GcHeader) };
+        // SAFETY: [obj] `ptr` is a GC object, so it starts with its GcHeader.
+        let h = unsafe { &mut *ptr.cast::<GcHeader>() };
         if !is_white(h.color) { return 0; }
         match h.kind {
             // Leaf kinds have no outgoing edges: straight to black, no gray
@@ -663,8 +693,10 @@ impl Gc {
     // candidate for every future cycle until it's freed. Like Lua, __gc is
     // only noticed when the metatable is attached — adding the field to an
     // already-installed metatable doesn't make the table finalizable.
+    #[expect(clippy::cast_possible_truncation, reason = "the finalizer candidate list is bounded by the object count limit, below u32::MAX")]
     pub(crate) fn add_fin_candidate(&mut self, t: *mut u8) {
-        let h = unsafe { &mut *(t as *mut GcHeader) };
+        // SAFETY: [obj] `t` is a live table, so it starts with its GcHeader.
+        let h = unsafe { &mut *t.cast::<GcHeader>() };
         if h.fin_idx == u32::MAX {
             h.fin_idx = self.fin_cands.len() as u32;
             self.fin_cands.push(t as usize);
@@ -673,12 +705,14 @@ impl Gc {
 
     fn propagate_closure(&mut self, ptr: usize) {
         use crate::vm::LuaClosure;
+        // SAFETY: [obj] `ptr` is a live closure (its header kind says so).
         let c = unsafe { &*(ptr as *const LuaClosure) };
         for &v in c.upvals() { self.mark_value(v); }
     }
 
     fn propagate_native(&mut self, ptr: usize) {
         use crate::vm::NativeFn;
+        // SAFETY: [obj] `ptr` is a live native function (its header kind says so).
         let n = unsafe { &*(ptr as *const NativeFn) };
         for &v in n.upvals.iter() { self.mark_value(v); }
     }
@@ -687,6 +721,7 @@ impl Gc {
     // resumer's parked stack while it runs; either way it's live state.
     fn traverse_coroutine(&mut self, ptr: usize) {
         use crate::vm::Coroutine;
+        // SAFETY: [obj] `ptr` is a live coroutine (its header kind says so).
         let co = unsafe { &*(ptr as *const Coroutine) };
         self.mark_value(co.fn_val);
         for &v in co.regs.iter() { self.mark_value(v); }
@@ -698,6 +733,7 @@ impl Gc {
 
     fn propagate_table(&mut self, ptr: usize) {
         use crate::vm::{Table, TableKey};
+        // SAFETY: [obj] `ptr` is a live table (its header kind says so).
         let t = unsafe { &*(ptr as *const Table) };
         let (weak_keys, weak_values) = table_weak_mode(t);
         if weak_keys || weak_values {
@@ -720,7 +756,7 @@ impl Gc {
             }
         }
         if let Some(mt) = t.metatable {
-            self.mark_value(Value::table(mt as *mut u8));
+            self.mark_value(Value::table(mt.cast::<u8>()));
         }
     }
 
@@ -735,6 +771,7 @@ impl Gc {
             let mut marked_any = false;
             for i in 0..self.weak_tables.len() {
                 let (ptr, weak_keys, weak_values) = self.weak_tables[i];
+                // SAFETY: [obj] ephemeron entries are live registered tables.
                 let t = unsafe { &*(ptr as *const Table) };
                 if !weak_keys || weak_values { continue; }
                 let pending: Vec<Value> = t.hash.iter()
@@ -762,12 +799,16 @@ impl Gc {
 // Drops a registered object and returns its block to the pool it came from.
 fn free_object(pool: *mut crate::pool::Pool, ptr: usize, kind: GcKind) {
     use crate::vm::{Coroutine, GcBigInt, LuaClosure, NativeFn, RtBytes, RtString, Table, UpCell};
+    /// # Safety
+    /// `ptr` must be a registered object of type `T` from `pool`, freed only here.
     unsafe fn release<T>(pool: *mut crate::pool::Pool, ptr: usize) {
+        // SAFETY: this fn's contract: a registered `T` from `pool`.
         unsafe {
             std::ptr::drop_in_place(ptr as *mut T);
             (*pool).free(ptr as *mut u8, std::mem::size_of::<T>());
         }
     }
+    // SAFETY: [obj] callers pass a registered object of the given kind, unlinked from every list.
     unsafe {
         match kind {
             GcKind::Str => {
@@ -801,6 +842,7 @@ fn table_block_size(inline: u8) -> usize {
 // is how much memory is outstanding, not how full each buffer is.
 fn object_bytes(ptr: usize, kind: GcKind) -> usize {
     use crate::vm::{Coroutine, GcBigInt, LuaClosure, NativeFn, RtBytes, RtString, Table};
+    // SAFETY: [obj] callers pass a live object of the given kind.
     unsafe {
         match kind {
             GcKind::Str => {
@@ -839,10 +881,12 @@ fn object_bytes(ptr: usize, kind: GcKind) -> usize {
 
 fn table_weak_mode(t: &crate::vm::Table) -> (bool, bool) {
     use crate::vm::string_ref;
-    let mt_ptr = match t.metatable { Some(p) => p, None => return (false, false) };
+    let Some(mt_ptr) = t.metatable else { return (false, false) };
+    // SAFETY: [live] a table's metatable is a live table.
     let mt = unsafe { &*mt_ptr };
     match mt.get_str("__mode") {
         Some(v) if v.is_string() => {
+            // SAFETY: `v` is a string [live].
             let s = unsafe { string_ref(v) };
             (s.contains('k'), s.contains('v'))
         }
@@ -875,9 +919,11 @@ mod tests {
             guard += 1;
             assert!(guard < 1_000_000, "cycle never reached a state with t black");
             if vm.gc.phase() == GcPhase::Pause { break; }
+            // SAFETY: `t` stays reachable from the globals, so its header is live.
             if unsafe { (*t_hdr).color } == GcColor::Black { break; }
         }
         assert_ne!(vm.gc.phase(), GcPhase::Pause, "cycle finished before t blackened");
+        // SAFETY: `t` stays reachable from the globals, so its header is live.
         assert_eq!(unsafe { (*t_hdr).color }, GcColor::Black);
 
         run(&mut vm, "t.x = { y = 7 }");

@@ -1,3 +1,6 @@
+//! Bytecode: the instruction encoding, opcodes, constants and the `Proto`
+//! (compiled function) the compiler emits and the VM runs.
+
 use std::cell::Cell;
 
 // ABC format:  [ op:8 | A:8 | B:8  | C:8  ]
@@ -11,18 +14,19 @@ pub const BIAS: i32 = 32767;
 #[inline(always)] pub fn ib(i: u32)    -> usize { ((i >> 16) & 0xFF) as usize }
 #[inline(always)] pub fn ic(i: u32)    -> usize { ((i >> 24) & 0xFF) as usize }
 #[inline(always)] pub fn ibx(i: u32)   -> usize { ((i >> 16) & 0xFFFF) as usize }
-#[inline(always)] pub fn isbx(i: u32)  -> i32   { ((i >> 16) as u16 as i32) - BIAS }
-#[inline(always)] pub fn ici(i: u32)   -> i64   { (i >> 24) as u8 as i8 as i64 }
+#[inline(always)] pub fn isbx(i: u32)  -> i32   { i32::from((i >> 16) as u16) - BIAS }
+#[inline(always)] pub fn ici(i: u32)   -> i64   { i64::from(((i >> 24) as u8).cast_signed()) }
 
 #[inline(always)]
 pub fn enc_abc(op: Op, a: u8, b: u8, c: u8) -> u32 {
-    op as u32 | ((a as u32) << 8) | ((b as u32) << 16) | ((c as u32) << 24)
+    op as u32 | (u32::from(a) << 8) | (u32::from(b) << 16) | (u32::from(c) << 24)
 }
 #[inline(always)]
 pub fn enc_abx(op: Op, a: u8, bx: u16) -> u32 {
-    op as u32 | ((a as u32) << 8) | ((bx as u32) << 16)
+    op as u32 | (u32::from(a) << 8) | (u32::from(bx) << 16)
 }
 #[inline(always)]
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "callers range-check sbx + BIAS into 0..=u16::MAX before encoding")]
 pub fn enc_asbx(op: Op, a: u8, sbx: i32) -> u32 {
     enc_abx(op, a, (sbx + BIAS) as u16)
 }
@@ -106,6 +110,7 @@ pub enum Op {
 
     // Method-call setup: R[A+1] = R[B]; R[A] = R[B][K[C]] — fuses the
     // receiver move and the method lookup that a `obj:name(...)` call needs.
+    #[expect(clippy::enum_variant_names, reason = "Lua's OP_SELF; `Self` is a keyword")]
     SelfOp,
 
     // Interp A B C: R[A] = tostring(R[B]) .. ... .. tostring(R[C]) — string
@@ -135,7 +140,8 @@ impl Op {
     #[inline(always)]
     pub fn from_u8(b: u8) -> Option<Self> {
         if b <= Op::LAST as u8 {
-            Some(unsafe { std::mem::transmute(b) })
+            // SAFETY: Op is #[repr(u8)] with contiguous variants 0..=Op::LAST, and b <= Op::LAST.
+            Some(unsafe { std::mem::transmute::<u8, Op>(b) })
         } else {
             None
         }
@@ -277,9 +283,10 @@ impl Proto {
     }
     // callers must turn that into a compile error rather than emit a
     // truncated offset that would jump somewhere arbitrary.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "the offset is range-checked right after the conversion; code length is far below i32::MAX")]
     pub fn patch_jump(&mut self, idx: usize, target: usize) -> bool {
         let offset = target as i32 - idx as i32 - 1;
-        if offset < -BIAS || offset > u16::MAX as i32 - BIAS {
+        if offset < -BIAS || offset > i32::from(u16::MAX) - BIAS {
             return false;
         }
         let a = ia(self.code[idx]) as u8;

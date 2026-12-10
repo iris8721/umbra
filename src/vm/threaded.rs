@@ -29,8 +29,14 @@
 macro_rules! th {
     ($(#[$m:meta])* fn $name:ident($vm:ident, $ip:ident, $base:ident, $i:ident, $proto:ident) $body:block) => {
         $(#[$m])*
-        #[allow(unused_mut, unused_variables, unused_unsafe)]
+        /// # Safety
+        /// `proto` is the top frame's proto, `ip` points just past
+        /// instruction `i` in its code and `base` at the top frame's register
+        /// window in `vm.regs` (\[code\] and \[proto\] in `crate::vm`).
+        #[allow(unused_mut, unused_variables, unused_unsafe, reason = "every handler has one signature; each uses a different subset of it")]
         unsafe extern "sysv64-unwind" fn $name($vm: &mut Vm, mut $ip: *const u32, mut $base: *mut Value, $i: u32, mut $proto: *const Proto) -> u32 {
+            // SAFETY: the handler contract above; operand accesses rely on
+            // \[code\], object accesses on \[live\].
             unsafe { $body }
         }
     };
@@ -119,27 +125,41 @@ macro_rules! tcall_op {
     }};
 }
 
+/// # Safety
+/// `vm` must have a frame; `proto` must be the top frame's proto and `ip` point into its code.
 #[inline(always)]
 unsafe fn tsave_pc(vm: &mut Vm, ip: *const u32, proto: *const Proto) {
+    // SAFETY: this fn's contract: there is a frame and `ip` points into `proto`'s code.
     unsafe {
         let n = vm.frames.len();
         let f = &mut *vm.frames.as_mut_ptr().add(n - 1);
-        f.pc = ip.offset_from((*proto).code.as_ptr()) as usize;
+        f.pc = ip.offset_from((*proto).code.as_ptr()).cast_unsigned();
     }
 }
+/// # Safety
+/// As for `tsave_pc`.
 #[inline(always)]
 unsafe fn tstop(vm: &mut Vm, ip: *const u32, proto: *const Proto, status: u32) -> u32 {
+    // SAFETY: this fn's contract is tsave_pc's.
     unsafe { tsave_pc(vm, ip, proto); }
     status
 }
+/// # Safety
+/// `vm` must have a frame; the reference is valid until `vm.frames`
+/// is pushed or popped (\[frame\] in `crate::vm`).
 #[inline(always)]
 unsafe fn ttop_frame<'a>(vm: &mut Vm) -> &'a mut Frame {
+    // SAFETY: the caller guarantees a frame (contract).
     unsafe { &mut *vm.frames.as_mut_ptr().add(vm.frames.len() - 1) }
 }
 
 // Resume at the top frame's saved pc, after anything that may have pushed,
 // popped or swapped frames or moved the registers.
+/// # Safety
+/// `vm` must have a frame whose saved pc and base are valid for its
+/// proto (\[code\] in `crate::vm`).
 unsafe extern "sysv64-unwind" fn th_reenter(vm: &mut Vm) -> u32 {
+    // SAFETY: this fn's contract; handler indices are masked to the table size.
     unsafe {
         let f = ttop_frame(vm);
         let proto = f.proto;
@@ -170,15 +190,15 @@ fn th_try(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> VmResult<bool>) -> u32 {
 }
 
 #[inline(always)]
-fn tint(v: Value) -> i64 { ((v.raw_bits() << 16) as i64) >> 16 }
+fn tint(v: Value) -> i64 { (v.raw_bits() << 16).cast_signed() >> 16 }
 
 // Inline-int arithmetic on the 48-bit payload shifted to the top of an
 // i64: the i64 operation overflows exactly when the result leaves the
 // inline range, so the overflow flag is the range check.
 #[inline(always)]
-fn thi(v: Value) -> i64 { (v.raw_bits() << 16) as i64 }
+fn thi(v: Value) -> i64 { (v.raw_bits() << 16).cast_signed() }
 #[inline(always)]
-fn tfrom_hi(h: i64) -> Value { Value::from_raw(((h as u64) >> 16) | Value::int(0).raw_bits()) }
+fn tfrom_hi(h: i64) -> Value { Value::from_raw((h.cast_unsigned() >> 16) | Value::int(0).raw_bits()) }
 
 // Sign-extending from 48 bits is the identity exactly on the inline range.
 #[inline(always)]
@@ -190,8 +210,12 @@ fn tflt(v: Value) -> f64 { f64::from_bits(v.raw_bits()) }
 // A constant whose Value the caches already hold (resolve_const's fast
 // half); None for a string not yet interned by this VM, a boxed-range
 // integer, or a hand-built proto without kvals.
+/// # Safety
+/// `proto` must be a live proto (\[proto\]) and `idx` one of its
+/// constant indices (\[code\]).
 #[inline(always)]
 unsafe fn tconst(vm: &Vm, proto: *const Proto, idx: usize) -> Option<Value> {
+    // SAFETY: this fn's contract: a live proto and an in-range constant index.
     unsafe {
         let p = &*proto;
         let &bits = p.kvals.get(idx)?;
@@ -211,15 +235,19 @@ unsafe fn tconst(vm: &Vm, proto: *const Proto, idx: usize) -> Option<Value> {
 // strings — and the executing instruction's first field-cache slot
 // (SelfOp's second is the next one). None until this VM has interned the
 // key, or for a hand-built proto without caches.
+/// # Safety
+/// `proto` must be a live proto, `ip` point just past a field instruction
+/// in its code and `k` be that instruction's constant index (\[code\]).
 #[inline(always)]
 unsafe fn tfield<'a>(vm: &Vm, proto: *const Proto, ip: *const u32, k: usize) -> Option<(*mut u8, &'a Cell<u32>)> {
+    // SAFETY: this fn's contract; field constants are interned strings once cached.
     unsafe {
         let p = &*proto;
         let Const::Str(sc) = p.consts.get_unchecked(k) else { return None };
         let (owner, bits) = sc.cached();
         // VM ids start at 1, so a matching owner means the bits are set.
         if owner != vm.id { return None; }
-        let pc = ip.offset_from(p.code.as_ptr()) as usize - 1;
+        let pc = ip.offset_from(p.code.as_ptr()).cast_unsigned() - 1;
         Some((Value::from_raw(bits).as_string().unwrap_unchecked(), p.field_cache.get(2 * pc)?))
     }
 }
@@ -236,7 +264,7 @@ th! { fn t_loadbool(vm, ip, base, i, proto) {
     tnext!(vm, ip, base, proto)
 } }
 th! { fn t_loadint(vm, ip, base, i, proto) {
-    treg!(base, ia(i)) = Value::int(isbx(i) as i64);
+    treg!(base, ia(i)) = Value::int(i64::from(isbx(i)));
     tnext!(vm, ip, base, proto)
 } }
 th! { fn t_loadk(vm, ip, base, i, proto) {
@@ -422,7 +450,7 @@ th! { fn t_jmp(vm, ip, base, i, proto) {
     tnext!(vm, ip, base, proto)
 } }
 
-th! { fn t_len(vm, ip, base, i, proto) {
+th! { #[expect(clippy::cast_possible_wrap, reason = "lengths are bounded by MAX_ALLOC_LEN, so they fit in i64")] fn t_len(vm, ip, base, i, proto) {
     let v = treg!(base, ib(i));
     if v.is_string() {
         treg!(base, ia(i)) = Value::int(string_ref(v).len() as i64);
@@ -441,7 +469,10 @@ th! { fn t_len(vm, ip, base, i, proto) {
     tslow!(t_len_slow, vm, ip, base, i, proto)
 } }
 #[inline(never)]
-fn th_len(t: *const Table) -> i64 { unsafe { (*t).length() } }
+fn th_len(t: *const Table) -> i64 {
+    // SAFETY: handlers pass a live table [live].
+    unsafe { (*t).length() }
+}
 th! { #[cold] #[inline(never)] fn t_len_slow(vm, ip, base, i, proto) {
     let v = treg!(base, ib(i));
     if v.is_table() && table_ref(v).metatable.is_none() {
@@ -473,20 +504,29 @@ th! { fn t_newtable(vm, ip, base, i, proto) {
 
 // Scalar-only out-of-line table helpers for the cold continuations.
 #[inline(never)]
-fn th_get(t: *const Table, k: Value) -> Value { unsafe { (*t).raw_get(k) } }
+fn th_get(t: *const Table, k: Value) -> Value {
+    // SAFETY: handlers pass a live table [live].
+    unsafe { (*t).raw_get(k) }
+}
 #[inline(never)]
-fn th_set(t: *mut Table, k: Value, v: Value, gc: *mut Gc) { unsafe { (*t).raw_set(k, v, &mut *gc) } }
+fn th_set(t: *mut Table, k: Value, v: Value, gc: *mut Gc) {
+    // SAFETY: handlers pass a live table [live] and the VM's own Gc.
+    unsafe { (*t).raw_set(k, v, &mut *gc) }
+}
 #[inline(never)]
 fn th_get_str(t: *const Table, ks: *mut u8, h: *const Cell<u32>) -> Value {
+    // SAFETY: handlers pass a live table [live] and its instruction's field-cache slot.
     unsafe { (*t).hash.get_str_hinted(ks, &*h).unwrap_or(Value::nil()) }
 }
 #[inline(never)]
 fn th_set_str(t: *mut Table, ks: *mut u8, v: Value, h: *const Cell<u32>) {
+    // SAFETY: handlers pass a live table [live] and its instruction's field-cache slot.
     unsafe { (*t).hash.set_str_hinted(ks, v, &*h) }
 }
 // Overwrite of an existing field only; false when the key is absent.
 #[inline(never)]
 fn th_replace_str(t: *mut Table, ks: *mut u8, v: Value, h: *const Cell<u32>) -> bool {
+    // SAFETY: handlers pass a live table [live] and its instruction's field-cache slot.
     unsafe {
         match (*t).hash.get_str_hinted_mut(ks, &*h) {
             Some(slot) => { *slot = v; true }
@@ -495,7 +535,7 @@ fn th_replace_str(t: *mut Table, ks: *mut u8, v: Value, h: *const Cell<u32>) -> 
     }
 }
 
-th! { fn t_gettable(vm, ip, base, i, proto) {
+th! { #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the key is checked to be a valid array index first")] fn t_gettable(vm, ip, base, i, proto) {
     let tv = treg!(base, ib(i));
     let kv = trk!(vm, ip, base, proto, ic(i));
     if tv.is_table() && kv.is_int() {
@@ -521,7 +561,7 @@ th! { #[cold] #[inline(never)] fn t_gettable_slow(vm, ip, base, i, proto) {
     treg!(base, ia(i)) = v;
     tnext!(vm, ip, base, proto)
 } }
-th! { fn t_settable(vm, ip, base, i, proto) {
+th! { #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the key is checked to be a valid array index first")] fn t_settable(vm, ip, base, i, proto) {
     let tv = treg!(base, ia(i));
     let kv = trk!(vm, ip, base, proto, ib(i));
     if tv.is_table() && kv.is_int() {
@@ -546,7 +586,7 @@ th! { #[cold] #[inline(never)] fn t_settable_slow(vm, ip, base, i, proto) {
     // Integer and string keys (never nil or NaN) into a plain table: one
     // raw set, barrier included. The rest goes to the match loop.
     if !tv.is_table() || !(kv.is_int() || kv.is_string()) { tbail!(vm, ip, proto) }
-    let t = tv.as_table().unwrap_unchecked() as *mut Table;
+    let t = tv.as_table().unwrap_unchecked().cast::<Table>();
     if (*t).metatable.is_some() { tbail!(vm, ip, proto) }
     th_set(t, kv, vv, &raw mut vm.gc);
     tnext!(vm, ip, base, proto)
@@ -599,7 +639,7 @@ th! { #[inline(never)] fn t_setfield_add(vm, ip, base, i, proto) {
     let tv = treg!(base, ia(i));
     let vv = trk!(vm, ip, base, proto, ic(i));
     if !tv.is_table() || vv.is_nil() { tbail!(vm, ip, proto) }
-    let t = tv.as_table().unwrap_unchecked() as *mut Table;
+    let t = tv.as_table().unwrap_unchecked().cast::<Table>();
     if (*t).gc.color == GcColor::Black && vv.maybe_gc() { tbail!(vm, ip, proto) }
     let Some((ks, h)) = tfield(vm, proto, ip, ib(i)) else { tbail!(vm, ip, proto) };
     if (*t).metatable.is_none() {
@@ -628,6 +668,7 @@ th! { fn t_self(vm, ip, base, i, proto) {
 // Nil when neither has it.
 #[inline(never)]
 fn th_method(k_index: Value, t: *const Table, ks: *mut u8, h: *const Cell<u32>) -> Value {
+    // SAFETY: handlers pass a live table [live] and two field-cache slots; metatables are live.
     unsafe {
         let t = &*t;
         if let Some(v) = t.hash.get_str_hinted(ks, &*h) { return v; }
@@ -676,8 +717,12 @@ th! { fn t_setglobal(vm, ip, base, i, proto) {
 // Pushes a script frame for a call at absolute register `func` (callee
 // window at func + 1); None when push_frame's slow cases apply (stack
 // limit, register growth, varargs to collect, frame vector growth).
+/// # Safety
+/// `cp` must describe a live script callable and `func + 1 + nargs` lie
+/// within `vm.regs`.
 #[inline(always)]
 unsafe fn tpush(vm: &mut Vm, cp: &CallableProto, func: usize, nargs: usize, nresults: u8) -> Option<*mut Value> {
+    // SAFETY: this fn's contract; the register and frame capacity checks precede the writes.
     unsafe {
         let p = &*cp.proto;
         let params = p.params as usize;
@@ -700,11 +745,11 @@ unsafe fn tpush(vm: &mut Vm, cp: &CallableProto, func: usize, nargs: usize, nres
     }
 }
 
-th! { fn t_call(vm, ip, base, i, proto) {
+th! { #[expect(clippy::cast_possible_truncation, reason = "operands decode from compiler-validated bytecode: counts fit in u8")] fn t_call(vm, ip, base, i, proto) {
     let a = ia(i);
     let Some(cp) = get_proto_callable(treg!(base, a)) else { tslow!(t_call_other, vm, ip, base, i, proto) };
     let b = ib(i);
-    let func = base.offset_from(vm.regs.as_ptr()) as usize + a;
+    let func = base.offset_from(vm.regs.as_ptr()).cast_unsigned() + a;
     let nargs = if b != 0 { b - 1 } else { ttop_frame(vm).top.saturating_sub(func + 1) };
     let c = ic(i);
     let nresults = if c == 0 { 255 } else { (c - 1) as u8 };
@@ -727,7 +772,7 @@ th! { fn t_tailcall(vm, ip, base, i, proto) {
     let Some(cp) = get_proto_callable(fv) else { tslow!(t_tailcall_other, vm, ip, base, i, proto) };
     let p = &*cp.proto;
     let b = ib(i);
-    let bidx = base.offset_from(vm.regs.as_ptr()) as usize;
+    let bidx = base.offset_from(vm.regs.as_ptr()).cast_unsigned();
     let f = ttop_frame(vm);
     let nargs = if b != 0 { b - 1 } else { f.top.saturating_sub(bidx + a + 1) };
     if p.is_vararg || !f.varargs.is_empty() || bidx + (p.max_regs as usize).max(nargs) + 8 > vm.regs.len() {
@@ -846,10 +891,10 @@ th! { #[cold] #[inline(never)] fn t_forloop_other(vm, ip, base, i, proto) {
 
 // Generic for: a script iterator's frame goes at a + 5 so its results land
 // on a + 4; natives and callable tables take op_tforcall.
-th! { fn t_tforcall(vm, ip, base, i, proto) {
+th! { #[expect(clippy::cast_possible_truncation, reason = "operands decode from compiler-validated bytecode: counts fit in u8")] fn t_tforcall(vm, ip, base, i, proto) {
     let a = ia(i);
     let Some(cp) = get_proto_callable(treg!(base, a)) else { tslow!(t_tforcall_other, vm, ip, base, i, proto) };
-    let func = base.offset_from(vm.regs.as_ptr()) as usize + a;
+    let func = base.offset_from(vm.regs.as_ptr()).cast_unsigned() + a;
     // tpush checks the callee window; a + 5 and a + 6 lie below it.
     tsave_pc(vm, ip, proto);
     let Some(nb) = tpush(vm, &cp, func + 4, 2, ic(i) as u8) else { tbail!(vm, ip, proto) };
@@ -887,8 +932,11 @@ th! { fn t_vararg(vm, ip, base, i, proto) {
     tcall_op!(vm, ip, proto, move |vm: &mut Vm| { vm.op_vararg(i); Ok(false) })
 } }
 
+/// # Safety
+/// `vm` must have a frame (\[frame\], \[proto\]).
 #[inline(always)]
 unsafe fn tupval(vm: &mut Vm, b: usize) -> Value {
+    // SAFETY: this fn's contract; `b` is checked against upvals_len.
     unsafe {
         let f = ttop_frame(vm);
         if b < f.upvals_len { *f.upvals_ptr.add(b) } else { Value::nil() }
@@ -939,7 +987,7 @@ th! { fn t_setcell(vm, ip, base, i, proto) {
     let v = treg!(base, ib(i));
     match treg!(base, ia(i)).as_cell() {
         Some(p) => {
-            let c = &mut *(p as *mut UpCell);
+            let c = &mut *p.cast::<UpCell>();
             if c.gc.color == GcColor::Black && v.maybe_gc() { tslow!(t_setcell_slow, vm, ip, base, i, proto) }
             c.v = v;
         }
@@ -950,7 +998,7 @@ th! { fn t_setcell(vm, ip, base, i, proto) {
 th! { #[cold] #[inline(never)] fn t_setcell_slow(vm, ip, base, i, proto) {
     let v = treg!(base, ib(i));
     th_barrier(vm, v);
-    (*(treg!(base, ia(i)).as_cell().unwrap_unchecked() as *mut UpCell)).v = v;
+    (*treg!(base, ia(i)).as_cell().unwrap_unchecked().cast::<UpCell>()).v = v;
     tnext!(vm, ip, base, proto)
 } }
 th! { fn t_getupvalcell(vm, ip, base, i, proto) {
@@ -960,7 +1008,7 @@ th! { fn t_getupvalcell(vm, ip, base, i, proto) {
 } }
 th! { fn t_setupvalcell(vm, ip, base, i, proto) {
     if let Some(p) = tupval(vm, ib(i)).as_cell() {
-        let c = &mut *(p as *mut UpCell);
+        let c = &mut *p.cast::<UpCell>();
         let v = treg!(base, ia(i));
         if c.gc.color == GcColor::Black && v.maybe_gc() { tslow!(t_setupvalcell_slow, vm, ip, base, i, proto) }
         c.v = v;
@@ -970,14 +1018,14 @@ th! { fn t_setupvalcell(vm, ip, base, i, proto) {
 th! { #[cold] #[inline(never)] fn t_setupvalcell_slow(vm, ip, base, i, proto) {
     let v = treg!(base, ia(i));
     th_barrier(vm, v);
-    (*(tupval(vm, ib(i)).as_cell().unwrap_unchecked() as *mut UpCell)).v = v;
+    (*tupval(vm, ib(i)).as_cell().unwrap_unchecked().cast::<UpCell>()).v = v;
     tnext!(vm, ip, base, proto)
 } }
 
 #[inline(never)]
 fn th_tbc(vm: &mut Vm, reg: usize, boxed: bool) { vm.tbc.push((reg, boxed)) }
 th! { fn t_tbc(vm, ip, base, i, proto) {
-    th_tbc(vm, base.offset_from(vm.regs.as_ptr()) as usize + ia(i), ib(i) != 0);
+    th_tbc(vm, base.offset_from(vm.regs.as_ptr()).cast_unsigned() + ia(i), ib(i) != 0);
     tnext!(vm, ip, base, proto)
 } }
 th! { fn t_tbcpop(vm, ip, base, i, proto) {
@@ -1061,6 +1109,7 @@ impl Vm {
     pub fn run_inner(&mut self) -> VmResult<()> {
         self.run_head()?;
         loop {
+            // SAFETY: run_inner runs with a frame whose pc and base are current.
             let skip_head = match unsafe { th_reenter(self) } {
                 TH_DONE => return Ok(()),
                 TH_ERR => return Err(self.th_err.take().unwrap()),

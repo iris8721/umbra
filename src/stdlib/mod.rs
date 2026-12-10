@@ -1,5 +1,5 @@
-// The standard library, one module per global table; each `open` registers
-// its functions on the VM.
+//! The standard library, one module per global table; each `open` registers
+//! its functions on the VM.
 
 use std::cell::Cell;
 use crate::pack;
@@ -25,6 +25,7 @@ pub(crate) mod utf8;
 // non-numbers to 0).
 fn int_arg(v: Value, who: &str) -> VmResult<i64> {
     let v = if v.is_string() {
+        // SAFETY: `v` is a string [live].
         match str_to_number(unsafe { string_ref(v) }) {
             Some(Num::Int(i)) => return Ok(i),
             Some(Num::Float(f)) => Value::float(f),
@@ -51,6 +52,7 @@ fn opt_int_arg(args: &[Value], idx: usize, who: &'static str, default: i64) -> V
 fn num_arg(v: Value, who: &str) -> VmResult<f64> {
     if let Some(f) = v.to_float() { return Ok(f); }
     if v.is_string() {
+        // SAFETY: `v` is a string [live].
         match str_to_number(unsafe { string_ref(v) }) {
             Some(Num::Int(i)) => return Ok(i as f64),
             Some(Num::Float(f)) => return Ok(f),
@@ -61,6 +63,7 @@ fn num_arg(v: Value, who: &str) -> VmResult<f64> {
 }
 fn str_arg<'a>(args: &'a [Value], idx: usize, fn_name: &'static str) -> VmResult<&'a str> {
     match args.get(idx) {
+        // SAFETY: `*v` is a string [live].
         Some(v) if v.is_string() => Ok(unsafe { string_ref(*v) }),
         _ => Err(VmError::RuntimeError(format!("{fn_name}: string expected"))),
     }
@@ -68,8 +71,9 @@ fn str_arg<'a>(args: &'a [Value], idx: usize, fn_name: &'static str) -> VmResult
 
 // i64::MIN..=i64::MAX overflows i64 arithmetic directly, so the length is
 // computed in i128; returns None if the (inclusive) range exceeds MAX_ALLOC_LEN.
+#[expect(clippy::cast_sign_loss, reason = "len is checked against MAX_ALLOC_LEN and is non-negative")]
 fn checked_range_len(lo: i64, hi: i64) -> Option<usize> {
     if hi < lo { return Some(0); }
-    let len = (hi as i128) - (lo as i128) + 1;
+    let len = i128::from(hi) - i128::from(lo) + 1;
     if len > MAX_ALLOC_LEN as i128 { None } else { Some(len as usize) }
 }

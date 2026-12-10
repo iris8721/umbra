@@ -1,6 +1,7 @@
 //! Language behaviour that needs generated sources, timing, or richer
 //! assertions than a golden script can express.
 
+use std::fmt::Write as _;
 mod common;
 
 use common::*;
@@ -25,7 +26,7 @@ fn many_constants_still_compile_correctly() {
     // More string constants than the 7-bit RK operand can address: the
     // extras must be loaded through a register rather than aliased.
     let mut src = String::from("let t = {}\n");
-    for i in 1..=300 { src.push_str(&format!("t.k{i} = {i}\n")); }
+    for i in 1..=300 { let _ = writeln!(src, "t.k{i} = {i}"); }
     src.push_str("print(t.k1, t.k129, t.k200, t.k300)");
     assert_output(&src, &["1\t129\t200\t300"]);
 }
@@ -33,7 +34,7 @@ fn many_constants_still_compile_correctly() {
 #[test]
 fn too_many_registers_is_a_compile_error() {
     let mut src = String::new();
-    for i in 1..=140 { src.push_str(&format!("let v{i} = {i}\n")); }
+    for i in 1..=140 { let _ = writeln!(src, "let v{i} = {i}"); }
     assert!(run_err(&src).contains("registers"));
 }
 

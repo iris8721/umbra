@@ -1,3 +1,6 @@
+//! The `os` library: time, dates, environment and file system calls.
+
+use std::fmt::Write as _;
 use super::*;
 
 pub(crate) fn open(vm: &mut Vm) {
@@ -9,6 +12,7 @@ pub(crate) fn open(vm: &mut Vm) {
             if !t.is_table() {
                 return Err(VmError::RuntimeError("os.time: table expected".into()));
             }
+            // SAFETY: `t` is a table [live]; no other reference to it is held [excl].
             let tbl = unsafe { table_ref(t) };
             let mut get = |name: &str| tbl.raw_get(vm.intern(name));
             // Like Lua's getfield, each field must fit a C int (with headroom
@@ -49,19 +53,19 @@ pub(crate) fn open(vm: &mut Vm) {
                 tbl.raw_set(k, v, &mut vm.gc);
             };
             set("year", ny);
-            set("month", nm as i64);
-            set("day", nd as i64);
+            set("month", i64::from(nm));
+            set("day", i64::from(nd));
             set("hour", sod / 3600);
             set("min", (sod / 60) % 60);
             set("sec", sod % 60);
-            set("wday", wday as i64 + 1);
-            set("yday", yday as i64);
+            set("wday", i64::from(wday) + 1);
+            set("yday", i64::from(yday));
             let k = vm.intern("isdst");
             tbl.raw_set(k, Value::bool(false), &mut vm.gc);
             return Ok(vec![vm.make_int(secs)]);
         }
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64).unwrap_or(0);
+            .map(|d| d.as_secs().cast_signed()).unwrap_or(0);
         Ok(vec![vm.make_int(secs)])
     });
     let v_os_clock = vm.make_cfn_val(|_, _| {
@@ -79,6 +83,7 @@ pub(crate) fn open(vm: &mut Vm) {
         let mut fmt = match args.first() {
             None => "%c".to_owned(),
             Some(&v) if v.is_nil() => "%c".to_owned(),
+            // SAFETY: `v` is a string [live].
             Some(&v) if v.is_string() => unsafe { string_ref(v) }.to_owned(),
             // luaL_optlstring coerces numbers to strings.
             Some(&v) if v.is_number() => coerce_to_concat_str(v),
@@ -88,13 +93,14 @@ pub(crate) fn open(vm: &mut Vm) {
         if let Some(rest) = fmt.strip_prefix('!') { fmt = rest.to_owned(); }
         let secs = match args.get(1) {
             None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64).unwrap_or(0),
+                .map(|d| d.as_secs().cast_signed()).unwrap_or(0),
             Some(&v) if v.is_nil() => std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
+                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs().cast_signed()).unwrap_or(0),
             Some(&v) => int_arg(v, "os.date")?,
         };
         if fmt == "*t" {
             let tv = vm.new_table();
+            // SAFETY: `tv` is a table [live]; no other reference to it is held [excl].
             let t = unsafe { table_ref(tv) };
             let (year, month, day, yday, wday) = civil_fields(secs);
             let sod = secs.rem_euclid(86400);
@@ -103,13 +109,13 @@ pub(crate) fn open(vm: &mut Vm) {
                 t.raw_set(k, v, &mut vm.gc);
             };
             set("year", year);
-            set("month", month as i64);
-            set("day", day as i64);
+            set("month", i64::from(month));
+            set("day", i64::from(day));
             set("hour", sod / 3600);
             set("min", (sod / 60) % 60);
             set("sec", sod % 60);
-            set("wday", wday as i64 + 1);
-            set("yday", yday as i64);
+            set("wday", i64::from(wday) + 1);
+            set("yday", i64::from(yday));
             let k = vm.intern("isdst");
             t.raw_set(k, Value::bool(false), &mut vm.gc);
             return Ok(vec![tv]);
@@ -117,7 +123,8 @@ pub(crate) fn open(vm: &mut Vm) {
         Ok(vec![vm.alloc_str(&format_civil_time(secs, &fmt)?)])
     });
     {
-        let ot = unsafe { &mut *(os_table_ptr as *mut Table) };
+        // SAFETY: `os_table_ptr` is the table allocated above [live]; nothing else refers to it yet.
+        let ot = unsafe { &mut *os_table_ptr.cast::<Table>() };
         let k = vm.intern("time");   ot.raw_set(k, v_os_time, &mut vm.gc);
         let k = vm.intern("clock");  ot.raw_set(k, v_os_clock, &mut vm.gc);
         let k = vm.intern("getenv"); ot.raw_set(k, v_os_getenv, &mut vm.gc);
@@ -131,12 +138,13 @@ static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceL
 
 // Days-since-epoch -> (year, month, day), Howard Hinnant's well-known
 // civil_from_days algorithm (proleptic Gregorian, valid for all i64 inputs).
+#[expect(clippy::cast_possible_truncation, reason = "calendar fields are bounded by the civil-date algorithm (day <= 31, month <= 12)")]
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
+    let doe = (z - era * 146097).cast_unsigned();
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
+    let y = yoe.cast_signed() + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
@@ -161,6 +169,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 // (year, month, day, yday, weekday-since-Sunday) for an epoch second.
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "calendar fields are bounded by the civil-date algorithm")]
 fn civil_fields(epoch_secs: i64) -> (i64, u32, u32, u32, u32) {
     let days = epoch_secs.div_euclid(86400);
     let (year, month, day) = civil_from_days(days);
@@ -184,8 +193,8 @@ pub(crate) fn format_civil_time(epoch_secs: i64, fmt: &str) -> Result<String, Vm
     let (hour, min, sec) = (secs_of_day / 3600, (secs_of_day / 60) % 60, secs_of_day % 60);
     let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
     // Week-of-year: %U counts Sundays, %W counts Mondays (strftime rules).
-    let week_u = (yday as i64 + 6 - wday as i64).div_euclid(7);
-    let week_w = (yday as i64 + 6 - (wday as i64 + 6) % 7).div_euclid(7);
+    let week_u = (i64::from(yday) + 6 - i64::from(wday)).div_euclid(7);
+    let week_w = (i64::from(yday) + 6 - (i64::from(wday) + 6) % 7).div_euclid(7);
     // ISO 8601 week date: the ISO year is the year of this week's Thursday.
     let iso_wday = (days + 3).rem_euclid(7) + 1; // Monday = 1
     let thursday = days + (4 - iso_wday);
@@ -201,38 +210,38 @@ pub(crate) fn format_civil_time(epoch_secs: i64, fmt: &str) -> Result<String, Vm
         if matches!(spec, Some('E') | Some('O')) { spec = chars.next(); }
         match spec {
             Some('Y') => out.push_str(&year.to_string()),
-            Some('y') => out.push_str(&format!("{:02}", year.rem_euclid(100))),
-            Some('C') => out.push_str(&format!("{:02}", year.div_euclid(100))),
-            Some('m') => out.push_str(&format!("{month:02}")),
-            Some('d') => out.push_str(&format!("{day:02}")),
-            Some('e') => out.push_str(&format!("{day:2}")),
-            Some('H') => out.push_str(&format!("{hour:02}")),
-            Some('I') => out.push_str(&format!("{hour12:02}")),
-            Some('M') => out.push_str(&format!("{min:02}")),
-            Some('S') => out.push_str(&format!("{sec:02}")),
+            Some('y') => { let _ = write!(out, "{:02}", year.rem_euclid(100)); },
+            Some('C') => { let _ = write!(out, "{:02}", year.div_euclid(100)); },
+            Some('m') => { let _ = write!(out, "{month:02}"); },
+            Some('d') => { let _ = write!(out, "{day:02}"); },
+            Some('e') => { let _ = write!(out, "{day:2}"); },
+            Some('H') => { let _ = write!(out, "{hour:02}"); },
+            Some('I') => { let _ = write!(out, "{hour12:02}"); },
+            Some('M') => { let _ = write!(out, "{min:02}"); },
+            Some('S') => { let _ = write!(out, "{sec:02}"); },
             Some('p') => out.push_str(if hour < 12 { "AM" } else { "PM" }),
             Some('a') => out.push_str(&WDAYS[wday as usize][..3]),
             Some('A') => out.push_str(WDAYS[wday as usize]),
             Some('b') | Some('h') => out.push_str(&MONTHS[(month - 1) as usize][..3]),
             Some('B') => out.push_str(MONTHS[(month - 1) as usize]),
-            Some('j') => out.push_str(&format!("{yday:03}")),
-            Some('U') => out.push_str(&format!("{week_u:02}")),
-            Some('W') => out.push_str(&format!("{week_w:02}")),
-            Some('V') => out.push_str(&format!("{iso_week:02}")),
-            Some('g') => out.push_str(&format!("{:02}", iso_year.rem_euclid(100))),
+            Some('j') => { let _ = write!(out, "{yday:03}"); },
+            Some('U') => { let _ = write!(out, "{week_u:02}"); },
+            Some('W') => { let _ = write!(out, "{week_w:02}"); },
+            Some('V') => { let _ = write!(out, "{iso_week:02}"); },
+            Some('g') => { let _ = write!(out, "{:02}", iso_year.rem_euclid(100)); },
             Some('G') => out.push_str(&iso_year.to_string()),
             Some('w') => out.push_str(&wday.to_string()),
             Some('u') => out.push_str(&iso_wday.to_string()),
-            Some('c') => out.push_str(&format!("{} {} {:2} {:02}:{:02}:{:02} {}",
+            Some('c') => { let _ = write!(out, "{} {} {:2} {:02}:{:02}:{:02} {}",
                 &WDAYS[wday as usize][..3], &MONTHS[(month - 1) as usize][..3],
-                day, hour, min, sec, year)),
-            Some('x') => out.push_str(&format!("{month:02}/{day:02}/{:02}", year.rem_euclid(100))),
-            Some('X') | Some('T') => out.push_str(&format!("{hour:02}:{min:02}:{sec:02}")),
-            Some('r') => out.push_str(&format!("{hour12:02}:{min:02}:{sec:02} {}",
-                if hour < 12 { "AM" } else { "PM" })),
-            Some('D') => out.push_str(&format!("{month:02}/{day:02}/{:02}", year.rem_euclid(100))),
-            Some('F') => out.push_str(&format!("{year}-{month:02}-{day:02}")),
-            Some('R') => out.push_str(&format!("{hour:02}:{min:02}")),
+                day, hour, min, sec, year); },
+            Some('x') => { let _ = write!(out, "{month:02}/{day:02}/{:02}", year.rem_euclid(100)); },
+            Some('X') | Some('T') => { let _ = write!(out, "{hour:02}:{min:02}:{sec:02}"); },
+            Some('r') => { let _ = write!(out, "{hour12:02}:{min:02}:{sec:02} {}",
+                if hour < 12 { "AM" } else { "PM" }); },
+            Some('D') => { let _ = write!(out, "{month:02}/{day:02}/{:02}", year.rem_euclid(100)); },
+            Some('F') => { let _ = write!(out, "{year}-{month:02}-{day:02}"); },
+            Some('R') => { let _ = write!(out, "{hour:02}:{min:02}"); },
             Some('n') => out.push('\n'),
             Some('t') => out.push('\t'),
             Some('z') => out.push_str("+0000"),

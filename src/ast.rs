@@ -1,3 +1,5 @@
+//! Syntax tree produced by the parser and consumed by the compiler.
+
 #[derive(Debug, Clone)]
 pub struct Ident {
     pub name: String,

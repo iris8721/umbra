@@ -1,3 +1,5 @@
+//! Tokenizer: source bytes to tokens, including string interpolation parts.
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum InterpPart {
     Str(String),
@@ -223,6 +225,7 @@ impl<'src> Lexer<'src> {
     }
 
     // 1-based column of `pos` on the current line, in bytes.
+    #[expect(clippy::cast_possible_truncation, reason = "columns are diagnostics only; a source line longer than u32::MAX bytes is not a realistic input")]
     fn column(&self) -> u32 {
         let line_start = self.src[..self.pos].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         (self.pos - line_start) as u32 + 1
@@ -261,6 +264,7 @@ impl<'src> Lexer<'src> {
 
     /// Assumes `pos` is already past the opening `[`; returns the `=` level
     /// if this is a valid long-bracket opener, else -1.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "bracket levels count a run of '=' characters")]
     fn count_long_bracket(&self) -> i32 {
         let mut i = self.pos;
         let mut level = 0usize;
@@ -372,7 +376,7 @@ impl<'src> Lexer<'src> {
                             while let Some(h) = self.peek().and_then(hex_digit) {
                                 self.advance();
                                 digits += 1;
-                                cp = match cp.checked_mul(16).and_then(|v| v.checked_add(h as u32)) {
+                                cp = match cp.checked_mul(16).and_then(|v| v.checked_add(u32::from(h))) {
                                     Some(v) => v,
                                     None => return Err(LexError::BadEscape(self.line)),
                                 };
@@ -398,15 +402,15 @@ impl<'src> Lexer<'src> {
                             }
                         }
                         Some(d) if d.is_ascii_digit() => {
-                            let mut n = (d - b'0') as u32;
-                            if let Some(d2) = self.peek().filter(|b| b.is_ascii_digit()) {
-                                self.advance(); n = n * 10 + (d2 - b'0') as u32;
-                                if let Some(d3) = self.peek().filter(|b| b.is_ascii_digit()) {
-                                    self.advance(); n = n * 10 + (d3 - b'0') as u32;
+                            let mut n = u32::from(d - b'0');
+                            if let Some(d2) = self.peek().filter(u8::is_ascii_digit) {
+                                self.advance(); n = n * 10 + u32::from(d2 - b'0');
+                                if let Some(d3) = self.peek().filter(u8::is_ascii_digit) {
+                                    self.advance(); n = n * 10 + u32::from(d3 - b'0');
                                 }
                             }
-                            if n > 255 { return Err(LexError::BadEscape(self.line)); }
-                            out.push(n as u8);
+                            let Ok(b) = u8::try_from(n) else { return Err(LexError::BadEscape(self.line)) };
+                            out.push(b);
                         }
                         _ => return Err(LexError::BadEscape(self.line)),
                     }
@@ -464,8 +468,8 @@ impl<'src> Lexer<'src> {
             if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
                 return Err(LexError::BadNumber(line));
             }
-            let v = digits.iter().fold(0u64, |n, &b| (n << 4) | hex_digit(b).unwrap() as u64);
-            return Ok(TokenKind::Int(v as i64));
+            let v = digits.iter().fold(0u64, |n, &b| (n << 4) | u64::from(hex_digit(b).unwrap()));
+            return Ok(TokenKind::Int(v.cast_signed()));
         }
         let mut is_float = first == b'.';
         while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) { self.advance(); }
@@ -494,12 +498,12 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    #[expect(clippy::cast_sign_loss, reason = "level is checked non-negative before the conversion")]
     pub fn next_token(&mut self) -> Result<Token, LexError> {
         self.skip_whitespace_and_comments()?;
         let line = self.line;
-        let b = match self.advance() {
-            None => return Ok(Token { kind: TokenKind::Eof, line }),
-            Some(b) => b,
+        let Some(b) = self.advance() else {
+            return Ok(Token { kind: TokenKind::Eof, line });
         };
 
         let kind = match b {
@@ -653,7 +657,7 @@ impl std::error::Error for LexError {}
 /// exponent is a power of two; without a `p`/`P` part the value is exact.
 pub(crate) fn parse_hex_float(s: &str) -> Result<f64, ()> {
     let body = &s[2..];
-    let (mantissa, exp) = match body.find(|c| c == 'p' || c == 'P') {
+    let (mantissa, exp) = match body.find(['p', 'P']) {
         Some(i) => (&body[..i], body[i + 1..].parse::<i32>().map_err(|_| ())?),
         None => (body, 0),
     };
@@ -666,11 +670,11 @@ pub(crate) fn parse_hex_float(s: &str) -> Result<f64, ()> {
     }
     let mut value = 0.0f64;
     for c in int_part.chars() {
-        value = value * 16.0 + c.to_digit(16).ok_or(())? as f64;
+        value = value * 16.0 + f64::from(c.to_digit(16).ok_or(())?);
     }
     let mut scale = 1.0f64 / 16.0;
     for c in frac_part.chars() {
-        value += c.to_digit(16).ok_or(())? as f64 * scale;
+        value += f64::from(c.to_digit(16).ok_or(())?) * scale;
         scale /= 16.0;
     }
     Ok(value * 2f64.powi(exp))

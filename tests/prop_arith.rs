@@ -50,28 +50,30 @@ fn tof(n: N) -> f64 {
 }
 
 // Lua's luaV_tointegerns with F2Ieq: only floats with an exact integer value.
+#[expect(clippy::cast_possible_truncation, reason = "test oracle mirrors the interpreter's own guarded conversions")]
 fn toint(n: N) -> Option<i64> {
     match n {
         N::I(i) => Some(i),
-        N::F(f) if f.fract() == 0.0 && f >= -9.2233720368547758e18 && f < 9.2233720368547758e18 => Some(f as i64),
+        N::F(f) if f.fract() == 0.0 && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&f) => Some(f as i64),
         N::F(_) => None,
     }
 }
 
 // Exact comparison of an integer with a float (None when f is NaN).
+#[expect(clippy::cast_possible_truncation, reason = "test oracle mirrors the interpreter's own guarded conversions")]
 fn cmp_if(i: i64, f: f64) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering::*;
     if f.is_nan() {
         return None;
     }
-    if f >= 9.2233720368547758e18 {
+    if f >= 9.223_372_036_854_776e18 {
         return Some(Less);
     }
-    if f < -9.2233720368547758e18 {
+    if f < -9.223_372_036_854_776e18 {
         return Some(Greater);
     }
     let fl = f.floor();
-    let c = (i as i128).cmp(&(fl as i128));
+    let c = i128::from(i).cmp(&(fl as i128));
     Some(if c == Equal && fl != f { Less } else { c })
 }
 
@@ -80,10 +82,11 @@ fn cmp(a: N, b: N) -> Option<std::cmp::Ordering> {
         (N::I(x), N::I(y)) => Some(x.cmp(&y)),
         (N::F(x), N::F(y)) => x.partial_cmp(&y),
         (N::I(x), N::F(y)) => cmp_if(x, y),
-        (N::F(x), N::I(y)) => cmp_if(y, x).map(|o| o.reverse()),
+        (N::F(x), N::I(y)) => cmp_if(y, x).map(std::cmp::Ordering::reverse),
     }
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "test oracle mirrors the interpreter's own guarded conversions")]
 fn wrap(v: i128) -> i64 {
     v as i64
 }
@@ -98,16 +101,16 @@ fn shl(x: i64, n: i64) -> i64 {
     if n <= -64 || n >= 64 {
         0
     } else if n >= 0 {
-        ((x as u64) << n) as i64
+        (x.cast_unsigned() << n).cast_signed()
     } else {
-        ((x as u64) >> -n) as i64
+        (x.cast_unsigned() >> -n).cast_signed()
     }
 }
 
 /// Lua 5.4 semantics of `a op b`.
 fn reference(op: &str, a: N, b: N) -> R {
     let ints = match (a, b) {
-        (N::I(x), N::I(y)) => Some((x as i128, y as i128)),
+        (N::I(x), N::I(y)) => Some((i128::from(x), i128::from(y))),
         _ => None,
     };
     let (fa, fb) = (tof(a), tof(b));
@@ -143,12 +146,12 @@ fn reference(op: &str, a: N, b: N) -> R {
             })),
             _ => R::Err,
         },
-        "<" => R::B(cmp(a, b).is_some_and(|o| o.is_lt())),
-        "<=" => R::B(cmp(a, b).is_some_and(|o| o.is_le())),
-        ">" => R::B(cmp(a, b).is_some_and(|o| o.is_gt())),
-        ">=" => R::B(cmp(a, b).is_some_and(|o| o.is_ge())),
-        "==" => R::B(cmp(a, b).is_some_and(|o| o.is_eq())),
-        "!=" => R::B(!cmp(a, b).is_some_and(|o| o.is_eq())),
+        "<" => R::B(cmp(a, b).is_some_and(std::cmp::Ordering::is_lt)),
+        "<=" => R::B(cmp(a, b).is_some_and(std::cmp::Ordering::is_le)),
+        ">" => R::B(cmp(a, b).is_some_and(std::cmp::Ordering::is_gt)),
+        ">=" => R::B(cmp(a, b).is_some_and(std::cmp::Ordering::is_ge)),
+        "==" => R::B(cmp(a, b).is_some_and(std::cmp::Ordering::is_eq)),
+        "!=" => R::B(!cmp(a, b).is_some_and(std::cmp::Ordering::is_eq)),
         _ => unreachable!(),
     }
 }
@@ -168,15 +171,15 @@ fn int_strategy() -> impl Strategy<Value = i64> {
 
 fn float_strategy() -> impl Strategy<Value = f64> {
     prop_oneof![
-        (-10i32..=10).prop_map(|i| i as f64),
-        (-20i32..=20).prop_map(|i| i as f64 / 4.0),
+        (-10i32..=10).prop_map(f64::from),
+        (-20i32..=20).prop_map(|i| f64::from(i) / 4.0),
         prop::sample::select(vec![
             0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.1, 1e300, -1e-300,
-            9007199254740992.0, 9007199254740993.0, 9.2233720368547758e18, -9.2233720368547758e18,
+            9007199254740992.0, 9007199254740993.0, 9.223_372_036_854_776e18, -9.223_372_036_854_776e18,
             1.8446744073709552e19, 140737488355328.0, -140737488355328.0, 140737488355327.5,
             f64::MIN_POSITIVE, 5e-324, f64::MAX, f64::MIN,
         ]),
-        (-64i32..=64).prop_map(|i| i as f64),
+        (-64i32..=64).prop_map(f64::from),
         any::<f64>(),
     ]
 }
@@ -241,7 +244,7 @@ thread_local! {
 fn literal(n: N) -> String {
     match n {
         N::I(i64::MIN) => "math.mininteger".into(),
-        N::I(i) if i < 0 => format!("(-{})", -(i as i128)),
+        N::I(i) if i < 0 => format!("(-{})", -i128::from(i)),
         N::I(i) => i.to_string(),
         N::F(f) if f.is_nan() => "(0/0)".into(),
         N::F(f) if f == f64::INFINITY => "math.huge".into(),
