@@ -7,10 +7,10 @@ static int fn_print(umbra_State *U) {
     for (int i = 1; i <= n; i++) {
         if (i > 1) putchar('\t');
         switch (umbra_type(U, i)) {
-            case 0: fputs("none",  stdout); break;
-            case 1: fputs(umbra_toboolean(U, i) ? "true" : "false", stdout); break;
-            case 2: printf("%lld", (long long)umbra_tointeger(U, i)); break;
-            case 3: printf("%g",   umbra_tonumber(U, i)); break;
+            case UMBRA_TNIL:     fputs("none",  stdout); break;
+            case UMBRA_TBOOLEAN: fputs(umbra_toboolean(U, i) ? "true" : "false", stdout); break;
+            case UMBRA_TINTEGER: printf("%lld", (long long)umbra_tointeger(U, i)); break;
+            case UMBRA_TFLOAT:   printf("%g",   umbra_tonumber(U, i)); break;
             default: {
                 const char *s = umbra_tostring(U, i);
                 fputs(s ? s : "?", stdout);
