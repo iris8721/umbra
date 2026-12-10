@@ -3,8 +3,10 @@
 # Usage: bench/run.sh [umbra-binary] [runs] [bench-name...]
 #   UMBRA defaults to target/release/examples/run (cargo build --release --example run), LUA to `lua` on PATH.
 set -euo pipefail
+umbra=${1:-$(dirname "$0")/../target/release/examples/run}
+umbra=$(realpath "$umbra")
+[ -x "$umbra" ] || [ -x "$umbra.exe" ] || { echo "no umbra binary at $umbra (cargo build --release --example run)" >&2; exit 1; }
 cd "$(dirname "$0")"
-umbra=${1:-../target/release/examples/run}
 runs=${2:-5}
 shift $(( $# < 2 ? $# : 2 ))
 lua=${LUA:-lua}
